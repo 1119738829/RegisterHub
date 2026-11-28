@@ -34,6 +34,25 @@
 
 ---
 
+## Sponsors
+
+<p align="center">
+  <a href="https://proxylane.dev/go/registerhub-en" target="_blank" rel="noopener noreferrer">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/proxylane-dark.webp">
+      <source media="(prefers-color-scheme: light)" srcset="docs/assets/proxylane-light.webp">
+      <img alt="ProxyLane" src="docs/assets/proxylane-light.webp" height="30">
+    </picture>
+  </a>
+</p>
+
+<p align="center">
+  <b><a href="https://proxylane.dev/go/registerhub-en" target="_blank" rel="noopener noreferrer">ProxyLane</a></b> — Official residential proxy partner natively integrated into RegisterHub (28M+ clean residential IPs across 195+ countries, Sticky Sessions, non-expiring traffic).<br>
+  Ready out of the box inside Built-in Proxy Pool residential gateway presets (<code>us / eu / asia.gw.proxylane.dev:10000</code>).
+</p>
+
+---
+
 ## Why RegisterHub?
 
 Most automation scripts stop at fragile headless snippets tied to a single website or demand heavy Docker/cloud stacks. **RegisterHub Community Edition** ships a complete, deterministic engineering workbench powered by **zero external server dependencies (no Docker, no Node.js, pure Python stdlib)**:
@@ -49,7 +68,7 @@ Most automation scripts stop at fragile headless snippets tied to a single websi
   - Strictly enforces **`AGENTS.md` Protocol-First Escalation (Pure Protocol ➔ Headless ➔ Hybrid Captcha Bridge)** and concise structured reporting.
 - **Built-in Encrypted Mail Pool & Proxy Pool (Zero Docker)**:
   - **Built-in Mail Pool**: Local SQLite WAL + Windows DPAPI encryption supporting bulk mixed import of **Outlook OAuth2 (Graph API / IMAP-XOAUTH2)**, **iCloud verification links**, and standard IMAP, paired with an **industrial-grade self-contained OTP extractor** (confidence scoring + street/zip/footer noise rejection) and live inbox inspection;
-  - **Built-in Proxy Pool**: Supports bulk static HTTP/HTTPS/SOCKS5 proxies, residential Sticky Session gateways (Smartproxy / IPRoyal / Oxylabs), and short-lived API extract feeds with full-pool probing, target-site 403/CF verification, and **S/A/B/C/D IP purity scoring**.
+  - **Built-in Proxy Pool**: Supports bulk static HTTP/HTTPS/SOCKS5 proxies, residential Sticky Session gateways (ProxyLane / Smartproxy / IPRoyal / Oxylabs), and short-lived API extract feeds with full-pool probing, target-site 403/CF verification, and **S/A/B/C/D IP purity scoring**.
 - **Runtime Environment Parity + Offline CV + CDP Bridge**: Native Chrome (`channel="chrome"`) with optional zero-`Runtime.enable` **`patchright`** auto-acceleration; offline dual-pass Canny OpenCV slider solver with cubic Bezier human kinetics; seamless CDP attach to AdsPower, BitBrowser, or local Chrome.
 - **Native AI IDE Contracts**: Ships with [AGENTS.md](AGENTS.md), [CLAUDE.md](CLAUDE.md), and [SETUP_FOR_AI.md](SETUP_FOR_AI.md) so Cursor, Claude Code, Windsurf, and Gemini CLI can auto-bootstrap environments and assemble verified adapters in one prompt.
 

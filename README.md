@@ -34,6 +34,25 @@
 
 ---
 
+## 赞助支持 (Sponsors)
+
+<p align="center">
+  <a href="https://proxylane.dev/go/registerhub" target="_blank" rel="noopener noreferrer">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/proxylane-dark.webp">
+      <source media="(prefers-color-scheme: light)" srcset="docs/assets/proxylane-light.webp">
+      <img alt="ProxyLane" src="docs/assets/proxylane-light.webp" height="30">
+    </picture>
+  </a>
+</p>
+
+<p align="center">
+  <b><a href="https://proxylane.dev/go/registerhub" target="_blank" rel="noopener noreferrer">ProxyLane</a></b> — RegisterHub 原生集成的纯净住宅代理网络（2800 万+ 真实住宅 IP、195+ 国家与地区、Sticky Session 粘滞会话、流量永不过期）。<br>
+  已在「内置代理池 ➔ 动态住宅网关」提供开箱即用预设，支持 <code>us / eu / asia.gw.proxylane.dev:10000</code> 网关入口。
+</p>
+
+---
+
 ## 为什么选择 RegisterHub？
 
 传统自动化脚本往往只有命令行黑框、硬绑死单个网站、或者强依赖一整套 Docker / 第三方收费打码接码平台。**RegisterHub 开源社区版** 把整套生产级工作台做成**零 Docker、零 Node.js、纯 Python 标准库驱动**，开箱即用：
@@ -49,7 +68,7 @@
   - 默认严格遵循 **`AGENTS.md` 三级选型铁律（协议优先 ➔ 无头优先 ➔ 混合取票）** 与五段式高信号交付。
 - **开箱内置加密邮箱池 & 代理池（零 Docker）**：
   - **内置邮箱池**：本地 SQLite WAL + Windows DPAPI 加密保护，支持混合粘贴导入 **Outlook OAuth2（Graph API / IMAP-XOAUTH2 自动切换）**、**iCloud 接码链接** 与通用 IMAP，内置**工业级自包含验证码提取引擎**（多候选置信度打分 + 过滤邮编/地址/页脚误报），支持收件箱全文实时预览与事务租约；
-  - **内置代理池**：支持批量静态 HTTP/HTTPS/SOCKS5、动态住宅 Sticky Session 网关（Smartproxy / IPRoyal / Oxylabs 等）与短效 API 提取源，支持全量并发测活、目标站专项 403/CF 放行探测与 **出口 IP 纯净度 S/A/B/C/D 打分**。
+  - **内置代理池**：支持批量静态 HTTP/HTTPS/SOCKS5、动态住宅 Sticky Session 网关（ProxyLane / Smartproxy / IPRoyal / Oxylabs 等）与短效 API 提取源，支持全量并发测活、目标站专项 403/CF 放行探测与 **出口 IP 纯净度 S/A/B/C/D 打分**。
 - **原生环境自洽 + 离线视觉 + CDP 桥接**：原生 Chrome（`channel="chrome"`）+ 可选 **`patchright`** 零 `Runtime.enable` 自动加速；内置 OpenCV 双通 Canny 滑块求解与三次贝塞尔拟人动力学；无缝桥接 AdsPower / BitBrowser / 本地 Chrome CDP。
 - **全套外部 AI 助手原生规范**：根目录自带 [AGENTS.md](AGENTS.md)、[CLAUDE.md](CLAUDE.md) 与 [SETUP_FOR_AI.md](SETUP_FOR_AI.md)，用 Cursor / Claude Code / Windsurf / Gemini CLI 克隆后发一句话即可全自动配环境、写新站并验收。
 

@@ -190,6 +190,31 @@ def test_builtin_proxy_pool_http_lifecycle_and_runner_resolution(tmp_path, monke
         assert "sess999" in pw["username"]
         assert pw["password"] == "res_secret"
 
+        # Verify ProxyLane native preset is first, has tracking URL, no PRO-only promo_hint, and normalizes dashboard params
+        st, pr_res = _req_json("GET", f"{base}/api/proxies/builtin/presets")
+        assert st == 200 and pr_res["presets"][0]["id"] == "proxylane"
+        assert pr_res["presets"][0]["url"] == "https://proxylane.dev/go/registerhub-app"
+        assert "promo_hint" not in pr_res["presets"][0]
+        st, pl_gw = _req_json(
+            "POST",
+            f"{base}/api/proxies/builtin/gateway",
+            {
+                "gateway_url": "http://api999_c_US_sd_100_s_oldtok:pl_secret@us.gw.proxylane.dev:10000",
+                "preset": "proxylane",
+                "country": "us",
+            },
+        )
+        assert st == 200 and pl_gw["entry"]["label"] == "ProxyLane (US)"
+        st, pl_mat = _req_json(
+            "POST",
+            f"{base}/api/proxies/builtin/materialize-gateway",
+            {"id": pl_gw["entry"]["id"], "session_id": "plcheck1"},
+        )
+        assert st == 200
+        assert pl_mat["entry"]["playwright_proxy"]["username"] == "api999_c_us_s_plcheck1"
+        st, _ = _req_json("POST", f"{base}/api/proxies/builtin/delete", {"ids": [pl_gw["entry"]["id"]]})
+        assert st == 200
+
         # 4. Runtime entries loopback broker returns browser-compatible items only when requested
         st, rt = _req_json("GET", f"{base}/api/proxies/builtin/runtime-entries?browser_only=1")
         assert st == 200

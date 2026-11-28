@@ -41,37 +41,66 @@ _MAX_EXTRACT_BYTES = 512 * 1024
 _MAX_EXTRACT_REDIRECTS = 3
 
 RESIDENTIAL_PRESETS: dict[str, dict[str, str]] = {
+    "proxylane": {
+        "id": "proxylane",
+        "label": "ProxyLane（推荐）",
+        "template": "{user}_c_{country}_s_{session}",
+        "placeholder": "http://api_user:password@us.gw.proxylane.dev:10000",
+        "hint": "支持 us / eu / asia.gw.proxylane.dev:10000（HTTP 浏览器与协议全兼容），流量永不过期",
+        "url": "https://proxylane.dev/go/registerhub-app",
+        "url_label": "前往 ProxyLane 官网",
+    },
     "smartproxy": {
         "id": "smartproxy",
         "label": "Smartproxy / Decodo",
         "template": "{user}-country-{country}-session-{session}",
+        "placeholder": "http://base_user:password@gate.smartproxy.com:7000",
         "hint": "用户名格式：user-country-us-session-xxxx",
     },
     "iproyal": {
         "id": "iproyal",
         "label": "IPRoyal",
         "template": "{user}_country-{country}_session-{session}",
+        "placeholder": "http://base_user:password@geo.iproyal.com:12321",
         "hint": "用户名格式：user_country-us_session-xxxx",
     },
     "oxylabs": {
         "id": "oxylabs",
         "label": "Oxylabs",
         "template": "customer-{user}-cc-{country}-sessid-{session}",
+        "placeholder": "http://base_user:password@pr.oxylabs.io:7777",
         "hint": "用户名格式：customer-user-cc-us-sessid-xxxx",
     },
     "brightdata": {
         "id": "brightdata",
         "label": "Bright Data",
         "template": "{user}-country-{country}-session-{session}",
+        "placeholder": "http://brd-customer-xxx-zone-residential:password@brd.superproxy.io:33335",
         "hint": "用户名格式：brd-customer-xxx-zone-residential-country-us-session-xxxx",
     },
     "custom": {
         "id": "custom",
         "label": "自定义模板（含 {session} 占位符）",
         "template": "{user}-session-{session}",
+        "placeholder": "http://base_user:password@gateway.example.com:8000",
         "hint": "支持 {user}、{country}、{session} 占位符",
     },
 }
+
+_PROXYLANE_TPL_RE = re.compile(r"_(?:c_\{country\}|s_\{session\}|sd_\d+|city_|isp_\d+)", re.IGNORECASE)
+_PROXYLANE_PARAM_SPLIT_RE = re.compile(
+    r"_(?:c_[a-z]{2}|sd_\d+|isp_\d+|asn_\d+|city_[^_]+|st_[^_]+|state_[^_]+|s_[a-z0-9]+)(?=_|$)",
+    re.IGNORECASE,
+)
+
+
+def _strip_proxylane_params(username: str) -> str:
+    """剥离 ProxyLane 控制台完整代理串中已附带的地区/城市/会话后缀，还原基础 API 用户名。"""
+    raw = (username or "").strip()
+    if not raw or not _PROXYLANE_PARAM_SPLIT_RE.search(raw):
+        return raw
+    base = _PROXYLANE_PARAM_SPLIT_RE.split(raw, maxsplit=1)[0].strip()
+    return base or raw
 
 
 def _gen_session_id(length: int = 10) -> str:
@@ -213,8 +242,9 @@ def render_gateway_username(
     """按模板生成带唯一粘性会话的住宅代理用户名，返回 (rendered_username, session_id)。"""
     sid = (session_id or "").strip() or _gen_session_id()
     tpl = (template or "{user}-session-{session}").strip()
-    cc = (country or "us").strip().lower()
-    rendered = tpl.replace("{user}", user).replace("{country}", cc).replace("{session}", sid)
+    cc = (country or "").strip().lower() or "us"
+    base_user = _strip_proxylane_params(user) if _PROXYLANE_TPL_RE.search(tpl) else user
+    rendered = tpl.replace("{user}", base_user).replace("{country}", cc).replace("{session}", sid)
     if "{session}" not in tpl and sid not in rendered:
         rendered = f"{rendered}-session-{sid}"
     return rendered, sid
@@ -871,6 +901,7 @@ class BuiltinProxyStore:
         country: str = "us",
     ) -> dict[str, Any]:
         p = parse_proxy_line(gateway_url, default_scheme="http")
+        preset = (preset or "").strip().lower()
         if preset not in RESIDENTIAL_PRESETS:
             preset = "custom"
         tpl = (session_template or RESIDENTIAL_PRESETS[preset]["template"]).strip()
@@ -878,11 +909,21 @@ class BuiltinProxyStore:
             raise ValueError("住宅代理用户名模板必须包含 {session} 占位符，以确保按次轮换独立出口 IP")
 
         now = time.time()
-        u_enc = protect_secret(p["username"]) if p["username"] else ""
+        host_low = (p["host"] or "").lower().rstrip(".")
+        is_pl_host = host_low == "proxylane.dev" or host_low.endswith(".proxylane.dev")
+        raw_user = (
+            _strip_proxylane_params(p["username"])
+            if (preset == "proxylane" or is_pl_host or _PROXYLANE_TPL_RE.search(tpl))
+            else p["username"]
+        )
+        u_enc = protect_secret(raw_user) if raw_user else ""
         p_enc = protect_secret(p["password"]) if p["password"] else ""
-        fp = secret_fingerprint(f"{p['username']}:{p['password']}") if p["has_auth"] else ""
-        lbl = (label or f"{RESIDENTIAL_PRESETS[preset]['label']} ({country.upper() or 'AUTO'})").strip()[:80]
-        cc = (country or "us").strip().lower()[:12]
+        fp = secret_fingerprint(f"{raw_user}:{p['password']}") if p["has_auth"] else ""
+        cc = (country or "").strip().lower()[:12] or "us"
+        preset_lbl = re.sub(r"[（(]推荐[）)]", "", RESIDENTIAL_PRESETS[preset]["label"]).strip()
+        lbl = (label or f"{preset_lbl} ({cc.upper()})").strip()[:80]
+        # 住宅网关每次物化必生成非空 session 用户名，故 SOCKS5 协议下 Chromium 不可直连
+        browser_ok = bool(p["browser_compatible"]) and p["scheme"] not in ("socks5", "socks5h")
 
         with self._connect(write=True) as conn:
             conn.execute(
@@ -912,7 +953,7 @@ class BuiltinProxyStore:
                     preset,
                     tpl,
                     cc,
-                    1 if p["browser_compatible"] else 0,
+                    1 if browser_ok else 0,
                     now,
                     now,
                 ),
