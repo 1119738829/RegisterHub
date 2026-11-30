@@ -11,7 +11,7 @@
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776ab.svg?style=flat-square&logo=python&logoColor=white" alt="Python Version"></a>
   <a href="https://playwright.dev/"><img src="https://img.shields.io/badge/Playwright-Engine-2EAD33.svg?style=flat-square&logo=playwright&logoColor=white" alt="Playwright"></a>
   <a href="tests/"><img src="https://img.shields.io/badge/Tests-72%20Passing-brightgreen.svg?style=flat-square" alt="Tests"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v1.3.1-0969da.svg?style=flat-square" alt="Release"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v1.3.2-0969da.svg?style=flat-square" alt="Release"></a>
   <a href="https://waw666waw666.github.io/registerhub-demo/"><img src="https://img.shields.io/badge/Live%20Demo-在线交互演示-10b981.svg?style=flat-square" alt="Live Demo"></a>
   <a href="#开发者社区与交流"><img src="https://img.shields.io/badge/QQ%20交流群-1130324020-12B7F5.svg?style=flat-square&logo=tencentqq&logoColor=white" alt="QQ Group"></a>
   <a href="https://discord.gg/USnVJ9YQX"><img src="https://img.shields.io/badge/Discord-加入社区-5865F2.svg?style=flat-square&logo=discord&logoColor=white" alt="Discord"></a>
@@ -48,7 +48,7 @@
 
 <p align="center">
   <b><a href="https://proxylane.dev/go/registerhub" target="_blank" rel="noopener noreferrer">ProxyLane</a></b> — RegisterHub 原生集成的纯净住宅代理网络（2800 万+ 真实住宅 IP、195+ 国家与地区、Sticky Session 粘滞会话、流量永不过期）。<br>
-  已在「内置代理池 ➔ 动态住宅网关」提供开箱即用预设，支持 <code>us / eu / asia.gw.proxylane.dev:10000</code> 网关入口。
+  已在「内置代理池 ➔ 动态住宅网关」提供开箱即用预设，支持 <code>us / eu / asia.gw.proxylane.dev:10000</code> 网关入口；首次购买输入优惠码 <code>REGHUB20</code> 享 8 折。
 </p>
 
 ---
