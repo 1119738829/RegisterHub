@@ -39,17 +39,13 @@
 <p align="center">
   <a href="https://proxylane.dev/go/registerhub-en" target="_blank" rel="noopener noreferrer">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/proxylane-dark.webp">
-      <source media="(prefers-color-scheme: light)" srcset="docs/assets/proxylane-light.webp">
-      <img alt="ProxyLane" src="docs/assets/proxylane-light.webp" height="30">
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/sponsor-proxylane-en-dark.png">
+      <img alt="ProxyLane: one home IP per account, 20% off with REGHUB20" src="docs/assets/sponsor-proxylane-en-light.png" width="100%">
     </picture>
   </a>
 </p>
 
-<p align="center">
-  <b><a href="https://proxylane.dev/go/registerhub-en" target="_blank" rel="noopener noreferrer">ProxyLane</a></b> — Official residential proxy partner natively integrated into RegisterHub (28M+ clean residential IPs across 195+ countries, Sticky Sessions, non-expiring traffic).<br>
-  Ready out of the box inside Built-in Proxy Pool residential gateway presets (<code>us / eu / asia.gw.proxylane.dev:10000</code>); use code <code>REGHUB20</code> for 20% off your first order.
-</p>
+<p align="center"><a href="https://proxylane.dev/go/registerhub-en" target="_blank" rel="noopener noreferrer">ProxyLane</a> is a built-in preset in Built-in Proxy Pool ➔ residential gateway. Use code <code>REGHUB20</code> for 20% off your first order.</p>
 
 ---
 

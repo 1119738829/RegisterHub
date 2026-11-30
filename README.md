@@ -39,17 +39,13 @@
 <p align="center">
   <a href="https://proxylane.dev/go/registerhub" target="_blank" rel="noopener noreferrer">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/proxylane-dark.webp">
-      <source media="(prefers-color-scheme: light)" srcset="docs/assets/proxylane-light.webp">
-      <img alt="ProxyLane" src="docs/assets/proxylane-light.webp" height="30">
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/sponsor-proxylane-zh-dark.png">
+      <img alt="ProxyLane：每个新号一个独立住宅 IP，首单 8 折 REGHUB20" src="docs/assets/sponsor-proxylane-zh-light.png" width="100%">
     </picture>
   </a>
 </p>
 
-<p align="center">
-  <b><a href="https://proxylane.dev/go/registerhub" target="_blank" rel="noopener noreferrer">ProxyLane</a></b> — RegisterHub 原生集成的纯净住宅代理网络（2800 万+ 真实住宅 IP、195+ 国家与地区、Sticky Session 粘滞会话、流量永不过期）。<br>
-  已在「内置代理池 ➔ 动态住宅网关」提供开箱即用预设，支持 <code>us / eu / asia.gw.proxylane.dev:10000</code> 网关入口；首次购买输入优惠码 <code>REGHUB20</code> 享 8 折。
-</p>
+<p align="center"><a href="https://proxylane.dev/go/registerhub" target="_blank" rel="noopener noreferrer">ProxyLane</a> 已内置于「内置代理池 ➔ 动态住宅网关」预设，首次购买输入优惠码 <code>REGHUB20</code> 享 8 折。</p>
 
 ---
 
