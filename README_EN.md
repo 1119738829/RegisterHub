@@ -220,10 +220,11 @@ RegisterHub/
 
 ## Reference Adapters & Official Standalone Derived Projects
 
-`RegisterHub` ships clean with zero hardcoded commercial sites (`demo`, `automation_exercise`, `_template`). Production workflow implementations live in 5 decoupled, 100% self-contained open-source repositories:
+`RegisterHub` ships clean with zero hardcoded commercial sites (`demo`, `automation_exercise`, `_template`). Production workflow implementations live in 6 decoupled, 100% self-contained open-source repositories:
 
 | Standalone Project | Architecture & Highlights | Repository |
 | :--- | :--- | :--- |
+| **[TokenRouter Register](https://github.com/waw666waw666/tokenrouter-register)** | **100% Pure Protocol (Zero Browser)** · Pure-Python Cap.js PoW + GoCaptcha solvers + GraphQL/new-api `sk-` minting & live `/v1/models` check | [GitHub](https://github.com/waw666waw666/tokenrouter-register) |
 | **[TokenHarbor Register](https://github.com/waw666waw666/tokenharbor-register)** | **100% Pure Protocol (Zero Browser)** · Next.js Server Action self-healing IDs + Tempmail/IMAP OTP + `:free` consent unlock & live `thk_live_` verification | [GitHub](https://github.com/waw666waw666/tokenharbor-register) |
 | **[Deepgram Register](https://github.com/waw666waw666/deepgram-register)** | Official **$200 USD Free Credits** · reCAPTCHA v2 clearance + pure REST 40-char API key minting | [GitHub](https://github.com/waw666waw666/deepgram-register) |
 | **[100MilionSeek Register](https://github.com/waw666waw666/100milionseek-register)** | **100M Tokens/day Free Allowance** · Turnstile clearance + instant on-page key extraction + referral loop | [GitHub](https://github.com/waw666waw666/100milionseek-register) |
@@ -245,7 +246,7 @@ The open-source Community Edition includes the full zero-dependency Studio UI, a
 | **Smart Failure Triage & Soft-Fail Recycle** | ❌ Blackbox logs & screenshots only | ✅ **Auto dead/soft-fail classification + 1-click atomic soft-fail recycling** |
 | **Commercial Captcha API Bridge** | ❌ Offline OpenCV slider + human assist only | ✅ **Native CapSolver / 2Captcha / YesCaptcha REST bridges** |
 | **Alerts & Downstream Gateway Sync** | ❌ Local ledger + CSV / JSON / Bitwarden export only | ✅ **WeCom / Feishu / Telegram / Discord alerts + One-API / New-API / gpt-load export** |
-| **Multi-Auth Patterns & Onboarding** | ✅ 3 clean reference targets (+ 5 standalone OSS repos) | ✅ **3 core auth patterns (REST / OpenCV slider / Clerk OTP) + `_template.py` starter** |
+| **Multi-Auth Patterns & Onboarding** | ✅ 3 clean reference targets (+ 6 standalone OSS repos) | ✅ **3 core auth patterns (REST / OpenCV slider / Clerk OTP) + `_template.py` starter** |
 
 > Personal workflows and single-thread development are fully covered by this free open-source edition. For **AutoRegister Pro** demos, licensing, or team deployment, join our community:  
 > **QQ Group: `1130324020`** ｜ **Discord: [Join Community](https://discord.gg/USnVJ9YQX)**

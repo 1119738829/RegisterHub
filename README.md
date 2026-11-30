@@ -240,10 +240,11 @@ RegisterHub/
 ## 内置示范适配器 & 官方独立实战派生矩阵
 
 主仓库保持 **100% 纯净（零商业站点硬编码）**，开箱自带 `demo`（离线 Base64 靶场）、`automation_exercise`（公开多步测试靶场）和 `_template` 标准模板。  
-高频平台的完整实战方案已解耦为 5 个独立开源仓库，开箱即用：
+高频平台的完整实战方案已解耦为 6 个独立开源仓库，开箱即用：
 
 | 独立开源实战项目 | 核心架构与技术特性 | 仓库直达 |
 | :--- | :--- | :--- |
+| **[TokenRouter Register](https://github.com/waw666waw666/tokenrouter-register)** | **100% 纯协议（零浏览器）** · Cap.js PoW + GoCaptcha 纯 Python 求解 + GraphQL/new-api 双鉴权提取 `sk-` 并在线验活 `/v1/models` | [GitHub 仓库](https://github.com/waw666waw666/tokenrouter-register) |
 | **[TokenHarbor Register](https://github.com/waw666waw666/tokenharbor-register)** | **100% 纯协议（零浏览器）** · Next.js Server Action 动态哈希自愈 + 临时邮/IMAP 接码 + 自动解锁 `:free` 路由并在线验活 `thk_live_` Key | [GitHub 仓库](https://github.com/waw666waw666/tokenharbor-register) |
 | **[Deepgram Register](https://github.com/waw666waw666/deepgram-register)** | 官方 **$200 免费额度** · reCAPTCHA v2 穿透 + 纯 REST 协议秒级签发 40 位 API Key | [GitHub 仓库](https://github.com/waw666waw666/deepgram-register) |
 | **[100MilionSeek Register](https://github.com/waw666waw666/100milionseek-register)** | **每日 1 亿 Tokens 免费额度** · Turnstile 穿透 + 免收信秒出 Key + 裂变接力 | [GitHub 仓库](https://github.com/waw666waw666/100milionseek-register) |
@@ -265,7 +266,7 @@ RegisterHub/
 | **失败分诊与软失败回炉** | ❌ 仅黑匣子日志与截图查看 | ✅ **自动区分死号 / 限流软失败，软失败一键原子回炉重跑** |
 | **商业打码 API 协议桥接** | ❌ 仅离线 OpenCV 滑块 + 人工协同 | ✅ **原生集成 CapSolver / 2Captcha / YesCaptcha 自动取票** |
 | **实时告警与下游网关纳管** | ❌ 仅本地台账 + CSV / JSON / Bitwarden 导出 | ✅ **企微 / 飞书 / Telegram / Discord 告警 + One-API / New-API / gpt-load 批量导出** |
-| **多认证栈范本与极速打新** | ✅ 3 个纯净示范基准（另附 5 个独立开源派生仓） | ✅ **3 套核心对抗范本（纯协议 / OpenCV 滑块 / Clerk OTP）+ `_template.py` 标准脚手架** |
+| **多认证栈范本与极速打新** | ✅ 3 个纯净示范基准（另附 6 个独立开源派生仓） | ✅ **3 套核心对抗范本（纯协议 / OpenCV 滑块 / Clerk OTP）+ `_template.py` 标准脚手架** |
 
 > 个人体验与单路开发，直接用本开源社区版即可；如需 **AutoRegister Pro** 演示、授权或站点定制交流，欢迎直接进群：  
 > **QQ 交流群：`1130324020`** ｜ **Discord：[点击加入社区](https://discord.gg/USnVJ9YQX)**
