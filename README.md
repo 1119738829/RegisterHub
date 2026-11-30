@@ -10,8 +10,8 @@
   <a href="DISCLAIMER.zh.md"><img src="https://img.shields.io/badge/Disclaimer-Legal%20Terms-red.svg?style=flat-square" alt="Disclaimer"></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776ab.svg?style=flat-square&logo=python&logoColor=white" alt="Python Version"></a>
   <a href="https://playwright.dev/"><img src="https://img.shields.io/badge/Playwright-Engine-2EAD33.svg?style=flat-square&logo=playwright&logoColor=white" alt="Playwright"></a>
-  <a href="tests/"><img src="https://img.shields.io/badge/Tests-72%20Passing-brightgreen.svg?style=flat-square" alt="Tests"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v1.3.2-0969da.svg?style=flat-square" alt="Release"></a>
+  <a href="tests/"><img src="https://img.shields.io/badge/Tests-103%20Passing-brightgreen.svg?style=flat-square" alt="Tests"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v1.4.0-0969da.svg?style=flat-square" alt="Release"></a>
   <a href="https://waw666waw666.github.io/registerhub-demo/"><img src="https://img.shields.io/badge/Live%20Demo-在线交互演示-10b981.svg?style=flat-square" alt="Live Demo"></a>
   <a href="#开发者社区与交流"><img src="https://img.shields.io/badge/QQ%20交流群-1130324020-12B7F5.svg?style=flat-square&logo=tencentqq&logoColor=white" alt="QQ Group"></a>
   <a href="https://discord.gg/USnVJ9YQX"><img src="https://img.shields.io/badge/Discord-加入社区-5865F2.svg?style=flat-square&logo=discord&logoColor=white" alt="Discord"></a>
@@ -53,7 +53,7 @@
 
 传统自动化脚本往往只有命令行黑框、硬绑死单个网站、或者强依赖一整套 Docker / 第三方收费打码接码平台。**RegisterHub 开源社区版** 把整套生产级工作台做成**零 Docker、零 Node.js、纯 Python 标准库驱动**，开箱即用：
 
-- **零外部依赖的桌面级 Studio 工作台**：双击 `run_web.bat`（macOS/Linux 运行 `./run_web.sh`）或执行 `python main.py --web --open`，服务就绪后自动拉起支持**暗色 / 浅色一键切换**与多套经典配色的全功能控制面板（`http://127.0.0.1:18886`），内置原版 **6 色半透明彩色玻璃视窗标定台**。
+- **零外部依赖的桌面级 Studio 工作台（全量中英双语自适应）**：双击 `run_web.bat`（macOS/Linux 运行 `./run_web.sh`）或执行 `python main.py --web --open`，服务就绪后自动拉起支持**按浏览器语言自动识别中/英文 + 顶栏一键 `中/EN` 热切**、**暗色 / 浅色一键切换**与多套经典配色的全功能控制面板（`http://127.0.0.1:18886`），内置原版 **6 色半透明彩色玻璃视窗标定台**。
 - **独立单屏「Token 消耗」全景看板（`/usage`）与永久小时账本**：
   - 一级导航直达、桌面端锁定单屏零外层滚动，支持 `24h / 近 7 天 / 近 30 天 / 全部`、`按日 / 按时`、`Token 量 / 参考费用 / 调用次数` 与按渠道/模型双向交叉筛选；
   - 内置缓存读 / 直算入 / 缓存写 / 模型输出分层堆叠趋势图、缓存省流测算、**近 12 周 GitHub 风格日历热力图**、模型/渠道/会话多维排行、一键跳转调用日志与 CSV / JSON 导出；
@@ -295,7 +295,7 @@ python main.py --auto-layout                        # 自动生成 6 套跨分�
 python main.py --demo-layouts --demo-sec 8          # 真机轮播巡演 6 套视窗布局
 python main.py --calibrate -c 2                     # 交互式手工微调视窗几何与缩放
 python main.py export --export bitwarden            # 导出资产 (bitwarden / csv / json)
-pytest tests/ -q                                    # 运行全量 72 项单元与回归测试
+pytest tests/ -q                                    # 运行全量 103 项单元与回归测试
 ```
 
 </details>

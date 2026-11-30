@@ -10,10 +10,12 @@ discovers `/models`, and calls OpenAI-compatible `/chat/completions` endpoints
 from __future__ import annotations
 
 import collections
+import http.client
 import json
 import os
 import re
 import secrets
+import ssl
 import threading
 import time
 import urllib.error
@@ -28,6 +30,12 @@ from core.net_guard import (
     _SENSITIVE_CROSS_ORIGIN_HEADERS,
 )
 from core.secrets import mask_proxy_url, sanitize_error_text
+from core.stream_loop_guard import (
+    LoopHit,
+    StreamLoopMonitor,
+    is_retryable_stream_error,
+    strip_degenerate_thinking_tags,
+)
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 LLM_CONFIG_FILE = ROOT_DIR / "results" / "llm_config.json"
@@ -47,6 +55,119 @@ _CONFIG_LOCK = threading.Lock()
 _CALLS_LOCK = threading.Lock()
 _RECENT_CALLS: "collections.deque[Dict[str, Any]]" = collections.deque(maxlen=200)
 _RECENT_CALLS_KEY: str = ""
+
+_SINGLE_PROFILE_TRANSIENT_BACKOFF_S: Tuple[float, ...] = (0.8, 2.0, 4.0)
+_TRANSIENT_SSL_EOF_MARKERS: Tuple[str, ...] = (
+    "ssleoferror",
+    "eof occurred in violation of protocol",
+    "unexpected_eof_while_reading",
+    "remotedisconnected",
+    "remote end closed connection without response",
+    "connectionreseterror",
+    "connection reset by peer",
+    "connection aborted",
+    "broken pipe",
+    "brokenpipeerror",
+)
+
+
+def _is_transient_ssl_eof_error(exc: Optional[BaseException], err_msg: str = "") -> bool:
+    """判定是否为首 token/内容提交前的瞬态 SSL EOF / 远端断连错误（适用于单通道退避重试）。"""
+    if isinstance(exc, urllib.error.HTTPError):
+        return False
+    raw_msg = str(err_msg or "")
+    low_msg = raw_msg.lower()
+    if "已手动停止" in raw_msg or "manual stop" in low_msg or "aborted by user" in low_msg:
+        return False
+    if exc is not None:
+        visited: set[int] = set()
+        stack: List[Tuple[BaseException, int]] = [(exc, 0)]
+        matched_exc = False
+        while stack:
+            cur, depth = stack.pop()
+            if id(cur) in visited or depth > 6:
+                continue
+            visited.add(id(cur))
+            if isinstance(cur, urllib.error.HTTPError):
+                return False
+            if isinstance(cur, (ssl.SSLEOFError, http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError)):
+                matched_exc = True
+            else:
+                cls_name = type(cur).__name__.lower()
+                cur_txt = f"{cls_name} {cur}".lower()
+                if any(m in cur_txt for m in _TRANSIENT_SSL_EOF_MARKERS):
+                    matched_exc = True
+            for nxt in (
+                getattr(cur, "__cause__", None),
+                getattr(cur, "__context__", None),
+                getattr(cur, "reason", None),
+            ):
+                if isinstance(nxt, BaseException):
+                    stack.append((nxt, depth + 1))
+            for arg in getattr(cur, "args", ()) or ():
+                if isinstance(arg, BaseException):
+                    stack.append((arg, depth + 1))
+        if matched_exc:
+            return True
+    if any(m in low_msg for m in _TRANSIENT_SSL_EOF_MARKERS):
+        return True
+    return False
+
+
+def _sleep_cancellable(delay_s: float, stop_event: Optional[threading.Event] = None) -> bool:
+    """可取消休眠；若等待期间触发 stop_event 返回 True。"""
+    if delay_s <= 0:
+        return bool(stop_event is not None and stop_event.is_set())
+    if stop_event is not None:
+        return bool(stop_event.wait(delay_s))
+    time.sleep(delay_s)
+    return False
+
+
+def _extract_sse_error_code(err_obj: Any) -> Optional[int]:
+    if not isinstance(err_obj, dict):
+        return None
+    for k in ("status_code", "status", "code"):
+        v = err_obj.get(k)
+        if isinstance(v, int) and not isinstance(v, bool):
+            return v
+        if isinstance(v, str) and v.strip().isdigit():
+            try:
+                return int(v.strip())
+            except ValueError:
+                pass
+    return None
+
+
+def _prepare_openai_chat_messages(messages: List[Dict[str, Any]], system_prompt: str) -> List[Dict[str, Any]]:
+    """构造 OpenAI Chat 请求消息：剥离跨轮历史 reasoning_content，仅保留并清洗当前用户轮次的同轮思考链。"""
+    out: List[Dict[str, Any]] = []
+    if system_prompt:
+        out.append({"role": "system", "content": system_prompt})
+    last_user_idx = max(
+        (i for i, item in enumerate(messages) if isinstance(item, dict) and item.get("role") == "user"),
+        default=-1,
+    )
+    for idx, m in enumerate(messages):
+        if not isinstance(m, dict):
+            continue
+        entry = dict(m)
+        raw_rc = entry.pop("reasoning_content", None)
+        raw_th = entry.pop("thinking", None)
+        raw_r = entry.pop("reasoning", None)
+        entry.pop("thinking_blocks", None)
+        if entry.get("role") == "assistant" and idx > last_user_idx:
+            raw_reason = (
+                raw_rc
+                if str(raw_rc or "").strip()
+                else (raw_th if str(raw_th or "").strip() else raw_r)
+            )
+            if raw_reason and (entry.get("tool_calls") or raw_rc is not None):
+                cleaned_rc = strip_degenerate_thinking_tags(str(raw_reason)).strip()
+                if cleaned_rc:
+                    entry["reasoning_content"] = cleaned_rc
+        out.append(entry)
+    return out
 
 
 class LLMClientError(RuntimeError):
@@ -1011,10 +1132,7 @@ def _build_request_spec(
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
     else:
-        full_messages: List[Dict[str, Any]] = []
-        if system_prompt:
-            full_messages.append({"role": "system", "content": system_prompt})
-        full_messages.extend(messages)
+        full_messages = _prepare_openai_chat_messages(messages, system_prompt)
         payload = {
             "model": cfg["model"],
             "messages": full_messages,
@@ -1270,6 +1388,7 @@ def chat_completion(
     config_path: Optional[Path] = None,
     timeout: float = 90.0,
     max_tokens_override: Optional[int] = None,
+    stop_event: Optional[threading.Event] = None,
     session_id: str = "",
 ) -> Dict[str, Any]:
     """Invoke OpenAI Chat, OpenAI Responses, or Anthropic Messages with pure stdlib `urllib.request`."""
@@ -1288,32 +1407,54 @@ def chat_completion(
         raise LLMClientError(err_s) from exc
 
     opener = _build_opener(cfg.get("proxy_url", ""))
-    req = urllib.request.Request(
-        endpoint,
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
+    req_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
-    try:
-        with opener.open(req, timeout=timeout) as resp:
-            raw_bytes = resp.read()
-    except urllib.error.HTTPError as he:
-        err_s = sanitize_error_text(f"HTTP {he.code}: {_parse_http_error(he)}")
-        _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
-        raise LLMClientError(err_s, status_code=he.code) from he
-    except urllib.error.URLError as ue:
-        err_s = sanitize_error_text(f"网络请求失败: {ue.reason}")
-        _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
-        raise LLMClientError(err_s) from ue
-    except TimeoutError as te:
-        err_s = f"LLM 请求超时 ({int(timeout)}s)"
-        _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
-        raise LLMClientError(err_s) from te
-    except Exception as exc:
-        err_s = sanitize_error_text(f"LLM 调用异常: {exc}")
-        _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
-        raise LLMClientError(err_s) from exc
+    conn_attempt = 0
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            raise LLMClientError("已手动停止")
+        req = urllib.request.Request(
+            endpoint,
+            data=req_bytes,
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                raw_bytes = resp.read()
+            break
+        except urllib.error.HTTPError as he:
+            err_s = sanitize_error_text(f"HTTP {he.code}: {_parse_http_error(he)}")
+            _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
+            raise LLMClientError(err_s, status_code=he.code) from he
+        except urllib.error.URLError as ue:
+            if stop_event is not None and stop_event.is_set():
+                raise LLMClientError("已手动停止") from ue
+            err_s = sanitize_error_text(f"网络请求失败: {ue.reason}")
+            if _is_transient_ssl_eof_error(ue, err_s) and conn_attempt < len(_SINGLE_PROFILE_TRANSIENT_BACKOFF_S):
+                delay_s = _SINGLE_PROFILE_TRANSIENT_BACKOFF_S[conn_attempt]
+                conn_attempt += 1
+                if _sleep_cancellable(delay_s, stop_event):
+                    raise LLMClientError("已手动停止") from ue
+                continue
+            _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
+            raise LLMClientError(err_s) from ue
+        except TimeoutError as te:
+            err_s = f"LLM 请求超时 ({int(timeout)}s)"
+            _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
+            raise LLMClientError(err_s) from te
+        except Exception as exc:
+            if stop_event is not None and stop_event.is_set():
+                raise LLMClientError("已手动停止") from exc
+            err_s = sanitize_error_text(f"LLM 调用异常: {exc}")
+            if _is_transient_ssl_eof_error(exc, err_s) and conn_attempt < len(_SINGLE_PROFILE_TRANSIENT_BACKOFF_S):
+                delay_s = _SINGLE_PROFILE_TRANSIENT_BACKOFF_S[conn_attempt]
+                conn_attempt += 1
+                if _sleep_cancellable(delay_s, stop_event):
+                    raise LLMClientError("已手动停止") from exc
+                continue
+            _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
+            raise LLMClientError(err_s) from exc
 
     try:
         data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
@@ -1372,6 +1513,8 @@ def stream_chat_completion(
     t_start = time.perf_counter()
     cfg = _merge_runtime_config(config_override, config_path=config_path)
     max_tok = max_tokens_override if max_tokens_override is not None else cfg["max_tokens"]
+    prof_id = str(cfg.get("profile_id") or "")
+    prof_name = str(cfg.get("profile_name") or cfg["model"])
 
     def _fire(ev: Dict[str, Any]) -> None:
         if callable(on_event):
@@ -1380,17 +1523,62 @@ def stream_chat_completion(
             except Exception:
                 pass
 
+    def _make_aborted_res(
+        *,
+        partial_content: str = "",
+        partial_thinking: str = "",
+        prompt_t: int = 0,
+        comp_t: int = 0,
+        cache_r: int = 0,
+        cache_w: int = 0,
+        first_token_at: Optional[float] = None,
+        model_used: str = "",
+    ) -> Dict[str, Any]:
+        lat_ms = round((time.perf_counter() - t_start) * 1000, 1)
+        ttft_ms = round((first_token_at - t_start) * 1000, 1) if first_token_at is not None else lat_ms
+        return {
+            "ok": False,
+            "aborted": True,
+            "content": partial_content,
+            "thinking": partial_thinking,
+            "partial_content": partial_content,
+            "partial_thinking": partial_thinking,
+            "tool_calls": [],
+            "usage": {"prompt_tokens": prompt_t, "completion_tokens": comp_t, "total_tokens": prompt_t + comp_t},
+            "input_tokens": prompt_t,
+            "output_tokens": comp_t,
+            "cache_read_tokens": cache_r,
+            "cache_write_tokens": cache_w,
+            "cache_hit_pct": min(100, max(0, round(cache_r / prompt_t * 100))) if prompt_t > 0 else 0,
+            "latency_ms": lat_ms,
+            "ttft_ms": ttft_ms,
+            "tok_s": 0.0,
+            "model": model_used or cfg["model"],
+            "profile_id": prof_id,
+            "profile_name": prof_name,
+            "finish_reason": "aborted",
+            "stop_reason": "aborted",
+            "effective_max_tokens": int(max_tok),
+            "truncated_tool_calls": False,
+        }
+
     if cfg.get("streaming") is False:
-        res = chat_completion(
-            messages=messages,
-            tools=tools,
-            system_prompt=system_prompt,
-            config_override=config_override,
-            config_path=config_path,
-            timeout=timeout,
-            max_tokens_override=max_tokens_override,
-            session_id=session_id,
-        )
+        try:
+            res = chat_completion(
+                messages=messages,
+                tools=tools,
+                system_prompt=system_prompt,
+                config_override=config_override,
+                config_path=config_path,
+                timeout=timeout,
+                max_tokens_override=max_tokens_override,
+                stop_event=stop_event,
+                session_id=session_id,
+            )
+        except LLMClientError:
+            if stop_event is not None and stop_event.is_set():
+                return _make_aborted_res()
+            raise
         if res.get("thinking"):
             _fire({"type": "thinking_delta", "delta": str(res["thinking"])})
         if res.get("content"):
@@ -1418,345 +1606,524 @@ def stream_chat_completion(
         )
         return opener.open(req, timeout=timeout)
 
-    try:
-        resp = _open_stream(payload)
-    except urllib.error.HTTPError as he:
-        err_detail = _parse_http_error(he)
-        if fmt == "openai" and include_stream_opts and he.code == 400 and "stream_options" in err_detail.lower():
-            fmt, endpoint, headers, payload = _build_request_spec(
-                messages, tools, system_prompt, cfg, int(max_tok), stream=True, include_stream_options=False
-            )
+    def _safe_close_resp(r: Any) -> None:
+        if r is not None and hasattr(r, "close"):
             try:
-                resp = _open_stream(payload)
-            except urllib.error.HTTPError as he2:
-                err_s = f"HTTP {he2.code}: {_parse_http_error(he2)}"
-                _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
-                raise LLMClientError(err_s, status_code=he2.code) from he2
-            except Exception as exc2:
-                err_s = f"LLM 流式调用异常: {exc2}"
-                _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
-                raise LLMClientError(err_s) from exc2
-        else:
-            err_s = f"HTTP {he.code}: {err_detail}"
-            _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
-            raise LLMClientError(err_s, status_code=he.code) from he
-    except urllib.error.URLError as ue:
-        err_s = f"网络请求失败: {ue.reason}"
-        _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
-        raise LLMClientError(err_s) from ue
-    except TimeoutError as te:
-        err_s = f"LLM 流式请求超时 ({int(timeout)}s)"
-        _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
-        raise LLMClientError(err_s) from te
-    except Exception as exc:
-        err_s = f"LLM 流式调用异常: {exc}"
-        _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
-        raise LLMClientError(err_s) from exc
+                r.close()
+            except Exception:
+                pass
 
-    content_parts: List[str] = []
-    thinking_parts: List[str] = []
-    # OpenAI tool_calls by index / Anthropic blocks by index / Responses by call_id or item_id
-    tc_map: Dict[Any, Dict[str, Any]] = {}
-    tc_order: List[Any] = []
-    anth_block_types: Dict[int, str] = {}
+    conn_attempt = 0
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            return _make_aborted_res()
 
-    model_used = cfg["model"]
-    raw_fr = ""
-    prompt_t = 0
-    comp_t = 0
-    cache_r = 0
-    cache_w = 0
-    first_token_at: Optional[float] = None
-    aborted = False
-    sse_error = ""
-
-    def _mark_first_token() -> None:
-        nonlocal first_token_at
-        if first_token_at is None:
-            first_token_at = time.perf_counter()
-
-    try:
-        with resp:
-            ctype = str(resp.headers.get("Content-Type") or "").lower()
-            # Graceful fallback if upstream proxy ignored stream=true and returned JSON
-            if "application/json" in ctype and "text/event-stream" not in ctype:
-                raw_bytes = resp.read()
-                data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
-                if not isinstance(data, dict):
-                    raise LLMClientError("LLM 响应根节点非 JSON 对象")
-                res = _parse_non_stream_json_response(data, fmt, cfg, int(max_tok), t_start)
-                if res.get("thinking"):
-                    _fire({"type": "thinking_delta", "delta": res["thinking"]})
-                if res.get("content"):
-                    _fire({"type": "text_delta", "delta": res["content"]})
-                _emit_call_log(
-                    cfg, fmt, t_start, ok=True, session_id=session_id,
-                    model_used=res["model"], in_t=res["input_tokens"], out_t=res["output_tokens"],
-                    cache_r=res["cache_read_tokens"], cache_w=res["cache_write_tokens"],
-                    ttft_ms=res["ttft_ms"], tok_s=res["tok_s"], req_body=payload,
-                    resp_body={"content": res["content"][:2000], "tool_calls": res["tool_calls"], "usage": res["usage"]},
+        try:
+            resp = _open_stream(payload)
+        except urllib.error.HTTPError as he:
+            err_detail = _parse_http_error(he)
+            if fmt == "openai" and include_stream_opts and he.code == 400 and "stream_options" in err_detail.lower():
+                include_stream_opts = False
+                fmt, endpoint, headers, payload = _build_request_spec(
+                    messages, tools, system_prompt, cfg, int(max_tok), stream=True, include_stream_options=False
                 )
-                return res
-
-            cur_event_name = ""
-            while True:
-                if stop_event is not None and stop_event.is_set():
-                    aborted = True
-                    break
-                raw_line = resp.readline()
-                if not raw_line:
-                    break
-                if stop_event is not None and stop_event.is_set():
-                    aborted = True
-                    break
-                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-                if not line:
-                    cur_event_name = ""
-                    continue
-                if line.startswith(":"):
-                    continue
-                if line.startswith("event:"):
-                    cur_event_name = line[6:].strip()
-                    continue
-                if not line.startswith("data:"):
-                    # Handle proxies that send a raw JSON error line without SSE prefix
-                    if line.startswith("{"):
-                        try:
-                            err_j = json.loads(line)
-                            if isinstance(err_j, dict) and err_j.get("error"):
-                                err_o = err_j["error"]
-                                sse_error = err_o.get("message") if isinstance(err_o, dict) else str(err_o)
-                                break
-                        except Exception:
-                            pass
-                    continue
-                data_str = line[5:].strip()
-                if not data_str:
-                    continue
-                if data_str == "[DONE]":
-                    break
                 try:
-                    ev = json.loads(data_str)
-                except Exception:
-                    continue
-                if not isinstance(ev, dict):
-                    continue
+                    resp = _open_stream(payload)
+                except urllib.error.HTTPError as he2:
+                    err_s = f"HTTP {he2.code}: {_parse_http_error(he2)}"
+                    _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
+                    raise LLMClientError(err_s, status_code=he2.code) from he2
+                except Exception as exc2:
+                    if stop_event is not None and stop_event.is_set():
+                        return _make_aborted_res()
+                    err_s = sanitize_error_text(f"LLM 流式调用异常: {exc2}")
+                    if _is_transient_ssl_eof_error(exc2, err_s) and conn_attempt < len(_SINGLE_PROFILE_TRANSIENT_BACKOFF_S):
+                        delay_s = _SINGLE_PROFILE_TRANSIENT_BACKOFF_S[conn_attempt]
+                        conn_attempt += 1
+                        _fire({
+                            "type": "llm_notice",
+                            "kind": "network_retry",
+                            "level": "warn",
+                            "title": f"[{prof_name}] 瞬态断连，{delay_s:.1f}s 后重试 #{conn_attempt}",
+                            "detail": err_s,
+                            "profile_name": prof_name,
+                            "model": cfg["model"],
+                        })
+                        if _sleep_cancellable(delay_s, stop_event):
+                            return _make_aborted_res()
+                        continue
+                    _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
+                    raise LLMClientError(err_s) from exc2
+            else:
+                err_s = f"HTTP {he.code}: {err_detail}"
+                _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
+                raise LLMClientError(err_s, status_code=he.code) from he
+        except urllib.error.URLError as ue:
+            if stop_event is not None and stop_event.is_set():
+                return _make_aborted_res()
+            err_s = sanitize_error_text(f"网络请求失败: {ue.reason}")
+            if _is_transient_ssl_eof_error(ue, err_s) and conn_attempt < len(_SINGLE_PROFILE_TRANSIENT_BACKOFF_S):
+                delay_s = _SINGLE_PROFILE_TRANSIENT_BACKOFF_S[conn_attempt]
+                conn_attempt += 1
+                _fire({
+                    "type": "llm_notice",
+                    "kind": "network_retry",
+                    "level": "warn",
+                    "title": f"[{prof_name}] 瞬态断连，{delay_s:.1f}s 后重试 #{conn_attempt}",
+                    "detail": err_s,
+                    "profile_name": prof_name,
+                    "model": cfg["model"],
+                })
+                if _sleep_cancellable(delay_s, stop_event):
+                    return _make_aborted_res()
+                continue
+            _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
+            raise LLMClientError(err_s) from ue
+        except TimeoutError as te:
+            err_s = f"LLM 流式请求超时 ({int(timeout)}s)"
+            _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
+            raise LLMClientError(err_s) from te
+        except Exception as exc:
+            if stop_event is not None and stop_event.is_set():
+                return _make_aborted_res()
+            err_s = sanitize_error_text(f"LLM 流式调用异常: {exc}")
+            if _is_transient_ssl_eof_error(exc, err_s) and conn_attempt < len(_SINGLE_PROFILE_TRANSIENT_BACKOFF_S):
+                delay_s = _SINGLE_PROFILE_TRANSIENT_BACKOFF_S[conn_attempt]
+                conn_attempt += 1
+                _fire({
+                    "type": "llm_notice",
+                    "kind": "network_retry",
+                    "level": "warn",
+                    "title": f"[{prof_name}] 瞬态断连，{delay_s:.1f}s 后重试 #{conn_attempt}",
+                    "detail": err_s,
+                    "profile_name": prof_name,
+                    "model": cfg["model"],
+                })
+                if _sleep_cancellable(delay_s, stop_event):
+                    return _make_aborted_res()
+                continue
+            _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
+            raise LLMClientError(err_s) from exc
 
-                if fmt == "anthropic":
-                    ev_type = str(ev.get("type") or cur_event_name or "")
-                    if ev_type == "error":
-                        eo = ev.get("error") or {}
-                        sse_error = eo.get("message") if isinstance(eo, dict) else str(eo)
+        content_parts: List[str] = []
+        thinking_parts: List[str] = []
+        # OpenAI tool_calls by index / Anthropic blocks by index / Responses by call_id or item_id
+        tc_map: Dict[Any, Dict[str, Any]] = {}
+        tc_order: List[Any] = []
+        anth_block_types: Dict[int, str] = {}
+
+        model_used = cfg["model"]
+        raw_fr = ""
+        prompt_t = 0
+        comp_t = 0
+        cache_r = 0
+        cache_w = 0
+        first_token_at: Optional[float] = None
+        aborted = False
+        sse_error = ""
+        sse_error_code: Optional[int] = None
+        loop_hit: Optional[LoopHit] = None
+        mid_read_error = ""
+        retry_pre_first_token = False
+        loop_mon = StreamLoopMonitor()
+
+        def _mark_first_token() -> None:
+            nonlocal first_token_at
+            if first_token_at is None:
+                first_token_at = time.perf_counter()
+
+        try:
+            with resp:
+                ctype = str(resp.headers.get("Content-Type") or "").lower()
+                # Graceful fallback if upstream proxy ignored stream=true and returned JSON
+                if "application/json" in ctype and "text/event-stream" not in ctype:
+                    raw_bytes = resp.read()
+                    data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+                    if not isinstance(data, dict):
+                        raise LLMClientError("LLM 响应根节点非 JSON 对象")
+                    res = _parse_non_stream_json_response(data, fmt, cfg, int(max_tok), t_start)
+                    if res.get("thinking"):
+                        _fire({"type": "thinking_delta", "delta": res["thinking"]})
+                    if res.get("content"):
+                        _fire({"type": "text_delta", "delta": res["content"]})
+                    _emit_call_log(
+                        cfg, fmt, t_start, ok=True, session_id=session_id,
+                        model_used=res["model"], in_t=res["input_tokens"], out_t=res["output_tokens"],
+                        cache_r=res["cache_read_tokens"], cache_w=res["cache_write_tokens"],
+                        ttft_ms=res["ttft_ms"], tok_s=res["tok_s"], req_body=payload,
+                        resp_body={"content": res["content"][:2000], "tool_calls": res["tool_calls"], "usage": res["usage"]},
+                    )
+                    return res
+
+                cur_event_name = ""
+                while True:
+                    if stop_event is not None and stop_event.is_set():
+                        aborted = True
                         break
-                    if ev_type == "message_start":
-                        msg_obj = ev.get("message") or {}
-                        if isinstance(msg_obj, dict):
-                            if msg_obj.get("model"):
-                                model_used = str(msg_obj["model"])
-                            u_m = msg_obj.get("usage")
-                            if isinstance(u_m, dict):
-                                p0, c0, cr0, cw0 = _extract_usage_metrics(u_m, fmt)
-                                prompt_t = max(prompt_t, p0)
-                                comp_t = max(comp_t, c0)
-                                cache_r = max(cache_r, cr0)
-                                cache_w = max(cache_w, cw0)
-                    elif ev_type == "content_block_start":
-                        idx = int(ev.get("index") or 0)
-                        cb = ev.get("content_block") or {}
-                        if isinstance(cb, dict):
-                            btype = str(cb.get("type") or "")
-                            anth_block_types[idx] = btype
-                            if btype == "tool_use":
+                    raw_line = resp.readline()
+                    if not raw_line:
+                        break
+                    if stop_event is not None and stop_event.is_set():
+                        aborted = True
+                        break
+                    line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                    if not line:
+                        cur_event_name = ""
+                        continue
+                    if line.startswith(":"):
+                        continue
+                    if line.startswith("event:"):
+                        cur_event_name = line[6:].strip()
+                        continue
+                    if not line.startswith("data:"):
+                        # Handle proxies that send a raw JSON error line without SSE prefix
+                        if line.startswith("{"):
+                            try:
+                                err_j = json.loads(line)
+                                if isinstance(err_j, dict) and err_j.get("error"):
+                                    err_o = err_j["error"]
+                                    sse_error = err_o.get("message") if isinstance(err_o, dict) else str(err_o)
+                                    sse_error_code = _extract_sse_error_code(err_o)
+                                    break
+                            except Exception:
+                                pass
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str:
+                        continue
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        ev = json.loads(data_str)
+                    except Exception:
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
+
+                    if fmt == "anthropic":
+                        ev_type = str(ev.get("type") or cur_event_name or "")
+                        if ev_type == "error":
+                            eo = ev.get("error") or {}
+                            sse_error = eo.get("message") if isinstance(eo, dict) else str(eo)
+                            sse_error_code = _extract_sse_error_code(eo)
+                            break
+                        if ev_type == "message_start":
+                            msg_obj = ev.get("message") or {}
+                            if isinstance(msg_obj, dict):
+                                if msg_obj.get("model"):
+                                    model_used = str(msg_obj["model"])
+                                u_m = msg_obj.get("usage")
+                                if isinstance(u_m, dict):
+                                    p0, c0, cr0, cw0 = _extract_usage_metrics(u_m, fmt)
+                                    prompt_t = max(prompt_t, p0)
+                                    comp_t = max(comp_t, c0)
+                                    cache_r = max(cache_r, cr0)
+                                    cache_w = max(cache_w, cw0)
+                        elif ev_type == "content_block_start":
+                            idx = int(ev.get("index") or 0)
+                            cb = ev.get("content_block") or {}
+                            if isinstance(cb, dict):
+                                btype = str(cb.get("type") or "")
+                                anth_block_types[idx] = btype
+                                if btype == "tool_use":
+                                    tc_map[idx] = {
+                                        "id": str(cb.get("id") or f"toolu_{idx}"),
+                                        "name": str(cb.get("name") or ""),
+                                        "args_parts": [],
+                                    }
+                                    tc_order.append(idx)
+                                    _mark_first_token()
+                                    _fire({"type": "tool_call_delta", "name": tc_map[idx]["name"], "delta": ""})
+                                elif btype == "text" and cb.get("text"):
+                                    txt = str(cb["text"])
+                                    hit = loop_mon.feed("text", txt)
+                                    if hit is not None:
+                                        loop_hit = hit
+                                        _safe_close_resp(resp)
+                                        break
+                                    content_parts.append(txt)
+                                    _mark_first_token()
+                                    _fire({"type": "text_delta", "delta": txt})
+                                elif btype == "thinking" and cb.get("thinking"):
+                                    th = str(cb["thinking"])
+                                    hit = loop_mon.feed("thinking", th)
+                                    if hit is not None:
+                                        loop_hit = hit
+                                        _safe_close_resp(resp)
+                                        break
+                                    thinking_parts.append(th)
+                                    _mark_first_token()
+                                    _fire({"type": "thinking_delta", "delta": th})
+                        elif ev_type == "content_block_delta":
+                            idx = int(ev.get("index") or 0)
+                            delta = ev.get("delta") or {}
+                            if not isinstance(delta, dict):
+                                continue
+                            dtype = str(delta.get("type") or "")
+                            if dtype == "text_delta":
+                                txt = str(delta.get("text") or "")
+                                if txt:
+                                    hit = loop_mon.feed("text", txt)
+                                    if hit is not None:
+                                        loop_hit = hit
+                                        _safe_close_resp(resp)
+                                        break
+                                    content_parts.append(txt)
+                                    _mark_first_token()
+                                    _fire({"type": "text_delta", "delta": txt})
+                            elif dtype == "thinking_delta":
+                                th = str(delta.get("thinking") or "")
+                                if th:
+                                    hit = loop_mon.feed("thinking", th)
+                                    if hit is not None:
+                                        loop_hit = hit
+                                        _safe_close_resp(resp)
+                                        break
+                                    thinking_parts.append(th)
+                                    _mark_first_token()
+                                    _fire({"type": "thinking_delta", "delta": th})
+                            elif dtype == "input_json_delta":
+                                part = str(delta.get("partial_json") or "")
+                                if part and idx in tc_map:
+                                    tc_map[idx]["args_parts"].append(part)
+                                    _mark_first_token()
+                                    _fire({"type": "tool_call_delta", "name": tc_map[idx]["name"], "delta": part})
+                        elif ev_type == "message_delta":
+                            delta = ev.get("delta") or {}
+                            if isinstance(delta, dict) and delta.get("stop_reason"):
+                                raw_fr = str(delta["stop_reason"])
+                            u_d = ev.get("usage")
+                            if isinstance(u_d, dict):
+                                if u_d.get("output_tokens") is not None:
+                                    comp_t = max(comp_t, _safe_nonneg_int(u_d.get("output_tokens")))
+                                if u_d.get("input_tokens") is not None:
+                                    p1, c1, cr1, cw1 = _extract_usage_metrics(u_d, fmt)
+                                    prompt_t = max(prompt_t, p1)
+                                    comp_t = max(comp_t, c1)
+                                    cache_r = max(cache_r, cr1)
+                                    cache_w = max(cache_w, cw1)
+                        elif ev_type == "message_stop":
+                            break
+
+                    elif fmt == "openai-responses":
+                        ev_type = str(ev.get("type") or cur_event_name or "")
+                        if ev_type == "error":
+                            eo = ev.get("error") or {}
+                            sse_error = eo.get("message") if isinstance(eo, dict) else str(eo)
+                            sse_error_code = _extract_sse_error_code(eo)
+                            break
+                        if ev_type == "response.output_text.delta":
+                            txt = str(ev.get("delta") or "")
+                            if txt:
+                                hit = loop_mon.feed("text", txt)
+                                if hit is not None:
+                                    loop_hit = hit
+                                    _safe_close_resp(resp)
+                                    break
+                                content_parts.append(txt)
+                                _mark_first_token()
+                                _fire({"type": "text_delta", "delta": txt})
+                        elif ev_type in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta", "response.reasoning.delta"):
+                            th = str(ev.get("delta") or "")
+                            if th:
+                                hit = loop_mon.feed("thinking", th)
+                                if hit is not None:
+                                    loop_hit = hit
+                                    _safe_close_resp(resp)
+                                    break
+                                thinking_parts.append(th)
+                                _mark_first_token()
+                                _fire({"type": "thinking_delta", "delta": th})
+                        elif ev_type == "response.output_item.added":
+                            item = ev.get("item") or {}
+                            if isinstance(item, dict) and item.get("type") == "function_call":
+                                key = str(item.get("id") or item.get("call_id") or f"fc_{len(tc_order)}")
+                                tc_map[key] = {
+                                    "id": str(item.get("call_id") or item.get("id") or key),
+                                    "name": str(item.get("name") or ""),
+                                    "args_parts": [],
+                                }
+                                if key not in tc_order:
+                                    tc_order.append(key)
+                                _mark_first_token()
+                                _fire({"type": "tool_call_delta", "name": tc_map[key]["name"], "delta": ""})
+                        elif ev_type == "response.function_call_arguments.delta":
+                            key = str(ev.get("item_id") or ev.get("call_id") or (tc_order[-1] if tc_order else "fc_0"))
+                            part = str(ev.get("delta") or "")
+                            if key not in tc_map:
+                                tc_map[key] = {"id": key, "name": str(ev.get("name") or ""), "args_parts": []}
+                                tc_order.append(key)
+                            if part:
+                                tc_map[key]["args_parts"].append(part)
+                                _mark_first_token()
+                                _fire({"type": "tool_call_delta", "name": tc_map[key]["name"], "delta": part})
+                        elif ev_type == "response.failed":
+                            r_obj = ev.get("response") or {}
+                            eo = (r_obj.get("error") if isinstance(r_obj, dict) else None) or ev.get("error") or {}
+                            sse_error = eo.get("message") if isinstance(eo, dict) else str(eo or "response.failed")
+                            sse_error_code = _extract_sse_error_code(eo)
+                            break
+                        elif ev_type in ("response.completed", "response.incomplete"):
+                            r_obj = ev.get("response") or {}
+                            if isinstance(r_obj, dict):
+                                if r_obj.get("model"):
+                                    model_used = str(r_obj["model"])
+                                raw_fr = str(r_obj.get("status") or ("incomplete" if ev_type == "response.incomplete" else "completed"))
+                                u_r = r_obj.get("usage")
+                                if isinstance(u_r, dict):
+                                    p1, c1, cr1, cw1 = _extract_usage_metrics(u_r, fmt)
+                                    prompt_t, comp_t, cache_r, cache_w = p1, c1, cr1, cw1
+
+                    else:
+                        # OpenAI Chat Completions SSE
+                        if ev.get("error") and not ev.get("choices"):
+                            eo = ev["error"]
+                            sse_error = eo.get("message") if isinstance(eo, dict) else str(eo)
+                            sse_error_code = _extract_sse_error_code(eo)
+                            break
+                        if ev.get("model"):
+                            model_used = str(ev["model"])
+                        if isinstance(ev.get("usage"), dict):
+                            p1, c1, cr1, cw1 = _extract_usage_metrics(ev["usage"], fmt)
+                            if p1 or c1:
+                                prompt_t, comp_t, cache_r, cache_w = p1, c1, cr1, cw1
+                        choices = ev.get("choices") or []
+                        if not choices or not isinstance(choices[0], dict):
+                            continue
+                        c0 = choices[0]
+                        if c0.get("finish_reason"):
+                            raw_fr = str(c0["finish_reason"])
+                        delta = c0.get("delta") or {}
+                        if not isinstance(delta, dict):
+                            continue
+                        d_think = delta.get("reasoning_content")
+                        if d_think is None:
+                            d_think = delta.get("reasoning")
+                        if isinstance(d_think, str) and d_think:
+                            hit = loop_mon.feed("thinking", d_think)
+                            if hit is not None:
+                                loop_hit = hit
+                                _safe_close_resp(resp)
+                                break
+                            thinking_parts.append(d_think)
+                            _mark_first_token()
+                            _fire({"type": "thinking_delta", "delta": d_think})
+                        d_content = delta.get("content")
+                        if not (isinstance(d_content, str) and d_content):
+                            d_content = delta.get("refusal")
+                        if isinstance(d_content, str) and d_content:
+                            hit = loop_mon.feed("text", d_content)
+                            if hit is not None:
+                                loop_hit = hit
+                                _safe_close_resp(resp)
+                                break
+                            content_parts.append(d_content)
+                            _mark_first_token()
+                            _fire({"type": "text_delta", "delta": d_content})
+                        for tc in delta.get("tool_calls") or []:
+                            if not isinstance(tc, dict):
+                                continue
+                            idx = tc.get("index")
+                            if idx is None:
+                                idx = len(tc_order)
+                            if idx not in tc_map:
                                 tc_map[idx] = {
-                                    "id": str(cb.get("id") or f"toolu_{idx}"),
-                                    "name": str(cb.get("name") or ""),
+                                    "id": str(tc.get("id") or f"call_{len(tc_order) + 1}"),
+                                    "name": "",
                                     "args_parts": [],
                                 }
                                 tc_order.append(idx)
-                                _mark_first_token()
-                                _fire({"type": "tool_call_delta", "name": tc_map[idx]["name"], "delta": ""})
-                            elif btype == "text" and cb.get("text"):
-                                txt = str(cb["text"])
-                                content_parts.append(txt)
-                                _mark_first_token()
-                                _fire({"type": "text_delta", "delta": txt})
-                            elif btype == "thinking" and cb.get("thinking"):
-                                th = str(cb["thinking"])
-                                thinking_parts.append(th)
-                                _mark_first_token()
-                                _fire({"type": "thinking_delta", "delta": th})
-                    elif ev_type == "content_block_delta":
-                        idx = int(ev.get("index") or 0)
-                        delta = ev.get("delta") or {}
-                        if not isinstance(delta, dict):
-                            continue
-                        dtype = str(delta.get("type") or "")
-                        if dtype == "text_delta":
-                            txt = str(delta.get("text") or "")
-                            if txt:
-                                content_parts.append(txt)
-                                _mark_first_token()
-                                _fire({"type": "text_delta", "delta": txt})
-                        elif dtype == "thinking_delta":
-                            th = str(delta.get("thinking") or "")
-                            if th:
-                                thinking_parts.append(th)
-                                _mark_first_token()
-                                _fire({"type": "thinking_delta", "delta": th})
-                        elif dtype == "input_json_delta":
-                            part = str(delta.get("partial_json") or "")
-                            if part and idx in tc_map:
-                                tc_map[idx]["args_parts"].append(part)
-                                _mark_first_token()
-                                _fire({"type": "tool_call_delta", "name": tc_map[idx]["name"], "delta": part})
-                    elif ev_type == "message_delta":
-                        delta = ev.get("delta") or {}
-                        if isinstance(delta, dict) and delta.get("stop_reason"):
-                            raw_fr = str(delta["stop_reason"])
-                        u_d = ev.get("usage")
-                        if isinstance(u_d, dict):
-                            if u_d.get("output_tokens") is not None:
-                                comp_t = max(comp_t, _safe_nonneg_int(u_d.get("output_tokens")))
-                            if u_d.get("input_tokens") is not None:
-                                p1, c1, cr1, cw1 = _extract_usage_metrics(u_d, fmt)
-                                prompt_t = max(prompt_t, p1)
-                                comp_t = max(comp_t, c1)
-                                cache_r = max(cache_r, cr1)
-                                cache_w = max(cache_w, cw1)
-                    elif ev_type == "message_stop":
-                        break
-
-                elif fmt == "openai-responses":
-                    ev_type = str(ev.get("type") or cur_event_name or "")
-                    if ev_type == "error":
-                        eo = ev.get("error") or {}
-                        sse_error = eo.get("message") if isinstance(eo, dict) else str(eo)
-                        break
-                    if ev_type == "response.output_text.delta":
-                        txt = str(ev.get("delta") or "")
-                        if txt:
-                            content_parts.append(txt)
-                            _mark_first_token()
-                            _fire({"type": "text_delta", "delta": txt})
-                    elif ev_type in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta", "response.reasoning.delta"):
-                        th = str(ev.get("delta") or "")
-                        if th:
-                            thinking_parts.append(th)
-                            _mark_first_token()
-                            _fire({"type": "thinking_delta", "delta": th})
-                    elif ev_type == "response.output_item.added":
-                        item = ev.get("item") or {}
-                        if isinstance(item, dict) and item.get("type") == "function_call":
-                            key = str(item.get("id") or item.get("call_id") or f"fc_{len(tc_order)}")
-                            tc_map[key] = {
-                                "id": str(item.get("call_id") or item.get("id") or key),
-                                "name": str(item.get("name") or ""),
-                                "args_parts": [],
-                            }
-                            if key not in tc_order:
-                                tc_order.append(key)
-                            _mark_first_token()
-                            _fire({"type": "tool_call_delta", "name": tc_map[key]["name"], "delta": ""})
-                    elif ev_type == "response.function_call_arguments.delta":
-                        key = str(ev.get("item_id") or ev.get("call_id") or (tc_order[-1] if tc_order else "fc_0"))
-                        part = str(ev.get("delta") or "")
-                        if key not in tc_map:
-                            tc_map[key] = {"id": key, "name": str(ev.get("name") or ""), "args_parts": []}
-                            tc_order.append(key)
-                        if part:
-                            tc_map[key]["args_parts"].append(part)
-                            _mark_first_token()
-                            _fire({"type": "tool_call_delta", "name": tc_map[key]["name"], "delta": part})
-                    elif ev_type in ("response.completed", "response.incomplete"):
-                        r_obj = ev.get("response") or {}
-                        if isinstance(r_obj, dict):
-                            if r_obj.get("model"):
-                                model_used = str(r_obj["model"])
-                            raw_fr = str(r_obj.get("status") or ("incomplete" if ev_type == "response.incomplete" else "completed"))
-                            u_r = r_obj.get("usage")
-                            if isinstance(u_r, dict):
-                                p1, c1, cr1, cw1 = _extract_usage_metrics(u_r, fmt)
-                                prompt_t, comp_t, cache_r, cache_w = p1, c1, cr1, cw1
-
+                            elif tc.get("id"):
+                                tc_map[idx]["id"] = str(tc["id"])
+                            fn = tc.get("function") or {}
+                            if isinstance(fn, dict):
+                                if fn.get("name"):
+                                    tc_map[idx]["name"] += str(fn["name"])
+                                arg_d = fn.get("arguments")
+                                if isinstance(arg_d, str) and arg_d:
+                                    tc_map[idx]["args_parts"].append(arg_d)
+                                    _mark_first_token()
+                                    _fire({"type": "tool_call_delta", "name": tc_map[idx]["name"], "delta": arg_d})
+                                elif fn.get("name"):
+                                    _mark_first_token()
+                                    _fire({"type": "tool_call_delta", "name": tc_map[idx]["name"], "delta": ""})
+        except LLMClientError:
+            raise
+        except Exception as exc:
+            if stop_event is not None and stop_event.is_set():
+                aborted = True
+            else:
+                has_committed = first_token_at is not None or bool(content_parts or thinking_parts or tc_map)
+                err_s = sanitize_error_text(f"LLM 流式输出中途中断: {exc}")
+                if not has_committed and _is_transient_ssl_eof_error(exc, err_s) and conn_attempt < len(_SINGLE_PROFILE_TRANSIENT_BACKOFF_S):
+                    delay_s = _SINGLE_PROFILE_TRANSIENT_BACKOFF_S[conn_attempt]
+                    conn_attempt += 1
+                    _fire({
+                        "type": "llm_notice",
+                        "kind": "network_retry",
+                        "level": "warn",
+                        "title": f"[{prof_name}] 首包前瞬态断连，{delay_s:.1f}s 后重试 #{conn_attempt}",
+                        "detail": err_s,
+                        "profile_name": prof_name,
+                        "model": model_used,
+                    })
+                    if _sleep_cancellable(delay_s, stop_event):
+                        return _make_aborted_res(model_used=model_used)
+                    retry_pre_first_token = True
+                elif has_committed:
+                    mid_read_error = err_s
                 else:
-                    # OpenAI Chat Completions SSE
-                    if ev.get("error") and not ev.get("choices"):
-                        eo = ev["error"]
-                        sse_error = eo.get("message") if isinstance(eo, dict) else str(eo)
-                        break
-                    if ev.get("model"):
-                        model_used = str(ev["model"])
-                    if isinstance(ev.get("usage"), dict):
-                        p1, c1, cr1, cw1 = _extract_usage_metrics(ev["usage"], fmt)
-                        if p1 or c1:
-                            prompt_t, comp_t, cache_r, cache_w = p1, c1, cr1, cw1
-                    choices = ev.get("choices") or []
-                    if not choices or not isinstance(choices[0], dict):
-                        continue
-                    c0 = choices[0]
-                    if c0.get("finish_reason"):
-                        raw_fr = str(c0["finish_reason"])
-                    delta = c0.get("delta") or {}
-                    if not isinstance(delta, dict):
-                        continue
-                    d_think = delta.get("reasoning_content")
-                    if d_think is None:
-                        d_think = delta.get("reasoning")
-                    if isinstance(d_think, str) and d_think:
-                        thinking_parts.append(d_think)
-                        _mark_first_token()
-                        _fire({"type": "thinking_delta", "delta": d_think})
-                    d_content = delta.get("content")
-                    if isinstance(d_content, str) and d_content:
-                        content_parts.append(d_content)
-                        _mark_first_token()
-                        _fire({"type": "text_delta", "delta": d_content})
-                    for tc in delta.get("tool_calls") or []:
-                        if not isinstance(tc, dict):
-                            continue
-                        idx = tc.get("index")
-                        if idx is None:
-                            idx = len(tc_order)
-                        if idx not in tc_map:
-                            tc_map[idx] = {
-                                "id": str(tc.get("id") or f"call_{len(tc_order) + 1}"),
-                                "name": "",
-                                "args_parts": [],
-                            }
-                            tc_order.append(idx)
-                        elif tc.get("id"):
-                            tc_map[idx]["id"] = str(tc["id"])
-                        fn = tc.get("function") or {}
-                        if isinstance(fn, dict):
-                            if fn.get("name"):
-                                tc_map[idx]["name"] += str(fn["name"])
-                            arg_d = fn.get("arguments")
-                            if isinstance(arg_d, str) and arg_d:
-                                tc_map[idx]["args_parts"].append(arg_d)
-                                _mark_first_token()
-                                _fire({"type": "tool_call_delta", "name": tc_map[idx]["name"], "delta": arg_d})
-                            elif fn.get("name"):
-                                _mark_first_token()
-                                _fire({"type": "tool_call_delta", "name": tc_map[idx]["name"], "delta": ""})
-    except Exception as exc:
-        if stop_event is not None and stop_event.is_set():
-            aborted = True
-        else:
-            err_s = f"LLM 流式读取中断: {exc}"
-            _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
-            raise LLMClientError(err_s) from exc
+                    _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
+                    raise LLMClientError(err_s) from exc
+
+        if retry_pre_first_token:
+            continue
+        break
 
     from core.llm_context import split_inline_thinking_tags
 
     content, thinking = split_inline_thinking_tags("".join(content_parts), "".join(thinking_parts))
     if aborted:
+        return _make_aborted_res(
+            partial_content=content,
+            partial_thinking=thinking,
+            prompt_t=prompt_t,
+            comp_t=comp_t,
+            cache_r=cache_r,
+            cache_w=cache_w,
+            first_token_at=first_token_at,
+            model_used=model_used,
+        )
+
+    if loop_hit is not None:
         lat_ms = round((time.perf_counter() - t_start) * 1000, 1)
         ttft_ms = round((first_token_at - t_start) * 1000, 1) if first_token_at is not None else lat_ms
+        err_msg = f"流式循环熔断({loop_hit.reason}): {loop_hit.detail}"
+        _emit_call_log(
+            cfg,
+            fmt,
+            t_start,
+            ok=False,
+            session_id=session_id,
+            model_used=model_used,
+            in_t=prompt_t,
+            out_t=comp_t,
+            cache_r=cache_r,
+            cache_w=cache_w,
+            ttft_ms=ttft_ms,
+            err_msg=err_msg,
+            req_body=payload,
+            resp_body={
+                "loop_aborted": True,
+                "loop_reason": loop_hit.reason,
+                "loop_channel": loop_hit.channel,
+                "error": err_msg,
+            },
+        )
         return {
             "ok": False,
-            "aborted": True,
-            "content": content,
-            "thinking": thinking,
+            "content": "",
+            "thinking": "",
             "partial_content": content,
             "partial_thinking": thinking,
             "tool_calls": [],
@@ -1770,16 +2137,68 @@ def stream_chat_completion(
             "ttft_ms": ttft_ms,
             "tok_s": 0.0,
             "model": model_used,
-            "finish_reason": "aborted",
-            "stop_reason": "aborted",
+            "profile_id": prof_id,
+            "profile_name": prof_name,
+            "finish_reason": "loop_aborted",
+            "stop_reason": "loop_aborted",
             "effective_max_tokens": int(max_tok),
             "truncated_tool_calls": False,
+            "error": err_msg,
+            "loop_aborted": True,
+            "loop_reason": loop_hit.reason,
+            "loop_detail": loop_hit.detail,
+            "loop_channel": loop_hit.channel,
         }
 
-    if sse_error:
-        err_s = f"接口报错: {sse_error}"
-        _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
-        raise LLMClientError(err_s)
+    if mid_read_error or sse_error:
+        lat_ms = round((time.perf_counter() - t_start) * 1000, 1)
+        ttft_ms = round((first_token_at - t_start) * 1000, 1) if first_token_at is not None else lat_ms
+        err_s = mid_read_error if mid_read_error else sanitize_error_text(f"接口报错: {sse_error}")
+        mid_status_code = 200 if mid_read_error else sse_error_code
+        retryable_mid = is_retryable_stream_error(mid_status_code, err_s)
+        _emit_call_log(
+            cfg,
+            fmt,
+            t_start,
+            ok=False,
+            session_id=session_id,
+            model_used=model_used,
+            in_t=prompt_t,
+            out_t=comp_t,
+            cache_r=cache_r,
+            cache_w=cache_w,
+            ttft_ms=ttft_ms,
+            err_msg=err_s,
+            req_body=payload,
+        )
+        return {
+            "ok": False,
+            "content": "",
+            "thinking": "",
+            "partial_content": content,
+            "partial_thinking": thinking,
+            "tool_calls": [],
+            "usage": {"prompt_tokens": prompt_t, "completion_tokens": comp_t, "total_tokens": prompt_t + comp_t},
+            "input_tokens": prompt_t,
+            "output_tokens": comp_t,
+            "cache_read_tokens": cache_r,
+            "cache_write_tokens": cache_w,
+            "cache_hit_pct": min(100, max(0, round(cache_r / prompt_t * 100))) if prompt_t > 0 else 0,
+            "latency_ms": lat_ms,
+            "ttft_ms": ttft_ms,
+            "tok_s": 0.0,
+            "model": model_used,
+            "profile_id": prof_id,
+            "profile_name": prof_name,
+            "finish_reason": "error",
+            "stop_reason": "error",
+            "effective_max_tokens": int(max_tok),
+            "truncated_tool_calls": False,
+            "error": err_s,
+            "status_code": mid_status_code,
+            "stream_mid_error": True,
+            "retryable_mid_error": retryable_mid,
+        }
 
     norm_tool_calls: List[Dict[str, Any]] = []
     for k in tc_order:
@@ -1848,6 +2267,8 @@ def stream_chat_completion(
         "ttft_ms": ttft_ms,
         "tok_s": tok_s,
         "model": model_used,
+        "profile_id": prof_id,
+        "profile_name": prof_name,
         "finish_reason": raw_fr,
         "stop_reason": stop_reason,
         "effective_max_tokens": int(max_tok),

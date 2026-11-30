@@ -49,6 +49,10 @@ from core.session_handoff import (
     is_default_title,
     parse_handoff_markdown,
 )
+from core.stream_loop_guard import (
+    is_retryable_stream_error,
+    strip_degenerate_thinking_tags,
+)
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SITES_DIR = ROOT_DIR / "sites"
@@ -69,6 +73,16 @@ _HISTORY_HARD_CAP_MESSAGES = 400
 _HISTORY_HARD_CAP_TARGET = 300
 _PERSIST_MAX_MESSAGES = 400
 _MAX_OUTPUT_TOKENS_RECOVERY_LIMIT = 2
+_STREAM_LOOP_RETRY_MAX = 3
+_STREAM_LOOP_RETRY_WINDOW_S = 300.0
+_STREAM_REVIVE_MAX = 3
+_STREAM_REVIVE_WINDOW_S = 600.0
+_STREAM_REVIVE_BACKOFFS_S: Tuple[float, ...] = (3.0, 7.0, 15.0)
+_STREAM_LOOP_HYGIENE_PROMPT = (
+    "\n\n### 输出与思考卫生纪律\n"
+    "- 严禁在思考区或正文中输出 `</parameter>`、`</invoke>`、`</tool_call>`、`</think>` 等内部协议闭合标签。\n"
+    "- 严禁原地复读或重复输出相同段落与汇报；若思考已明确方向，立即调用真实工具或直接给出结论。"
+)
 _GOAL_DEFAULT_MAX_STEPS = 60
 _GOAL_MAX_CONSECUTIVE_NUDGES = 3
 _GOAL_MAX_TOTAL_NUDGES = 6
@@ -2578,15 +2592,18 @@ class AgentSession:
             return self._next_seq
 
     def emit_delta(self, event_type: str, **payload: Any) -> None:
-        """Push transient streaming delta ONLY to live subscribers (never persisted or sequenced)."""
+        """Push transient streaming delta/control event ONLY to live subscribers (never persisted or sequenced)."""
         ev = {"type": event_type, "_ephemeral": True, **payload}
         with self._lock:
             subs = list(self._subs)
         for q, _ in subs:
-            try:
-                q.put_nowait(ev)
-            except queue.Full:
-                pass
+            if event_type == "stream_reset":
+                _push_control_event_nowait(q, ev)
+            else:
+                try:
+                    q.put_nowait(ev)
+                except queue.Full:
+                    pass
 
     def emit(self, event_type: str, **payload: Any) -> Dict[str, Any]:
         with self._lock:
@@ -4045,6 +4062,7 @@ class SingleAgentManager:
         stop_ev: threading.Event,
         *,
         max_tokens_override: Optional[int] = None,
+        on_llm_notice: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
         """Use real SSE streaming in production; seamlessly honor monkeypatched `chat_completion` in unit tests."""
         use_sync = (
@@ -4106,6 +4124,14 @@ class SingleAgentManager:
         def _on_stream_event(ev: Dict[str, Any]) -> None:
             nonlocal buf_type, buf_chars, last_flush, tc_name, tc_total_chars, tc_pending_chars, tc_tail, tc_announced
             et = str(ev.get("type") or "")
+            if et == "llm_notice":
+                _flush()
+                if callable(on_llm_notice):
+                    try:
+                        on_llm_notice(ev)
+                    except Exception:
+                        pass
+                return
             if et not in _DELTA_EVENT_TYPES:
                 return
             if et == "tool_call_delta":
@@ -4599,6 +4625,11 @@ class SingleAgentManager:
             _push({"type": "done", "ok": False, "aborted": True, "error": "已停止生成"})
             return {"ok": False, "aborted": True, "error": "已停止生成", "item": None}
 
+        if res.get("ok") is False:
+            err_msg = str(res.get("error") or "旁白提问生成失败")
+            _push({"type": "done", "ok": False, "error": err_msg})
+            return {"ok": False, "error": err_msg, "item": None}
+
         item = self._finalize_side_question_item(sess, q_text, res, ms, item_id=item_id)
         _push({
             "type": "done",
@@ -4913,6 +4944,17 @@ class SingleAgentManager:
         sess.close_streams()
         return True
 
+    @staticmethod
+    def _build_effective_system_prompt(eff_cfg: Optional[Dict[str, Any]] = None) -> str:
+        cfg = eff_cfg if isinstance(eff_cfg, dict) else {}
+        base = str(cfg.get("system_prompt") or AGENT_SYSTEM_PROMPT)
+        if "输出与思考卫生纪律" not in base:
+            base = base.rstrip() + _STREAM_LOOP_HYGIENE_PROMPT
+        skills_block = _render_enabled_skills_prompt(cfg.get("enabled_skills") or [])
+        if skills_block:
+            return f"{base.rstrip()}\n\n{skills_block}"
+        return base
+
     def _run_turn(self, sess: AgentSession, stop_ev: threading.Event) -> None:
         empty_nudges = 0
         max_tokens_override: Optional[int] = None
@@ -4921,6 +4963,47 @@ class SingleAgentManager:
         last_compact_step = -999
         failed_call_streaks: Dict[str, int] = {}
         consecutive_loop_guard_hits = 0
+        emitted_notice_ids: set[str] = set()
+        loop_retry_ts: List[float] = []
+        revive_retry_ts: List[float] = []
+        transient_nudge_msg: Optional[Dict[str, Any]] = None
+
+        def _record_llm_notice(raw_ev: Dict[str, Any]) -> None:
+            if not isinstance(raw_ev, dict) or stop_ev.is_set():
+                return
+            title_txt = str(raw_ev.get("title") or raw_ev.get("content") or "").strip()
+            if not title_txt:
+                return
+            nid = str(raw_ev.get("id") or "").strip() or f"llm_{secrets.token_hex(4)}"
+            if nid in emitted_notice_ids:
+                return
+            emitted_notice_ids.add(nid)
+            lvl = str(raw_ev.get("level") or "warn").strip().lower()
+            if lvl not in ("error", "warn", "info"):
+                lvl = "warn"
+            notice_msg: Dict[str, Any] = {
+                "id": nid,
+                "role": "llm_notice",
+                "kind": str(raw_ev.get("kind") or "notice")[:48],
+                "level": lvl,
+                "title": title_txt[:160],
+                "content": title_txt[:160],
+                "ts": str(raw_ev.get("ts") or time.strftime("%H:%M:%S")),
+            }
+            detail_txt = str(raw_ev.get("detail") or "").strip()
+            if detail_txt:
+                notice_msg["detail"] = detail_txt[:240]
+            pname = str(raw_ev.get("profile_name") or "").strip()
+            if pname:
+                notice_msg["profile_name"] = pname[:80]
+            mname = str(raw_ev.get("model") or "").strip()
+            if mname:
+                notice_msg["model"] = mname[:120]
+            sc = raw_ev.get("status_code")
+            if isinstance(sc, int) and not isinstance(sc, bool) and sc > 0:
+                notice_msg["status_code"] = sc
+            sess.emit("llm_notice", item=notice_msg)
+            sess.persist()
 
         try:
             eff_cfg = load_agent_config()
@@ -4940,10 +5023,7 @@ class SingleAgentManager:
                 max_steps = 0 if base_max_steps <= 0 else max(base_max_steps, goal_steps)
             else:
                 max_steps = base_max_steps
-            eff_system_prompt = str(eff_cfg.get("system_prompt") or AGENT_SYSTEM_PROMPT)
-            skills_block = _render_enabled_skills_prompt(eff_cfg.get("enabled_skills") or [])
-            if skills_block:
-                eff_system_prompt = f"{eff_system_prompt.rstrip()}\n\n{skills_block}"
+            eff_system_prompt = self._build_effective_system_prompt(eff_cfg)
             allowed_tools = set(eff_cfg.get("enabled_tools") or [t["function"]["name"] for t in TOOL_SCHEMAS])
             eff_tools = [t for t in TOOL_SCHEMAS if t["function"]["name"] in allowed_tools]
             default_cfg_pid = str((saved_cfg or eff_cfg).get("llm_profile_id") or "").strip()
@@ -5041,20 +5121,121 @@ class SingleAgentManager:
                         except Exception:
                             last_compact_step = step
 
+                call_messages = (
+                    list(history_snapshot) + [transient_nudge_msg]
+                    if transient_nudge_msg is not None
+                    else history_snapshot
+                )
                 resp = self._call_llm_for_turn(
                     sess,
-                    messages=history_snapshot,
+                    messages=call_messages,
                     tools=eff_tools,
                     system_prompt=eff_system_prompt,
                     runtime_ov=runtime_ov,
                     stop_ev=stop_ev,
                     max_tokens_override=max_tokens_override,
+                    on_llm_notice=_record_llm_notice,
                 )
 
                 if stop_ev.is_set() or resp.get("aborted"):
                     self._finalize_goal_state(sess, "stopped")
                     return
 
+                # 护航 A：流式退化循环熔断 -> 秒级非持久清屏、绝不污染历史，5 分钟最多 3 次纠偏重试并保活 /goal
+                if resp.get("ok") is False and resp.get("loop_aborted"):
+                    for _nev in (resp.get("llm_events") or []):
+                        _record_llm_notice(_nev)
+                    sess.emit_delta("stream_reset", reason="loop_guard")
+                    now_m = time.monotonic()
+                    loop_retry_ts = [t for t in loop_retry_ts if (now_m - t) <= _STREAM_LOOP_RETRY_WINDOW_S]
+                    loop_detail = str(resp.get("loop_detail") or resp.get("error") or "重复输出异常")
+                    if len(loop_retry_ts) < _STREAM_LOOP_RETRY_MAX and not stop_ev.is_set():
+                        loop_retry_ts.append(now_m)
+                        _record_llm_notice({
+                            "kind": "stream_loop_guard",
+                            "level": "warn",
+                            "title": f"检测到重复思考/刷屏已熔断，自动纠偏重试 ({len(loop_retry_ts)}/{_STREAM_LOOP_RETRY_MAX})",
+                            "detail": loop_detail,
+                            "profile_name": str(resp.get("profile_name") or ""),
+                            "model": str(resp.get("model") or cur_model or ""),
+                        })
+                        transient_nudge_msg = {
+                            "role": "user",
+                            "content": (
+                                "【系统自动纠偏】上一轮输出因重复打转或内部标签泄露已被熔断且未写入历史。"
+                                "请精简思考，严禁输出任何 </invoke>、</parameter>、</tool_call>、</think> 等内部标签，"
+                                "直接调用真实工具或直接给出清晰结论。"
+                            ),
+                        }
+                        continue
+
+                    err = f"模型连续 {len(loop_retry_ts)} 次触发流式防循环熔断：{loop_detail}"
+                    self._finalize_goal_state(sess, "blocked", blocked_reason=err)
+                    abort_msg = f"模型调用已中止：{err}。建议执行一次「压缩上下文 (/compact)」或切换模型后重试。"
+                    sess.emit("assistant_msg", id=f"m_a_{secrets.token_hex(4)}", content=abort_msg)
+                    self._finish_turn_status(sess, stop_ev, "error", error=err)
+                    return
+
+                # 护航 B：可恢复流式瞬断 -> 10 分钟最多 3 次退避自动复活 (3s -> 7s -> 15s)，严格排除人工停止与 4xx
+                raw_mid_sc = resp.get("status_code")
+                mid_status = raw_mid_sc if isinstance(raw_mid_sc, int) and not isinstance(raw_mid_sc, bool) else None
+                mid_err_txt = str(resp.get("error") or "")
+                has_fatal_marker = not is_retryable_stream_error(500, mid_err_txt)
+                mid_retryable = (
+                    bool(resp["retryable_mid_error"])
+                    if "retryable_mid_error" in resp
+                    else is_retryable_stream_error(mid_status, mid_err_txt)
+                )
+                if (
+                    resp.get("ok") is False
+                    and resp.get("stream_mid_error")
+                    and mid_retryable
+                    and not has_fatal_marker
+                    and (mid_status is None or mid_status not in (400, 401, 402, 403, 404, 413, 422))
+                    and not stop_ev.is_set()
+                ):
+                    now_m = time.monotonic()
+                    revive_retry_ts = [t for t in revive_retry_ts if (now_m - t) <= _STREAM_REVIVE_WINDOW_S]
+                    if len(revive_retry_ts) < _STREAM_REVIVE_MAX:
+                        for _nev in (resp.get("llm_events") or []):
+                            if isinstance(_nev, dict) and str(_nev.get("kind") or "") == "upstream_error":
+                                continue
+                            _record_llm_notice(_nev)
+                        sess.emit_delta("stream_reset", reason="stream_revive")
+                        attempt_idx = len(revive_retry_ts)
+                        backoff_s = _STREAM_REVIVE_BACKOFFS_S[min(attempt_idx, len(_STREAM_REVIVE_BACKOFFS_S) - 1)]
+                        revive_retry_ts.append(now_m)
+                        _record_llm_notice({
+                            "kind": "stream_revive",
+                            "level": "warn",
+                            "title": f"流式响应中途断开，{backoff_s:g}s 后自动复活重试 ({len(revive_retry_ts)}/{_STREAM_REVIVE_MAX})",
+                            "detail": mid_err_txt,
+                            "profile_name": str(resp.get("profile_name") or ""),
+                            "model": str(resp.get("model") or cur_model or ""),
+                            "status_code": mid_status,
+                        })
+                        if stop_ev.wait(backoff_s):
+                            self._finalize_goal_state(sess, "stopped")
+                            return
+                        continue
+
+                for _nev in (resp.get("llm_events") or []):
+                    _record_llm_notice(_nev)
+
+                if resp.get("ok") is False:
+                    err = mid_err_txt or "LLM 调用失败"
+                    self._finalize_goal_state(sess, "blocked", blocked_reason=err)
+                    partial = str(resp.get("partial_content") or "").strip()
+                    partial_th = str(resp.get("partial_thinking") or "").strip()
+                    msg_text = f"{partial}\n\n模型调用失败：{err}" if partial else f"模型调用失败：{err}"
+                    err_extra: Dict[str, Any] = {"id": f"m_a_{secrets.token_hex(4)}"}
+                    if partial_th:
+                        err_extra["thinking"] = partial_th
+                    sess.emit("assistant_msg", content=msg_text, **err_extra)
+                    self._finish_turn_status(sess, stop_ev, "error", error=err)
+                    return
+
+                transient_nudge_msg = None
                 turn_metrics = self._accumulate_usage(sess, resp)
 
                 content = str(resp.get("content") or "").strip()
@@ -5120,6 +5301,10 @@ class SingleAgentManager:
                 assistant_record: Dict[str, Any] = {"role": "assistant", "content": content or None}
                 if tool_calls:
                     assistant_record["tool_calls"] = tool_calls
+                    if thinking:
+                        cleaned_thinking = strip_degenerate_thinking_tags(thinking)
+                        if cleaned_thinking:
+                            assistant_record["thinking"] = cleaned_thinking
                 with sess._lock:
                     sess.messages.append(assistant_record)
 
@@ -5437,11 +5622,15 @@ class SingleAgentManager:
                     system_prompt=eff_system_prompt,
                     runtime_ov=self._resolve_runtime_override(prof_id, mod_ov, default_cfg_pid),
                     stop_ev=stop_ev,
+                    on_llm_notice=_record_llm_notice,
                 )
                 if stop_ev.is_set() or wrap_resp.get("aborted"):
                     return
-                wrap_metrics = self._accumulate_usage(sess, wrap_resp)
-                wrap_text = str(wrap_resp.get("content") or "").strip()
+                if wrap_resp.get("ok") is False:
+                    wrap_text = ""
+                else:
+                    wrap_metrics = self._accumulate_usage(sess, wrap_resp)
+                    wrap_text = str(wrap_resp.get("content") or "").strip()
             except Exception:
                 wrap_text = ""
 

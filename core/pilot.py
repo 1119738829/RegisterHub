@@ -8,6 +8,12 @@ import functools
 from typing import Optional, Union, Callable
 from playwright.sync_api import Page, Locator
 
+from core.solver import (
+    auto_solve_turnstile_or_recaptcha,
+    cf_solved,
+    cf_token_present,
+)
+
 
 def retry_on_failure(max_retries: int = 3, initial_delay: float = 1.0, backoff_factor: float = 1.5):
     """

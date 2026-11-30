@@ -29,13 +29,18 @@
           }
           if (pal === 'gruvbox') pal = 'sakura';
           doc.dataset.palette = pal;
+          var lm = localStorage.getItem('ar_studio_lang_v1') || 'auto';
+          var navLang = (navigator.languages && navigator.languages[0]) || navigator.language || 'zh-CN';
+          var effLang = lm === 'zh' || lm === 'en' ? lm : (/^zh\b/i.test(navLang) ? 'zh' : 'en');
+          doc.lang = effLang === 'en' ? 'en' : 'zh-CN';
+          doc.dataset.lang = effLang;
         } catch (e) {}
       })();
     </script>
-    <script type="module" crossorigin src="/assets/index-DAhY9z7Y.js"></script>
+    <script type="module" crossorigin src="/assets/index-BVJO65N3.js"></script>
     <link rel="modulepreload" crossorigin href="/assets/react-DIei6r0b.js">
-    <link rel="modulepreload" crossorigin href="/assets/icons-1Z0YwbBl.js">
-    <link rel="stylesheet" crossorigin href="/assets/index-BmlE6voc.css">
+    <link rel="modulepreload" crossorigin href="/assets/icons-COBuKMwE.js">
+    <link rel="stylesheet" crossorigin href="/assets/index-DrEpuBHW.css">
   </head>
   <body class="antialiased selection:bg-zinc-800 selection:text-white dark:selection:bg-zinc-200 dark:selection:text-zinc-900">
     <div id="root"></div>
