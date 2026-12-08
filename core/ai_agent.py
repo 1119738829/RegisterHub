@@ -18,6 +18,7 @@ from __future__ import annotations
 import ast
 import atexit
 import collections
+import copy
 import difflib
 import html.parser
 import inspect
@@ -40,6 +41,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from core import llm_client, llm_profiles
+from core.inspector import classify_captcha_visibility, classify_route_advice
 from core.session_handoff import (
     analyze_session_progress,
     build_handoff_llm_refine_prompt,
@@ -217,13 +219,14 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_adapter",
-            "description": "安全读取指定适配器源码 sites/<name>.py（支持读取 _template 参考标准骨架，支持按行分页）。",
+            "description": "安全读取指定适配器源码 sites/<name>.py（支持读取 _template 参考标准骨架，支持按行分页与 keyword 关键词搜索）。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "name": {"type": "string", "description": "适配器名称，不含 .py 后缀（如 demo_site 或 _template）"},
                     "start_line": {"type": "integer", "description": "可选起始行号（从 1 开始）"},
                     "end_line": {"type": "integer", "description": "可选结束行号（含）"},
+                    "keyword": {"type": "string", "description": "可选关键词（不区分大小写检索匹配行与前后文）"},
                 },
                 "required": ["name"],
             },
@@ -700,6 +703,18 @@ def tool_probe_url(url: str) -> Dict[str, Any]:
     if is_spa_shell:
         signals.append("Client-Side SPA (DOM inputs rendered by JS)")
 
+    static_scan: Dict[str, Any] = {"turnstile": [], "recaptcha": [], "hcaptcha": [], "visibility": {}}
+    if "Cloudflare Turnstile" in signals:
+        static_scan["turnstile"] = ["detected"]
+        if 'data-size="invisible"' in low_html or "data-size='invisible'" in low_html:
+            static_scan["visibility"]["turnstile"] = [{"source": "widget", "size": "invisible", "width": 0, "height": 0}]
+    if "hCaptcha" in signals:
+        static_scan["hcaptcha"] = ["detected"]
+        if 'data-size="invisible"' in low_html or "data-size='invisible'" in low_html:
+            static_scan["visibility"]["hcaptcha"] = [{"source": "widget", "size": "invisible", "width": 0, "height": 0}]
+    if "Google reCAPTCHA" in signals:
+        static_scan["recaptcha"] = ["detected"]
+
     return {
         "ok": status_code < 400 or bool(html_text),
         "url": final_url,
@@ -707,6 +722,8 @@ def tool_probe_url(url: str) -> Dict[str, Any]:
         "title": title,
         "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
         "signals": signals,
+        "captcha_visibility": classify_captcha_visibility(static_scan),
+        "route_advice": classify_route_advice(signals, final_url=final_url, html=html_text),
         "forms_count": len(parser.forms),
         "forms": parser.forms[:6],
         "inputs": parser.inputs[:25],
@@ -770,8 +787,9 @@ def tool_read_adapter(
     *,
     start_line: Optional[int] = None,
     end_line: Optional[int] = None,
+    keyword: str = "",
 ) -> Dict[str, Any]:
-    """Tool 3: Safely read sites/<name>.py (or _template), with optional line pagination."""
+    """Tool 3: Safely read sites/<name>.py (or _template), with optional pagination and keyword search."""
     raw = str(name or "").strip()
     if raw.endswith(".py"):
         raw = raw[:-3]
@@ -789,6 +807,27 @@ def tool_read_adapter(
     text = target.read_text(encoding="utf-8", errors="replace")
     all_lines = text.splitlines()
     total_lines = len(all_lines)
+    kw = str(keyword or "").strip()
+    if kw:
+        kw_low = kw.lower()
+        matches: List[Dict[str, Any]] = []
+        for idx, ln in enumerate(all_lines):
+            if kw_low in ln.lower():
+                ctx_s = max(0, idx - 2)
+                ctx_e = min(total_lines, idx + 3)
+                snippet = "\n".join(f"{i + 1:4d} | {all_lines[i]}" for i in range(ctx_s, ctx_e))
+                matches.append({"line": idx + 1, "snippet": snippet})
+                if len(matches) >= 25:
+                    break
+        return {
+            "ok": True,
+            "name": clean,
+            "file": f"sites/{clean}.py",
+            "lines": total_lines,
+            "keyword": kw,
+            "match_count": len(matches),
+            "matches": matches,
+        }
     if start_line is not None or end_line is not None:
         s_ln = max(1, int(start_line or 1))
         e_ln = min(total_lines, int(end_line or (s_ln + 199)))
@@ -2116,8 +2155,40 @@ def tool_run_adapter_once(
     return res
 
 
+def _extract_html_error_clues(html_text: str) -> Dict[str, Any]:
+    """Extract visible alert banners and tail visible body text from failure HTML snapshots."""
+    if not html_text:
+        return {}
+    alerts: List[str] = []
+    seen_alerts: set[str] = set()
+    alert_re = re.compile(
+        r"<([a-z0-9]+)\b[^>]*(?:role=['\"]alert['\"]|aria-invalid=['\"]true['\"]|"
+        r"class=['\"][^'\"]*(?:danger|destructive|error|alert)[^'\"]*['\"])[^>]*>(.*?)</\1>",
+        re.I | re.S,
+    )
+    for m in alert_re.finditer(html_text):
+        inner = re.sub(r"<[^>]+>", " ", m.group(2) or "")
+        clean = " ".join(html.unescape(inner).split()).strip()
+        if clean and len(clean) <= 300 and clean.lower() not in seen_alerts:
+            seen_alerts.add(clean.lower())
+            alerts.append(clean)
+            if len(alerts) >= 6:
+                break
+
+    cleaned = re.sub(r"<head\b[^>]*>.*?</head>", " ", html_text, flags=re.I | re.S)
+    cleaned = re.sub(r"<(?:script|style|svg|noscript)\b[^>]*>.*?</(?:script|style|svg|noscript)>", " ", cleaned, flags=re.I | re.S)
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+    visible = " ".join(html.unescape(cleaned).split()).strip()
+    out: Dict[str, Any] = {}
+    if alerts:
+        out["page_alerts"] = alerts
+    if visible:
+        out["visible_text_excerpt"] = visible[-1500:]
+    return out
+
+
 def tool_read_failures(limit: int = 20) -> Dict[str, Any]:
-    """Tool 6: Read recent lines from results/failed.txt and recent failure snapshots."""
+    """Tool 6: Read recent lines from results/failed.txt, snapshots, and HTML error clues."""
     try:
         lim = max(1, min(50, int(limit or 20)))
     except (TypeError, ValueError):
@@ -2139,12 +2210,32 @@ def tool_read_failures(limit: int = 20) -> Dict[str, Any]:
             ]
         except Exception:
             snapshots = []
-    return {
+    latest_html_clues: Dict[str, Any] = {}
+    html_cands: List[Path] = []
+    for cand_dir in (RESULTS_DIR / "errors", snap_dir):
+        if cand_dir.is_dir():
+            try:
+                html_cands.extend(cand_dir.rglob("*.html"))
+            except Exception:
+                pass
+    if html_cands:
+        try:
+            newest = max(html_cands, key=lambda p: p.stat().st_mtime)
+            raw_html = newest.read_text(encoding="utf-8", errors="ignore")
+            clues = _extract_html_error_clues(raw_html)
+            if clues:
+                latest_html_clues = {"file": newest.name, **clues}
+        except Exception:
+            pass
+    out: Dict[str, Any] = {
         "ok": True,
         "total_lines": len(lines),
         "recent": lines[-lim:],
         "recent_snapshots": snapshots,
     }
+    if latest_html_clues:
+        out["latest_html_clues"] = latest_html_clues
+    return out
 
 
 def _normalize_plan_steps(steps: Any) -> List[Dict[str, str]]:
@@ -2449,6 +2540,8 @@ class AgentSession:
         queued_messages: Optional[List[Dict[str, Any]]] = None,
         goal_state: Optional[Dict[str, Any]] = None,
         pinned: bool = False,
+        archived: bool = False,
+        tags: Optional[List[str]] = None,
         title_source: str = "",
     ) -> None:
         now_s = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -2457,6 +2550,8 @@ class AgentSession:
         self.title_source: str = str(title_source or "").strip()
         self.target_url = target_url
         self.pinned: bool = bool(pinned)
+        self.archived: bool = bool(archived)
+        self.tags: List[str] = [str(t).strip()[:32] for t in (tags or []) if str(t).strip()][:8]
         self.status = status
         self.last_error = str(last_error or "")
         self.llm_profile_id = str(llm_profile_id or "").strip()
@@ -2685,6 +2780,8 @@ class AgentSession:
                 "title_source": self.title_source,
                 "target_url": self.target_url,
                 "pinned": bool(self.pinned),
+                "archived": bool(self.archived),
+                "tags": list(self.tags),
                 "status": self.status,
                 "error": self.last_error,
                 "llm_profile_id": self.llm_profile_id,
@@ -2725,6 +2822,8 @@ class AgentSession:
                 "title_source": self.title_source,
                 "target_url": self.target_url,
                 "pinned": bool(self.pinned),
+                "archived": bool(self.archived),
+                "tags": list(self.tags),
                 "status": self.status,
                 "error": self.last_error,
                 "llm_profile_id": self.llm_profile_id,
@@ -2929,6 +3028,8 @@ class AgentSession:
                     "title_source": self.title_source,
                     "target_url": self.target_url,
                     "pinned": bool(self.pinned),
+                    "archived": bool(self.archived),
+                    "tags": list(self.tags),
                     "status": self.status if status_override is None else status_override,
                     "error": self.last_error if error_override is None else error_override,
                     "llm_profile_id": self.llm_profile_id,
@@ -2981,6 +3082,8 @@ class AgentSession:
             title_source=str(data.get("title_source") or ""),
             target_url=str(data.get("target_url") or ""),
             pinned=bool(data.get("pinned", False)),
+            archived=bool(data.get("archived", False)),
+            tags=data.get("tags") if isinstance(data.get("tags"), list) else [],
             status=status,
             last_error=str(data.get("error") or ""),
             created_at=data.get("created_at"),
@@ -3023,6 +3126,7 @@ def _execute_tool_call(
             str(args.get("name") or ""),
             start_line=args.get("start_line"),
             end_line=args.get("end_line"),
+            keyword=str(args.get("keyword") or ""),
         )
     if name == "write_adapter":
         return tool_write_adapter(str(args.get("name") or ""), str(args.get("code") or ""), session_id=session.id)
@@ -3524,11 +3628,17 @@ class SingleAgentManager:
             return sess
         return self._load_from_disk_if_needed(session_id)
 
-    def list_sessions(self) -> List[Dict[str, Any]]:
+    def list_sessions(
+        self,
+        *,
+        query: str = "",
+        sort_by: str = "updated_at",
+        include_archived: bool = True,
+    ) -> List[Dict[str, Any]]:
         with self._lock:
             mem = {sid: s.to_summary() for sid, s in self._sessions.items()}
         if AGENT_SESSIONS_DIR.exists():
-            for fp in sorted(AGENT_SESSIONS_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:30]:
+            for fp in sorted(AGENT_SESSIONS_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:50]:
                 sid = fp.stem
                 if sid in mem or not _SAFE_SESSION_ID_RE.fullmatch(sid):
                     continue
@@ -3540,8 +3650,205 @@ class SingleAgentManager:
                 except Exception:
                     continue
         rows = list(mem.values())
-        rows.sort(key=lambda x: str(x.get("updated_at") or x.get("created_at") or ""), reverse=True)
-        return rows[:30]
+        if not include_archived:
+            rows = [r for r in rows if not bool(r.get("archived", False))]
+        kw = str(query or "").strip().lower()
+        if kw:
+            rows = [
+                r
+                for r in rows
+                if kw in str(r.get("title") or "").lower()
+                or kw in str(r.get("target_url") or "").lower()
+                or kw in str(r.get("id") or "").lower()
+                or any(kw in str(t).lower() for t in (r.get("tags") or []))
+            ]
+        sort_key = str(sort_by or "updated_at").strip().lower()
+        if sort_key not in ("updated_at", "created_at", "steps_count"):
+            sort_key = "updated_at"
+        if sort_key == "steps_count":
+            rows.sort(
+                key=lambda x: (
+                    1 if x.get("pinned") else 0,
+                    int(x.get("steps_count") or 0),
+                    str(x.get("updated_at") or x.get("created_at") or ""),
+                ),
+                reverse=True,
+            )
+        else:
+            rows.sort(
+                key=lambda x: (
+                    1 if x.get("pinned") else 0,
+                    str(x.get(sort_key) or x.get("updated_at") or x.get("created_at") or ""),
+                ),
+                reverse=True,
+            )
+        return rows[:50]
+
+    @staticmethod
+    def _find_event_index(events: List[Dict[str, Any]], message_id: str) -> int:
+        mid = str(message_id or "").strip()
+        if not mid:
+            return -1
+        for i in range(len(events) - 1, -1, -1):
+            ev = events[i]
+            if not isinstance(ev, dict):
+                continue
+            et = str(ev.get("type") or "")
+            if str(ev.get("id") or "") == mid or str(ev.get("call_id") or "") == mid or str(ev.get("approval_id") or "") == mid:
+                return i
+            if et == "user_msg" and mid == f"m_u_{i}":
+                return i
+            if et == "assistant_msg" and mid == f"m_a_{i}":
+                return i
+            if et == "system_msg" and mid == f"m_sys_{i}":
+                return i
+        return -1
+
+    @staticmethod
+    def _slice_llm_messages_by_events(
+        llm_messages: List[Dict[str, Any]],
+        kept_events: List[Dict[str, Any]],
+        *,
+        stop_after_user_turn: bool,
+    ) -> List[Dict[str, Any]]:
+        kept_users = sum(
+            1
+            for ev in kept_events
+            if isinstance(ev, dict) and ev.get("type") == "user_msg" and not ev.get("steered")
+        )
+        nudge_prefixes = ("上一轮输出因触发 max_tokens", "你上一轮未输出可见回复")
+        if kept_users <= 0:
+            sliced = [
+                copy.deepcopy(m)
+                for m in llm_messages
+                if isinstance(m, dict) and str(m.get("role") or "") == "system"
+            ]
+            return _repair_dangling_tool_calls(sliced)
+
+        seen = 0
+        cut_idx = len(llm_messages)
+        for i, m in enumerate(llm_messages):
+            if not isinstance(m, dict) or str(m.get("role") or "") != "user":
+                continue
+            txt = str(m.get("content") or "")
+            if any(txt.startswith(pf) for pf in nudge_prefixes):
+                continue
+            seen += 1
+            if seen == kept_users and stop_after_user_turn:
+                cut_idx = i + 1
+                break
+            if seen > kept_users:
+                cut_idx = i
+                break
+        return _repair_dangling_tool_calls(copy.deepcopy(llm_messages[:cut_idx]))
+
+    def fork_session(
+        self,
+        session_id: str,
+        *,
+        message_id: str = "",
+        title: str = "",
+    ) -> Dict[str, Any]:
+        orig = self.get_session(session_id)
+        if orig is None:
+            raise KeyError(f"会话不存在: {session_id}")
+        with orig._lock:
+            ev_snap = copy.deepcopy(orig.events)
+            msg_snap = copy.deepcopy(orig.messages)
+            orig_title = orig.title
+            orig_url = orig.target_url
+            orig_pid = orig.llm_profile_id
+            orig_mod = orig.llm_model
+            orig_eff = orig.llm_reasoning_effort
+            orig_m = orig.model
+            orig_ctx = orig.context_tokens
+            orig_plan = copy.deepcopy(orig.plan)
+            orig_tags = list(orig.tags)
+            orig_uploads = copy.deepcopy(orig.uploads)
+
+        clean_mid = str(message_id or "").strip()
+        if clean_mid:
+            ev_idx = self._find_event_index(ev_snap, clean_mid)
+            if ev_idx < 0:
+                raise KeyError(f"消息不存在: {clean_mid}")
+            kept_events = ev_snap[: ev_idx + 1]
+            ev_type = str(ev_snap[ev_idx].get("type") or "")
+            new_msgs = self._slice_llm_messages_by_events(
+                msg_snap,
+                kept_events,
+                stop_after_user_turn=(ev_type == "user_msg"),
+            )
+        else:
+            kept_events = ev_snap
+            new_msgs = _repair_dangling_tool_calls(msg_snap)
+
+        new_sid = f"ag_{int(time.time())}_{secrets.token_hex(8)}"
+        custom_title = str(title or "").strip()[:80]
+        new_title = custom_title or f"{orig_title[:72]} · 分叉"
+        new_steps = sum(1 for m in new_msgs if isinstance(m, dict) and m.get("role") == "tool")
+
+        forked = AgentSession(
+            new_sid,
+            title=new_title[:80],
+            title_source="user",
+            target_url=orig_url,
+            llm_profile_id=orig_pid,
+            llm_model=orig_mod,
+            llm_reasoning_effort=orig_eff,
+            model=orig_m,
+            context_tokens=orig_ctx,
+            steps_count=new_steps,
+            plan=orig_plan,
+            events=kept_events,
+            messages=new_msgs,
+            uploads=orig_uploads,
+            pinned=False,
+            archived=False,
+            tags=orig_tags,
+        )
+        with self._lock:
+            self._sessions[new_sid] = forked
+        forked.persist()
+        return {"ok": True, "session": forked.to_detail()}
+
+    def rewind_session(
+        self,
+        session_id: str,
+        *,
+        message_id: str,
+    ) -> Dict[str, Any]:
+        sess = self.get_session(session_id)
+        if sess is None:
+            raise KeyError(f"会话不存在: {session_id}")
+        clean_mid = str(message_id or "").strip()
+        if not clean_mid:
+            raise ValueError("缺少 message_id")
+        with sess._lock:
+            if sess.status in ("running", "waiting_approval"):
+                raise RuntimeError("会话正在运行，请先停止后再回溯")
+            ev_idx = self._find_event_index(sess.events, clean_mid)
+            if ev_idx < 0:
+                raise KeyError(f"消息不存在: {clean_mid}")
+            target_ev = sess.events[ev_idx]
+            if str(target_ev.get("type") or "") != "user_msg":
+                raise ValueError("只能从用户消息节点回溯重来")
+            rewound_text = str(target_ev.get("content") or "")
+            kept_events = copy.deepcopy(sess.events[:ev_idx])
+            new_msgs = self._slice_llm_messages_by_events(
+                sess.messages,
+                kept_events,
+                stop_after_user_turn=False,
+            )
+            sess.events = kept_events
+            sess.messages = new_msgs
+            sess.steps_count = sum(1 for m in new_msgs if isinstance(m, dict) and m.get("role") == "tool")
+            sess.status = "idle"
+            sess.last_error = ""
+            sess.updated_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        sess.emit("status", status="idle", error="")
+        sess.emit("session_rewound", session_id=session_id, message_id=clean_mid)
+        sess.persist()
+        return {"ok": True, "rewound_text": rewound_text, "session": sess.to_detail()}
 
     def create_session(
         self,

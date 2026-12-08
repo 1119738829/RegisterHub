@@ -4,6 +4,25 @@
 
 ---
 
+## [v1.5.0] - 2026-12-08（AI 会话分叉回溯、验证码可见性诊断与同出口代理辅助）
+
+### 核心新增
+- **AI Agent 会话分叉、回溯重编与归档检索**：
+  - `core/ai_agent.py`、`web/server.py` 与 `web/studio_bridge.py` 新增会话置顶（`pinned`）、归档收纳（`archived`）、标签（`tags`）、关键词搜索与多维排序（`?q=&sort_by=&include_archived=`）；
+  - 新增从任意消息节点分叉独立新会话（`POST /api/agent/sessions/{id}/fork`）与从用户消息节点回溯重编（`POST /api/agent/sessions/{id}/rewind`），并在 Web Studio 对话页配套回合大纲与快捷菜单。
+- **黑匣子 HTML 报错提取与探测器双通道分流**：
+  - `tool_read_failures` 新增 `_extract_html_error_clues()`，自动剥离 `head/script/style` 并提取黑匣子 HTML 弹窗告警（`page_alerts`）与可见正文尾部；
+  - `core/inspector.py` 与 `tool_probe_url` 新增 `DOM_CAPTCHA_SCANNER_JS`、`classify_captcha_visibility()`（区分 `visible_challenge` / `visible_widget` / `invisible` / `script_only`）与 `classify_route_advice()`（`fast` 与 `guarded` 双通道建议）；
+  - `tool_read_adapter` 新增 `keyword` 关键词上下文搜索。
+- **公网上游代理解析与同出口打码字段工具**：
+  - `core/solver.py` 新增纯标准库 `public_ip_of_host()`、`resolve_public_upstream()` 与 `build_solver_proxy_fields()`，用于 DoH 公网 A 记录解析与同出口代理字段转换。
+- **公共演示站同步**：同步更新在线交互演示站（`registerhub-demo`）至 `v1.5.0`，完整支持会话归档筛选、标签检索、分叉（`/fork`）、回溯（`/rewind`）及新版回合大纲界面。
+
+### 质量验证
+- 新增 5 项功能回归测试，全量 `pytest tests/ -q` **108/108 通过**（含纯标准库导入门禁）。
+
+---
+
 ## [v1.4.0] - 2026-11-30（全端中英文双语自动切换、AI 流式死循环熔断与稳定性加固）
 
 ### 核心新增

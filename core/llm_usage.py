@@ -319,7 +319,7 @@ def query_llm_usage(
         r for r in facet_rows if (not since_hour or str(r.get("bucket_hour") or "") >= since_hour)
     ]
 
-    # 主汇总 + 趋势桶 + 维度分组
+    # 主汇总 + 趋势桶 + 维度分组 + 全时段会话真实分模型账本
     summary_agg = _empty_agg()
     today_agg = _empty_agg()
     series_map: dict[str, dict[str, Any]] = {}
@@ -328,6 +328,21 @@ def query_llm_usage(
     profile_map: dict[str, dict[str, Any]] = {}
     profile_info: dict[str, dict[str, Any]] = {}
     session_window_map: dict[str, dict[str, Any]] = {}
+    session_all_hourly_map: dict[str, dict[str, Any]] = {}
+
+    for r in all_rows:
+        sid_all = _normalize_session_id(r.get("session_id"))
+        if not sid_all:
+            continue
+        rmodel_all = str(r.get("model") or "unknown")
+        ci_all = estimate_usage_cost(
+            rmodel_all,
+            r["input_tokens"],
+            r["cache_read_tokens"],
+            r["cache_write_tokens"],
+            r["output_tokens"],
+        )
+        _accumulate_row(session_all_hourly_map.setdefault(sid_all, _empty_agg()), r, ci_all)
 
     for r in window_rows:
         rmodel = str(r.get("model") or "unknown")
@@ -370,7 +385,7 @@ def query_llm_usage(
             }
         profile_info[pkey]["models"].add(rmodel)
 
-        sid = str(r.get("session_id") or "")
+        sid = _normalize_session_id(r.get("session_id"))
         if sid:
             _accumulate_row(session_window_map.setdefault(sid, _empty_agg()), r, cost_info)
 
@@ -551,16 +566,41 @@ def query_llm_usage(
             s.get("output_tokens", 0),
         )
         s_in = s_unc + s_cr + s_cw
-        s_cost = estimate_usage_cost(s_model, s_in, s_cr, s_cw, s_out)
+        # 优先按小时账本的真实历史分模型累计成本与省流（避免中途切换模型导致整场套错单价）；
+        # 仅当存在早期未入小时桶的残余 Token 时，对差值部分回退当前 s_model 单价估算。
+        all_h_agg = session_all_hourly_map.get(sid)
+        if all_h_agg is not None:
+            h_tot = int(all_h_agg["total_tokens"])
+            h_in = int(all_h_agg["input_tokens"])
+            h_cr = int(all_h_agg["cache_read_tokens"])
+            h_cw = int(all_h_agg["cache_write_tokens"])
+            h_out = int(all_h_agg["output_tokens"])
+            sess_cost_val = float(all_h_agg["estimated_cost_usd"])
+            sess_saved_val = float(all_h_agg["cache_saved_usd"])
+            has_pruned = bool(s_tot > h_tot * 1.05 and s_tot > 0)
+            if has_pruned:
+                rem_in = max(0, s_in - h_in)
+                rem_cr = min(rem_in, max(0, s_cr - h_cr))
+                rem_cw = min(max(0, rem_in - rem_cr), max(0, s_cw - h_cw))
+                rem_out = max(0, s_out - h_out)
+                if rem_in > 0 or rem_out > 0:
+                    rem_cost = estimate_usage_cost(s_model, rem_in, rem_cr, rem_cw, rem_out)
+                    sess_cost_val += float(rem_cost["cost_usd"])
+                    sess_saved_val += float(rem_cost["saved_usd"])
+        else:
+            s_cost = estimate_usage_cost(s_model, s_in, s_cr, s_cw, s_out)
+            sess_cost_val = float(s_cost["cost_usd"])
+            sess_saved_val = float(s_cost["saved_usd"])
+            has_pruned = bool(s_tot > 0)
+
         lifetime_in += s_in
         lifetime_out += s_out
         lifetime_cr += s_cr
         lifetime_cw += s_cw
-        lifetime_cost += float(s_cost["cost_usd"])
-        lifetime_saved += float(s_cost["saved_usd"])
+        lifetime_cost += sess_cost_val
+        lifetime_saved += sess_saved_val
 
         win_fin = _finalize_agg(win_agg) if win_agg else None
-        has_pruned = bool(s_tot > (win_fin["total_tokens"] if win_fin else 0) * 1.05 and s_tot > 0)
         by_session_out.append({
             "session_id": sid,
             "title": str(s.get("title") or "未命名会话"),
@@ -577,8 +617,8 @@ def query_llm_usage(
             "output_tokens": s_out,
             "total_tokens": s_tot,
             "cache_hit_pct": compute_exact_cache_hit_pct(s_in, s_cr),
-            "estimated_cost_usd": round(float(s_cost["cost_usd"]), 4),
-            "cache_saved_usd": round(float(s_cost["saved_usd"]), 4),
+            "estimated_cost_usd": round(sess_cost_val, 4),
+            "cache_saved_usd": round(sess_saved_val, 4),
             "window_calls": win_fin["calls"] if win_fin else 0,
             "window_total_tokens": win_fin["total_tokens"] if win_fin else 0,
             "has_pruned_history": has_pruned,

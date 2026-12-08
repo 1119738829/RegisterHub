@@ -414,6 +414,10 @@ def enrich_agent_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
     out["last_tok_s"] = last_tok_s
     out["last_ttft_ms"] = last_ttft_ms
     out.setdefault("model", "")
+    out.setdefault("pinned", False)
+    out.setdefault("archived", False)
+    if not isinstance(out.get("tags"), list):
+        out["tags"] = []
     out.setdefault("steps_count", int(out.get("steps") or out.get("steps_count") or 0))
     out.setdefault("queued_count", len(out.get("queued_messages") or []))
     out.setdefault("goal_active", False)

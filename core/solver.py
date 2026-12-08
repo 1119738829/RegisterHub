@@ -6,9 +6,16 @@ field support, click cooldown, and immediate OAuth redirect abort.
 """
 from __future__ import annotations
 
+import ipaddress
+import json
 import random
+import socket
+import threading
 import time
+import urllib.request
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import unquote, urlsplit
 
 try:
     from playwright.sync_api import Page
@@ -542,3 +549,138 @@ def auto_solve_turnstile_or_recaptcha(
 
     _captcha_log(f"自动点击 {clicks} 次未能在 {max_wait}s 内完成验证")
     return None
+
+
+_PUBLIC_IP_CACHE: Dict[str, str] = {}
+_PUBLIC_IP_LOCK = threading.Lock()
+
+
+def public_ip_of_host(host: str, timeout: float = 8.0) -> str:
+    """Resolve real public IPv4 A record via DoH first (bypassing TUN/Fake-IP 198.18.x)."""
+    clean = (host or "").strip()
+    if not clean:
+        return ""
+    try:
+        ip_obj = ipaddress.ip_address(clean)
+        return str(ip_obj)
+    except ValueError:
+        pass
+    with _PUBLIC_IP_LOCK:
+        if clean in _PUBLIC_IP_CACHE:
+            return _PUBLIC_IP_CACHE[clean]
+    ip = ""
+    try:
+        req = urllib.request.Request(
+            f"https://dns.google/resolve?name={clean}&type=A",
+            headers={"Accept": "application/dns-json"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        for ans in data.get("Answer") or []:
+            if int(ans.get("type", 0)) == 1 and ans.get("data"):
+                ip = str(ans["data"]).strip()
+                break
+    except Exception:
+        ip = ""
+    if not ip:
+        try:
+            ip = socket.gethostbyname(clean)
+        except Exception:
+            ip = ""
+    if ip:
+        with _PUBLIC_IP_LOCK:
+            _PUBLIC_IP_CACHE[clean] = ip
+    return ip
+
+
+def _is_non_public_host(host: str) -> bool:
+    h = (host or "").strip().lower()
+    if not h or h in ("localhost", "::1"):
+        return True
+    try:
+        addr = ipaddress.ip_address(h)
+        return bool(addr.is_loopback or addr.is_private or addr.is_link_local or addr.is_reserved)
+    except ValueError:
+        return False
+
+
+def resolve_public_upstream(
+    proxy_url: str,
+    *,
+    nodes_file: Optional[Path] = None,
+) -> Optional[Dict[str, str]]:
+    """Resolve a public upstream proxy URL (or entry in nodes_file) for proxy-aligned captcha solving."""
+    raw = (proxy_url or "").strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = f"http://{raw}"
+    try:
+        sp = urlsplit(raw)
+        host = (sp.hostname or "").strip()
+        port = sp.port
+        scheme = (sp.scheme or "http").lower()
+        login = unquote(sp.username) if sp.username is not None else ""
+        password = unquote(sp.password) if sp.password is not None else ""
+    except Exception:
+        return None
+
+    candidates: List[Tuple[str, str, str, str, str]] = []
+    if host and port and not _is_non_public_host(host):
+        candidates.append((scheme, host, str(port), login, password))
+    if nodes_file:
+        nf = Path(nodes_file)
+        if nf.is_file():
+            for line in nf.read_text(encoding="utf-8", errors="ignore").splitlines():
+                ln = line.strip().split("#", 1)[0].strip()
+                if not ln.startswith(("socks5://", "http://", "https://")):
+                    continue
+                try:
+                    nsp = urlsplit(ln)
+                    nh = (nsp.hostname or "").strip()
+                    np = nsp.port
+                    if nh and np and not _is_non_public_host(nh):
+                        candidates.append((
+                            nsp.scheme.lower(),
+                            nh,
+                            str(np),
+                            unquote(nsp.username) if nsp.username is not None else "",
+                            unquote(nsp.password) if nsp.password is not None else "",
+                        ))
+                except Exception:
+                    continue
+
+    for c_scheme, c_host, c_port, c_login, c_pwd in candidates:
+        ip = public_ip_of_host(c_host)
+        if not ip or _is_non_public_host(ip):
+            continue
+        out: Dict[str, str] = {
+            "type": "socks5" if "socks5" in c_scheme else "http",
+            "address": ip,
+            "port": c_port,
+            "login": c_login,
+            "password": c_pwd,
+        }
+        if port:
+            out["source_port"] = str(port)
+        return out
+    return None
+
+
+def build_solver_proxy_fields(proxy_url: str) -> Dict[str, Any]:
+    """Convert a public proxy URL into remote captcha task proxy fields (empty dict for loopback/direct)."""
+    if not proxy_url:
+        return {}
+    up = resolve_public_upstream(proxy_url)
+    if not up:
+        return {}
+    fields: Dict[str, Any] = {
+        "proxyType": up["type"],
+        "proxyAddress": up["address"],
+        "proxyPort": int(up["port"]),
+    }
+    if up.get("login"):
+        fields["proxyLogin"] = up["login"]
+    if up.get("password"):
+        fields["proxyPassword"] = up["password"]
+    return fields

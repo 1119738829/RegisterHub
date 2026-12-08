@@ -1360,8 +1360,12 @@ class LiteRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/agent/sessions":
+            q_val = str((qs.get("q") or [""])[0] or "")
+            sort_val = str((qs.get("sort_by") or ["updated_at"])[0] or "updated_at")
+            inc_arch = str((qs.get("include_archived") or ["1"])[0]).strip().lower() not in ("0", "false", "no")
+            items = agent_manager.list_sessions(query=q_val, sort_by=sort_val, include_archived=inc_arch)
             self._send_json({
-                "sessions": [studio_bridge.enrich_agent_summary(s) for s in agent_manager.list_sessions()],
+                "sessions": [studio_bridge.enrich_agent_summary(s) for s in items],
                 "active_session_id": agent_manager.active_session_id(),
             })
             return
@@ -2192,6 +2196,44 @@ class LiteRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": str(re_err)}, status=409)
             return
 
+        m_ag_fork = re.fullmatch(r"/api/agent/sessions/([A-Za-z0-9_-]+)/fork", path)
+        if m_ag_fork:
+            try:
+                res = agent_manager.fork_session(
+                    m_ag_fork.group(1),
+                    message_id=str(body.get("message_id") or ""),
+                    title=str(body.get("title") or ""),
+                )
+                self._send_json({
+                    "ok": True,
+                    "session": studio_bridge.enrich_agent_detail(res["session"]),
+                })
+            except KeyError as ke:
+                self._send_json({"ok": False, "error": str(ke)}, status=404)
+            except ValueError as ve:
+                self._send_json({"ok": False, "error": str(ve)}, status=400)
+            return
+
+        m_ag_rewind = re.fullmatch(r"/api/agent/sessions/([A-Za-z0-9_-]+)/rewind", path)
+        if m_ag_rewind:
+            try:
+                res = agent_manager.rewind_session(
+                    m_ag_rewind.group(1),
+                    message_id=str(body.get("message_id") or ""),
+                )
+                self._send_json({
+                    "ok": True,
+                    "rewound_text": res.get("rewound_text") or "",
+                    "session": studio_bridge.enrich_agent_detail(res["session"]),
+                })
+            except RuntimeError as re_err:
+                self._send_json({"ok": False, "error": str(re_err)}, status=409)
+            except KeyError as ke:
+                self._send_json({"ok": False, "error": str(ke)}, status=404)
+            except ValueError as ve:
+                self._send_json({"ok": False, "error": str(ve)}, status=400)
+            return
+
         m_ag_stop = re.fullmatch(r"/api/agent/sessions/([A-Za-z0-9_-]+)/stop", path)
         if m_ag_stop:
             res = agent_manager.stop_session(m_ag_stop.group(1))
@@ -2240,7 +2282,7 @@ class LiteRequestHandler(BaseHTTPRequestHandler):
         m_ag_patch = re.fullmatch(r"/api/agent/sessions/([A-Za-z0-9_-]+)", path)
         if m_ag_patch:
             sid = m_ag_patch.group(1)
-            patchable = ("title", "llm_model", "llm_profile_id", "llm_reasoning_effort", "pinned", "target_url")
+            patchable = ("title", "llm_model", "llm_profile_id", "llm_reasoning_effort", "pinned", "archived", "tags", "target_url")
             if not any(k in body for k in patchable):
                 self._send_json({"ok": False, "error": "缺少可更新字段"}, status=400)
                 return
@@ -2258,7 +2300,7 @@ class LiteRequestHandler(BaseHTTPRequestHandler):
                 except ValueError as ve:
                     self._send_json({"ok": False, "error": str(ve)}, status=400)
                     return
-            if any(k in body for k in ("llm_model", "llm_profile_id", "llm_reasoning_effort", "pinned", "target_url")):
+            if any(k in body for k in ("llm_model", "llm_profile_id", "llm_reasoning_effort", "pinned", "archived", "tags", "target_url")):
                 from core.llm_context import normalize_session_reasoning_effort
 
                 with sess._lock:
@@ -2285,6 +2327,10 @@ class LiteRequestHandler(BaseHTTPRequestHandler):
                         sess.target_url = body["target_url"].strip()
                     if "pinned" in body:
                         sess.pinned = bool(body.get("pinned"))
+                    if "archived" in body:
+                        sess.archived = bool(body.get("archived"))
+                    if "tags" in body and isinstance(body.get("tags"), list):
+                        sess.tags = [str(t).strip()[:32] for t in body["tags"] if str(t).strip()][:8]
                     sess.updated_at = time.strftime("%Y-%m-%d %H:%M:%S")
                 sess.persist()
             self._send_json({"ok": True, "session": studio_bridge.enrich_agent_summary(sess.to_summary())})
