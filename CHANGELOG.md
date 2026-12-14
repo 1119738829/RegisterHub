@@ -4,6 +4,28 @@
 
 ---
 
+## [v1.5.2] - 2026-12-14（混合取票 + 盾存在性探测）
+
+### 新增
+- **`core/ticket.py`**：两个独立入口，纯 Python、无新增依赖（优先 Patchright / 回退 Playwright，优先真 Chrome）：
+  - `detect_captcha_widget(url)`：判断页面是否存在可取票的人机盾，返回
+    `ticket / request-fingerprint / none` 三分支建议 + `markers` + `sitekey`；
+    **带 SPA 沉降轮询**（首屏盾是后挂的，不轮询会误判无盾）；
+  - `grab_ticket(url)`：真机过盾取 `token` / `cf_clearance` / `cookies` / `ua`，
+    拿不到就 `ok=false`（fail-closed，绝不当成功）。
+- `docs/HYBRID_TICKETING.md`：判据、调用示例、协议侧三件套（UA / Cookie / token）、
+  四条硬约束（票绑 IP / 绑 UA / 300s / 一票一次）、通道优先级。
+
+### 实测依据
+- 2026-12-14 对真实站（otari）验证：先探测得 `turnstile=True → ticket`，
+  再取票拿到 794 字符 Turnstile token（20.7s，住宅出口），证明纯协议 403 可用取票破解；
+- 同一站不加沉降轮询时会误判 `none`，因此轮询是必需项而不是优化项。
+
+### 质量
+- 新增 `tests/test_ticket.py` 7 项（三分支建议 / SPA 轮询 / token 路径 / 仅 clearance /
+  fail-closed 等）；全量测试见发布记录。
+
+---
 ## [v1.5.1] - 2026-12-14（同参数熔断 + 实测校准笔记 + CI BOM 门禁）
 
 ### 新增
