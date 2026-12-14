@@ -60,6 +60,21 @@ def _resolve_adapter_site_name(adapter_cls: Type[BaseSiteAdapter]) -> str:
     return str(getattr(adapter_cls, "__name__", "") or "unknown").strip().lower()
 
 
+def _select_runtime_entries(entries: list[dict], *, residential_only: bool = False) -> list[dict]:
+    """住宅硬过滤：开启后只留住宅条目；一个都没有就报错，绝不静默改用机房 IP。
+
+    prefer/sort 只能改变顺序，救不了「机房 IP 在目标站 100% 403」这种站；
+    实测某站住宅出口可用率远高于机房，必须硬过滤。
+    """
+    items = list(entries or [])
+    if not residential_only:
+        return items
+    res_only = [e for e in items if e.get("residential") or e.get("kind") == "residential_gateway"]
+    if not res_only:
+        raise RuntimeError("residential_only=true 但内置代理池没有住宅条目；拒绝改用机房 IP")
+    return res_only
+
+
 class StandardRunner:
     """Manages automation execution, failure snapshots, and ledger recording."""
 
@@ -233,6 +248,10 @@ class StandardRunner:
 
                     store = get_builtin_proxy_store(db_path)
                     entries = store.list_runtime_entries(browser_only=True, auto_replenish=True)
+                    entries = _select_runtime_entries(
+                        entries,
+                        residential_only=bool((self.config.get("proxy") or {}).get("residential_only", False)),
+                    )
                     if entries:
                         picked = entries[0]
                         if picked.get("kind") == "residential_gateway":
@@ -349,16 +368,29 @@ class StandardRunner:
                 except Exception:
                     pass
             
+            from core.stages import (
+                begin_stage_collector,
+                clear_stage_collector,
+                record_metric,
+                snapshot_stage_ms,
+                stage_timer,
+            )
+
             for idx in range(1, count + 1):
                 self.log("info", f"=== Processing task [{idx}/{count}] ===")
                 page = context.new_page()
                 page.set_default_timeout(self.timeout_ms)
                 adapter = None
                 task_start = time.time()
+                begin_stage_collector()
+                _task_ok = False
+                _fail_reason = ""
                 
                 try:
                     adapter = adapter_cls(page, context, self.config)
-                    ok = adapter.run()
+                    with stage_timer("attempt"):
+                        ok = adapter.run()
+                    _task_ok = bool(ok)
                     elapsed = round(time.time() - task_start, 2)
                     if ok:
                         self.log("success", f"Task [{idx}/{count}] finished successfully in {elapsed}s!")
@@ -369,6 +401,7 @@ class StandardRunner:
                     else:
                         snap = self.capture_snapshot(page, f"task_{idx}_failed")
                         self.log("warn", f"Task [{idx}/{count}] failed after {elapsed}s.")
+                        _fail_reason = "adapter returned False"
                         self.save_failed("Form submission returned False", adapter.account_data, snap, site_name=site_name)
                         if not self.headless:
                             self.log("info", "Keeping window visible for 5 seconds for review...")
@@ -378,11 +411,26 @@ class StandardRunner:
                     snap = self.capture_snapshot(page, f"task_{idx}_exception")
                     self.log("error", f"Task [{idx}/{count}] encountered exception after {elapsed}s: {e}")
                     acc_data = getattr(adapter, "account_data", {}) if adapter is not None else {}
+                    _fail_reason = str(e)[:120]
                     self.save_failed(str(e), acc_data, snap, site_name=site_name)
                     if not self.headless:
                         self.log("info", "Keeping window visible for 6 seconds before closing...")
                         time.sleep(6)
                 finally:
+                    try:
+                        _email = str((getattr(adapter, "account_data", {}) or {}).get("email") or "")
+                        record_metric(
+                            getattr(self, "output_dir", "results"),
+                            site=site_name,
+                            email=_email,
+                            ok=_task_ok,
+                            duration_s=time.time() - task_start,
+                            stage_ms=snapshot_stage_ms(),
+                            reason=_fail_reason,
+                        )
+                    except Exception:
+                        pass
+                    clear_stage_collector()
                     mc = getattr(adapter, "mail_client", None) if adapter is not None else None
                     if mc is not None and callable(getattr(mc, "release", None)):
                         try:

@@ -4,6 +4,27 @@
 
 ---
 
+## [v1.5.3] - 2026-12-14（阶段耗时 + 住宅硬过滤）
+
+### 新增
+- **阶段耗时 `core/stages.py`**（轻量、无依赖）：线程隔离收集器 + `stage_timer` +
+  `record_metric()`；Runner 每号自动 append `results/metrics.jsonl`，含
+  `attempt` 与 `wait_mail` 两段。
+  - `mail_client.poll_for_verification_code / poll_for_verification_link` 已打点，
+    所以「失败号是不是在等信上白等」一眼可见；
+  - 埋点异常一律吞掉，绝不阻断跑号。
+- **住宅硬过滤 `proxy.residential_only`**：开启后只用住宅条目，池里没有住宅就**报错**而不是
+  静默退回机房；`_select_runtime_entries()` 为纯函数便于测试。
+
+### 为什么是这两个
+- 阶段耗时解决「假失败不可诊断」：没有 `wait_mail` 数据时，窗口长短只能靠猜；
+- 住宅过滤解决「机房 IP 100% 403」：只排序不硬过滤救不了这类站（实测过）。
+
+### 质量
+- 新增 `tests/test_stages_and_residential.py` 9 项（累加 / 异常记账 / 线程隔离 /
+  指标落盘 / 落盘失败不抛 / 住宅过滤三分支 / 默认不过滤）；全量 `pytest tests/ -q`：**130 passed**。
+
+---
 ## [v1.5.2] - 2026-12-14（混合取票 + 盾存在性探测）
 
 ### 新增

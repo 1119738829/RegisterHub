@@ -43,3 +43,30 @@
 - 阈值：同工具 + 同参数 + **同代码指纹**，30 分钟内失败 **3 次** → 拒绝原样重试；
 - 熔断键必须混入适配器文件 sha，否则"改完脚本重跑"会被误熔断（这是踩过的坑）；
 - 响应格式：给出「改参数 / 换出口 / 换站」三选一，而不是继续重试。
+---
+
+## 6. 阶段耗时与住宅过滤（v1.5.3 新增）
+
+### 阶段耗时：看 `results/metrics.jsonl`
+
+每次单号处理都会 append 一行：
+
+```json
+{"ts": "...", "site": "demo", "email": "a@x.com", "ok": true,
+ "duration_s": 12.3, "stage_ms": {"attempt": 11000, "wait_mail": 3000}}
+```
+
+判读方法：
+- `stage_ms` 里**没有 `wait_mail`** → 失败发生在收信之前（页面/接口阶段），别怪邮件；
+- 失败号 `wait_mail` 每次都接近窗口上限 → **窗口过长**（假失败），按成功号 P95×1.5 下调；
+- `duration_s` 与 `stage_ms.attempt` 差很多 → 有阶段没被覆盖，先补埋点再优化。
+
+### 住宅硬过滤：`proxy.residential_only`
+
+```json
+"proxy": { "mode": "builtin", "residential_only": true }
+```
+
+- 开启后只用住宅条目（`residential=1` 或 `kind=residential_gateway`）；
+- 池里一个住宅都没有时**直接报错**，不会静默退回机房 IP；
+- 只排序不硬过滤是没用的：机房 IP 在某些站是 100% 403，排序救不了。
