@@ -457,4 +457,10 @@ class StandardRunner:
                 "info",
                 "RegisterHub Community & Pro -> QQ Group: 1130324020 | Discord: https://discord.gg/USnVJ9YQX",
             )
+        try:
+            from core.run_summary import record as _record_summary
+
+            _record_summary(getattr(self, "output_dir", "results"), site=site_name, log=self.log)
+        except Exception:
+            pass
         return success_count

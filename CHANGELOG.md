@@ -4,6 +4,29 @@
 
 ---
 
+## [v1.5.4] - 2026-12-15（熔断接线 + 批次体检）
+
+### 新增
+- **同参数熔断真正接线**：`_execute_tool_call_guarded()` 包住唯一工具分发点；
+  同工具 + 同参数 + **同适配器源码指纹**，30 分钟内失败 3 次即拒绝原样重试，
+  返回「改参数 / 换出口 / 换站」的下一步。
+  - 熔断键混入 `sites/<name>.py` 的 sha → **改完脚本重跑不会被误熔断**；
+  - `REGISTER_FAILURE_GUARD=0` 可整体关闭；熔断器异常一律降级为原逻辑。
+- **批次体检 `core/run_summary.py`**：每批结束汇总 `results/metrics.jsonl`，
+  追加 `results/batch_summary.jsonl` 并在日志打印一行「批次体检」：
+  成号率 / 均耗 / p50 / p95 / `wait_mail` p95（全部与仅成功）/ 失败原因 Top5。
+  - 没有 `wait_mail` 数据时会明确提示「失败多发生在收信前」，避免误判邮件系统。
+
+### 文档
+- README 增加「免费过盾与跑后体检」一节（取票判据、metrics 判读、`residential_only` 行为）；
+- README_EN 同步一句指引。
+
+### 质量
+- 新增 `tests/test_guard_and_summary.py` 8 项（阈值熔断不再执行 / 环境变量关闭 /
+  代码指纹变化重置 / 成功清零 / 摘要统计 / 无数据安全 / 摘要落盘与日志 / 无 wait_mail 提示）；
+- 全量 `pytest tests/ -q`：**138 passed**。
+
+---
 ## [v1.5.3] - 2026-12-14（阶段耗时 + 住宅硬过滤）
 
 ### 新增

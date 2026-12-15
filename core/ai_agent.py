@@ -22,6 +22,7 @@ import copy
 import difflib
 import html.parser
 import inspect
+import hashlib
 import json
 import keyword
 import os
@@ -3110,6 +3111,72 @@ class AgentSession:
         )
 
 
+_FAILURE_GUARD = None
+
+
+def _get_failure_guard():
+    """同参数重复失败熔断（默认 3 次 / 30 分钟）；REGISTER_FAILURE_GUARD=0 可关。"""
+    global _FAILURE_GUARD
+    import os as _os
+
+    if str(_os.environ.get("REGISTER_FAILURE_GUARD", "1")).strip().lower() in ("0", "false", "no", "off"):
+        return None
+    if _FAILURE_GUARD is None:
+        from core.failure_guard import RepeatFailureGuard
+
+        _FAILURE_GUARD = RepeatFailureGuard(threshold=3, window_s=1800.0)
+    return _FAILURE_GUARD
+
+
+def _code_salt(name: str, args: Dict[str, Any]) -> str:
+    """把适配器源码 sha 混进熔断键：改完脚本重跑同参数不能被误熔断。"""
+    raw = str((args or {}).get("name") or (args or {}).get("adapter") or "").strip()
+    if not raw:
+        return ""
+    try:
+        p = SITES_DIR / f"{raw}.py"
+        if p.is_file():
+            return "code:" + hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+    except OSError:
+        return ""
+    return ""
+
+
+def _execute_tool_call_guarded(
+    name: str,
+    args: Dict[str, Any],
+    session: AgentSession,
+    *,
+    stop_ev: Optional[threading.Event] = None,
+) -> Dict[str, Any]:
+    """带熔断的工具执行：同工具同参数同代码指纹，连败 3 次即拒绝原样重试。"""
+    guard = _get_failure_guard()
+    if guard is None:
+        return _execute_tool_call(name, args, session, stop_ev=stop_ev)
+    salt = _code_salt(name, args)
+    try:
+        verdict = guard.check(name, args, salt=salt)
+        if verdict.get("tripped"):
+            return {
+                "ok": False,
+                "tripped": True,
+                "error": str(verdict.get("message") or "熔断：请换打法"),
+            }
+    except Exception:
+        pass
+    res = _execute_tool_call(name, args, session, stop_ev=stop_ev)
+    try:
+        guard.observe(
+            name, args,
+            ok=bool((res or {}).get("ok", True)),
+            output=str((res or {}).get("error") or "")[:160],
+            salt=salt,
+        )
+    except Exception:
+        pass
+    return res
+
+
 def _execute_tool_call(
     name: str,
     args: Dict[str, Any],
@@ -5806,7 +5873,7 @@ class SingleAgentManager:
                                     }
                             if approved:
                                 try:
-                                    tool_res = _execute_tool_call(fn_name, parsed_args, sess, stop_ev=stop_ev)
+                                    tool_res = _execute_tool_call_guarded(fn_name, parsed_args, sess, stop_ev=stop_ev)
                                 except Exception as te:
                                     tool_res = {"ok": False, "error": f"工具执行异常: {te}"}
                     finally:
