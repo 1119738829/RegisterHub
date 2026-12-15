@@ -4,6 +4,25 @@
 
 ---
 
+## [v1.5.5] - 2026-12-15（开发期权限包：受控写码 / 台账追加 / 会话直读 / 白名单命令）
+
+### 新增能力（5 个 Agent 工具，工具总数 16 → 21）
+- **`write_core_file`**：受控写入 `core/*.py`、`tests/*.py`、`scripts/*.py`、`docs/*.md|json`、`scratch/**`、`.github/workflows/*.yml`、`bin/*.ps1` 与根级工程文件；
+  写 `.py` 前做语法编译校验，覆写前自动留 `.bak`，原子落盘。
+- **`patch_core_file`**：定点替换（同一白名单），命中多处需 `replace_all`，改完重新编译校验，语法错误直接拒绝。
+- **`append_ledger`**：只允许向 `results/**/*.txt|jsonl` **追加**，跨进程加锁、自动去重、绝不覆盖。
+- **`read_session_transcript`**：按 `session_id` 直读会话完整对话（分页 + 关键字），不必翻 `results/agent_sessions`。
+- **`run_dev_command`**：白名单命令 python/pytest/git/node/pnpm/npm/npx；不开 shell（拒绝管道与重定向），`git push/remote/clean/reset` 明确禁止。
+
+### 仍然永久禁写（红线）
+- `core/ai_agent.py`（工具自身）、`data/`（内置池 SQLite）、`config/`、`results/` 整文件覆盖；
+- `AGENTS.md` 类红线文档；根目录除白名单外的文件。
+
+### 质量
+- 新增 `tests/test_dev_tools.py` 21 项（写入/备份/语法校验/越权拦截/补丁唯一性/台账去重/会话分页/命令白名单）；
+- 工具数量规格锁同步 16 → 21；全量 `pytest tests/ -q`：**159 passed**。
+
+---
 ## [v1.5.4] - 2026-12-15（熔断接线 + 批次体检）
 
 ### 新增

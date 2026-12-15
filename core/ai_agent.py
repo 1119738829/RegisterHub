@@ -477,6 +477,10 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
     },
 ]
 
+# 开发期工具（受控代码写入 / 台账追加 / 会话直读 / 白名单命令）
+from core import dev_tools as _dev_tools  # noqa: E402
+TOOL_SCHEMAS.extend(_dev_tools.SCHEMAS)
+
 
 def _kill_process_tree(pid: Optional[int], proc: Optional[subprocess.Popen[str]] = None) -> None:
     """Terminate ONLY the child process tree we spawned (Windows taskkill /T; POSIX process-group killpg)."""
@@ -3184,6 +3188,9 @@ def _execute_tool_call(
     *,
     stop_ev: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
+    if name in _dev_tools.DEV_TOOL_NAMES:
+        _ok, _payload = _dev_tools.dispatch(name, args)
+        return {"ok": bool(_ok), "tool": name, "result": _payload} if _ok else {"ok": False, "tool": name, "error": _payload}
     if name == "probe_url":
         return tool_probe_url(str(args.get("url") or ""))
     if name == "list_adapters":
