@@ -19,15 +19,26 @@ from core.runner import _select_runtime_entries  # noqa: E402
 # ---------------- stages ----------------
 
 
-def test_stage_timer_accumulates_and_snapshots():
+def test_stage_timer_accumulates_and_snapshots(monkeypatch):
+    """用受控时钟断言精确累加，不依赖真实 sleep 精度。
+
+    CI（windows-latest / 3.12）实测 `time.sleep(0.01)` 两次只累计到 15ms，
+    原断言 `>= 20` 会随机红——计时逻辑本身没问题，是断言口径不该依赖墙钟精度。
+    """
+    ticks = iter([1000.000, 1000.012, 1000.020, 1000.045])  # 12ms + 25ms
+
+    def _mono():
+        return next(ticks)
+
+    monkeypatch.setattr(st.time, "monotonic", _mono)
     st.begin_stage_collector()
     with st.stage_timer("attempt"):
-        time.sleep(0.01)
+        pass
     with st.stage_timer("attempt"):
-        time.sleep(0.01)
+        pass
     snap = st.snapshot_stage_ms()
     st.clear_stage_collector()
-    assert snap["attempt"] >= 20, f"同名阶段必须累加，实际 {snap}"
+    assert snap["attempt"] == 37, f"同名阶段必须精确累加，实际 {snap}"
 
 
 def test_stage_timer_records_on_exception():
