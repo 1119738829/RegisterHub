@@ -213,8 +213,11 @@ def test_lite_v2_overview_tools_code_failures_and_imap_config(tmp_path, monkeypa
         _, totp_res = _post_json(f"{base}/api/tools/totp", {"secret": "JBSWY3DPEHPK3PXP"})
         assert totp_res["ok"] is True and len(totp_res["code"]) == 6
 
-        _, card_res = _post_json(f"{base}/api/tools/card", {"brand": "visa", "count": 3})
-        assert card_res["ok"] is True and len(card_res["cards"]) == 3
+        try:
+            _post_json(f"{base}/api/tools/card", {"brand": "visa", "count": 3})
+            raise AssertionError("卡号生成必须已下线，接口不得再返回 200")
+        except urllib.error.HTTPError as e:
+            assert e.code == 410, f"期望 410，实际 {e.code}"
 
         # Failures list & clear
         _, fails = _get_json(f"{base}/api/failures")

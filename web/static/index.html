@@ -395,7 +395,6 @@
                 <button type="button" class="seg-btn" data-tool="har">HAR 抓包提炼</button>
                 <button type="button" class="seg-btn" data-tool="tempmail">在线临时收件箱</button>
                 <button type="button" class="seg-btn" data-tool="totp">2FA TOTP 验证器</button>
-                <button type="button" class="seg-btn" data-tool="card">Luhn 测试卡</button>
               </div>
               <span class="badge emerald">零依赖 · 纯本地算法 / 直连公共临时邮</span>
             </div>
@@ -570,27 +569,6 @@
                   </div>
                 </div>
               </div>
-            </div>
-
-            <!-- Tool 4: Luhn Cards -->
-            <div id="tool-panel-card" class="tool-panel">
-              <div class="card toolbar-strip">
-                <div class="actions">
-                  <div class="seg-group" id="card-brand-group">
-                    <button type="button" class="seg-btn active" data-brand="visa">Visa</button>
-                    <button type="button" class="seg-btn" data-brand="mastercard">Mastercard</button>
-                    <button type="button" class="seg-btn" data-brand="amex">Amex</button>
-                    <button type="button" class="seg-btn" data-brand="discover">Discover</button>
-                    <button type="button" class="seg-btn" data-brand="jcb">JCB</button>
-                  </div>
-                  <input id="card-bin" type="text" class="mono" style="width:165px" placeholder="自定义 BIN (如 424242)" />
-                </div>
-                <div class="actions">
-                  <button type="button" id="btn-copy-all-cards" class="btn btn-secondary btn-sm">批量复制</button>
-                  <button type="button" id="btn-gen-cards" class="btn btn-primary btn-sm">生成 Luhn 测试卡</button>
-                </div>
-              </div>
-              <div id="cards-grid" class="card-grid-3"></div>
             </div>
           </section>
 

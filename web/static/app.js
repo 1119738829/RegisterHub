@@ -13,9 +13,7 @@
 
   // Tools state
   let idCountry = 'US';
-  let cardBrand = 'visa';
-  let cardsCache = [];
-  let tmSessionId = '';
+      let tmSessionId = '';
   let tmEmail = '';
   let totpTimer = null;
   let totpCountdown = 30;
@@ -1146,42 +1144,6 @@
     $('#totp-label').value = '';
     renderSavedTotps();
     toast(`已收藏「${label}」`);
-  });
-
-  // 4.4 Luhn Cards
-  $$('#card-brand-group .seg-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      cardBrand = btn.dataset.brand;
-      $$('#card-brand-group .seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
-      genCards();
-    });
-  });
-  async function genCards() {
-    const res = await fetch('/api/tools/card', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ brand: cardBrand, bin_prefix: $('#card-bin').value.trim(), count: 6 }),
-    });
-    const d = await res.json();
-    cardsCache = d.cards || [];
-    $('#cards-grid').innerHTML = cardsCache
-      .map(
-        (c) => `
-        <div class="vcard">
-          <div class="vcard-top"><span>${escapeHtml(c.brand)}</span><span class="badge emerald">Luhn Valid</span></div>
-          <div class="vcard-num mono"><span>${escapeHtml(c.formatted)}</span><button type="button" class="btn btn-ghost btn-sm" style="color:#fff" data-copy-c="${escapeHtml(c.card_number)}">复制</button></div>
-          <div class="vcard-bot mono"><span>EXP ${escapeHtml(c.exp)}</span><span>CVV ${escapeHtml(c.cvv)}</span><button type="button" class="btn btn-secondary btn-sm" data-copy-c="${escapeHtml(`${c.card_number}|${c.exp_month}|${c.exp_year}|${c.cvv}`)}">全套</button></div>
-        </div>`
-      )
-      .join('');
-    $('#cards-grid').querySelectorAll('[data-copy-c]').forEach((b) => {
-      b.addEventListener('click', () => copyText(b.dataset.copyC, '卡号'));
-    });
-  }
-  $('#btn-gen-cards').addEventListener('click', genCards);
-  $('#btn-copy-all-cards').addEventListener('click', () => {
-    if (!cardsCache.length) return;
-    copyText(cardsCache.map((c) => `${c.card_number}|${c.exp_month}|${c.exp_year}|${c.cvv}`).join('\n'), '全部卡号');
   });
 
   // ==================== 5. Failures & Snapshots ====================

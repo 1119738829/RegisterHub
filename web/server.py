@@ -6,7 +6,7 @@ Strictly scoped to Open-Source Community Edition single-thread workflows:
   - Runtime config editor (`config.json`, single-mailbox IMAP + live proxy/IMAP self-test)
   - Strict single-thread adapter execution + per-run overrides + ANSI-free SSE + process-tree kill + persisted logs
   - Adapter Workbench (honest tier badges, read-only source viewer, standalone DOM FormInspector probe, scaffold)
-  - Community Tools Lite (US/UK/DE identity generator, live disposable web inbox, RFC 6238 2FA TOTP, Luhn test cards)
+  - Community Tools Lite (US/UK/DE identity generator, live disposable web inbox, RFC 6238 2FA TOTPs)
   - Local accounts table (4-col API Key, filter, delete/clear, single-key check) + CSV / JSON / Bitwarden export
   - Failures (`failed.txt`) & Snapshots (`results/snapshots/`) linked triage + cleanup
   - Single-window geometry calibration (`core.calibrator`)
@@ -794,18 +794,6 @@ def build_overview_payload() -> Dict[str, Any]:
         "layout_info": {"ready": GEOMETRY_FILE.exists(), "screen_resolution": layout_res},
         "adapters": adapters[:8],
     }
-
-
-def _luhn_complete(prefix: str, total_len: int = 16) -> str:
-    digits = [int(c) for c in re.sub(r"\D", "", prefix)][: total_len - 1]
-    while len(digits) < total_len - 1:
-        digits.append(random.randint(0, 9))
-    s = 0
-    for idx, d in enumerate(reversed(digits)):
-        v = d * 2 if idx % 2 == 0 else d
-        s += v - 9 if v > 9 else v
-    check = (10 - (s % 10)) % 10
-    return "".join(str(x) for x in digits) + str(check)
 
 
 def _compute_totp(secret: str) -> Dict[str, Any]:
@@ -1726,37 +1714,12 @@ class LiteRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/tools/card":
-            brands = {
-                "visa": ("Visa", "4532", 16, 3),
-                "mastercard": ("Mastercard", "5425", 16, 3),
-                "amex": ("American Express", "3782", 15, 4),
-                "discover": ("Discover", "6011", 16, 3),
-                "jcb": ("JCB", "3530", 16, 3),
-            }
-            bname, d_bin, clen, cvv_len = brands.get(str(body.get("brand") or "visa").lower(), brands["visa"])
-            prefix = re.sub(r"\D", "", str(body.get("bin_prefix") or ""))[:8] or d_bin
-            cnt = _safe_int_param(body.get("count"), 6, 1, 20)
-            cards = []
-            for _ in range(cnt):
-                num = _luhn_complete(prefix, clen)
-                fmt = f"{num[:4]} {num[4:10]} {num[10:]}" if clen == 15 else " ".join(num[i : i + 4] for i in range(0, len(num), 4))
-                mm = f"{random.randint(1, 12):02d}"
-                yy = str(random.randint(2027, 2031))
-                cvv = "".join(str(random.randint(0, 9)) for _ in range(cvv_len))
-                cards.append({
-                    "brand": bname,
-                    "card_number": num,
-                    "card_number_formatted": fmt,
-                    "formatted": fmt,
-                    "bin_prefix": prefix,
-                    "exp": f"{mm}/{yy[-2:]}",
-                    "exp_formatted": f"{mm}/{yy[-2:]}",
-                    "exp_month": mm,
-                    "exp_year": yy,
-                    "cvv": cvv,
-                    "cardholder_name": "Alex Morgan",
-                })
-            self._send_json({"ok": True, "count": len(cards), "cards": cards})
+            # 合规下线（v1.5.6）：本项目不提供信用卡号/CVV 生成能力。
+            self._send_json({
+                "ok": False,
+                "removed": True,
+                "error": "该工具已移除：出于合规原因，本项目不再提供卡号/CVV 生成",
+            }, status=410)
             return
 
         if path == "/api/accounts/delete":

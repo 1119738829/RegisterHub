@@ -552,9 +552,14 @@ def test_wave2_p0_deadlock_ip_batch_and_all_contract_fixes(tmp_path, monkeypatch
         st, cfg_s = _post("/api/settings/config", {"run_delay_between_s": 15, "captcha_enable_cv_slider": False})
         assert st == 200 and cfg_s["run_delay_between_s"] == 15.0 and cfg_s["captcha_enable_cv_slider"] is False
 
-        # P2: /api/tools/card supports 20 cards
-        st, cards = _post("/api/tools/card", {"brand": "visa", "count": 20})
-        assert st == 200 and cards["count"] == 20
+        # v1.5.6：卡号生成已合规下线，接口必须返回 410（不得再生成任何卡号/CVV）
+        try:
+            _post("/api/tools/card", {"brand": "visa", "count": 20})
+            raise AssertionError("卡号生成必须已下线，接口不得再返回 200")
+        except urllib.error.HTTPError as e:
+            assert e.code == 410, f"期望 410，实际 {e.code}"
+            body = json.loads(e.read().decode("utf-8"))
+            assert body.get("removed") is True
 
         # P1: /api/accounts/test-key returns HTTP 400 (not dropped socket) on socks5 proxy
         req_tk = urllib.request.Request(
