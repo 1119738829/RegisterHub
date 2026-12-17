@@ -10,6 +10,8 @@ discovers `/models`, and calls OpenAI-compatible `/chat/completions` endpoints
 from __future__ import annotations
 
 import collections
+import datetime
+import email.utils
 import http.client
 import json
 import os
@@ -57,6 +59,7 @@ _RECENT_CALLS: "collections.deque[Dict[str, Any]]" = collections.deque(maxlen=20
 _RECENT_CALLS_KEY: str = ""
 
 _SINGLE_PROFILE_TRANSIENT_BACKOFF_S: Tuple[float, ...] = (0.8, 2.0, 4.0)
+_RETRYABLE_PRE_STREAM_HTTP_CODES = frozenset({429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526})
 _TRANSIENT_SSL_EOF_MARKERS: Tuple[str, ...] = (
     "ssleoferror",
     "eof occurred in violation of protocol",
@@ -122,6 +125,119 @@ def _sleep_cancellable(delay_s: float, stop_event: Optional[threading.Event] = N
         return bool(stop_event.wait(delay_s))
     time.sleep(delay_s)
     return False
+
+
+def _parse_retry_after_seconds(headers: Any, default_delay: float, max_delay: float = 30.0) -> float:
+    """Parse HTTP Retry-After header (delta-seconds or HTTP-date), clamped safely."""
+    if headers is None:
+        return default_delay
+    raw = ""
+    try:
+        raw = str(headers.get("Retry-After") or headers.get("retry-after") or "").strip()
+    except Exception:
+        raw = ""
+    if not raw:
+        return default_delay
+    try:
+        secs = float(raw)
+        if secs == secs and secs >= 0.0:
+            return round(max(0.1, min(max_delay, secs)), 3)
+    except (TypeError, ValueError):
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(raw)
+        if dt is not None:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            delta = (dt - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+            if delta > 0:
+                return round(max(0.1, min(max_delay, delta)), 3)
+            return 0.1
+    except Exception:
+        pass
+    return default_delay
+
+
+def _extract_reasoning_text(obj: Any) -> str:
+    """Extract reasoning/thinking text from OpenAI-compat message or SSE delta dicts."""
+    if not isinstance(obj, dict):
+        return ""
+    for key in ("reasoning_content", "reasoning_text", "reasoning"):
+        val = obj.get(key)
+        if isinstance(val, str) and val:
+            return val
+        if isinstance(val, list):
+            txt = _extract_content_text(val)
+            if txt:
+                return txt
+    details = obj.get("reasoning_details")
+    if isinstance(details, list):
+        parts: List[str] = []
+        for item in details:
+            if isinstance(item, str) and item:
+                parts.append(item)
+            elif isinstance(item, dict):
+                t = item.get("text")
+                if not (isinstance(t, str) and t):
+                    t = item.get("summary")
+                if not (isinstance(t, str) and t):
+                    t = item.get("thinking")
+                if not (isinstance(t, str) and t):
+                    t = item.get("content")
+                if isinstance(t, str) and t:
+                    parts.append(t)
+        if parts:
+            return "".join(parts)
+    elif isinstance(details, str) and details:
+        return details
+    return ""
+
+
+def _extract_responses_reasoning_item(item: Any) -> str:
+    """Extract reasoning text from an OpenAI Responses API reasoning output item."""
+    if not isinstance(item, dict):
+        return ""
+    parts: List[str] = []
+    for field in ("summary", "content"):
+        raw_val = item.get(field)
+        if isinstance(raw_val, list):
+            for sub in raw_val:
+                if isinstance(sub, str) and sub:
+                    if sub not in parts:
+                        parts.append(sub)
+                elif isinstance(sub, dict):
+                    txt = sub.get("text") or sub.get("thinking") or sub.get("content")
+                    if isinstance(txt, str) and txt and txt not in parts:
+                        parts.append(txt)
+        elif isinstance(raw_val, str) and raw_val and raw_val not in parts:
+            parts.append(raw_val)
+    direct_txt = item.get("text")
+    if isinstance(direct_txt, str) and direct_txt and direct_txt not in parts:
+        parts.append(direct_txt)
+    return "\n".join(p for p in parts if p)
+
+
+def _extract_responses_message_text(item: Any) -> str:
+    """Extract visible text from an OpenAI Responses API message output item."""
+    if not isinstance(item, dict):
+        return ""
+    parts: List[str] = []
+    raw_content = item.get("content")
+    if isinstance(raw_content, list):
+        for sub in raw_content:
+            if isinstance(sub, str) and sub:
+                parts.append(sub)
+            elif isinstance(sub, dict) and sub.get("type") in ("output_text", "text", None, ""):
+                txt = sub.get("text") or sub.get("content")
+                if isinstance(txt, str) and txt:
+                    parts.append(txt)
+    elif isinstance(raw_content, str) and raw_content:
+        parts.append(raw_content)
+    if not parts:
+        direct_txt = item.get("text")
+        if isinstance(direct_txt, str) and direct_txt:
+            parts.append(direct_txt)
+    return "\n".join(p for p in parts if p)
 
 
 def _extract_sse_error_code(err_obj: Any) -> Optional[int]:
@@ -727,6 +843,24 @@ def _openai_messages_to_anthropic(messages: List[Dict[str, Any]], system_prompt:
             continue
         if role == "assistant":
             blocks: List[Dict[str, Any]] = []
+            raw_tblocks = m.get("thinking_blocks")
+            if isinstance(raw_tblocks, list):
+                for tb in raw_tblocks:
+                    if not isinstance(tb, dict):
+                        continue
+                    tb_type = str(tb.get("type") or "")
+                    if tb_type == "thinking":
+                        sig = str(tb.get("signature") or "")
+                        if sig:
+                            blocks.append({
+                                "type": "thinking",
+                                "thinking": str(tb.get("thinking") or ""),
+                                "signature": sig,
+                            })
+                    elif tb_type == "redacted_thinking":
+                        rdata = str(tb.get("data") or "")
+                        if rdata:
+                            blocks.append({"type": "redacted_thinking", "data": rdata})
             txt = _extract_content_text(m.get("content"))
             if txt:
                 blocks.append({"type": "text", "text": txt})
@@ -1173,6 +1307,8 @@ def _parse_non_stream_json_response(
 ) -> Dict[str, Any]:
     lat_ms = round((time.perf_counter() - t_start) * 1000, 1)
 
+    thinking_blocks: List[Dict[str, Any]] = []
+
     if fmt == "anthropic":
         if data.get("type") == "error" or (data.get("error") and not data.get("content")):
             err_obj = data.get("error") or {}
@@ -1188,7 +1324,16 @@ def _parse_non_stream_json_response(
             if btype == "text":
                 text_parts.append(str(blk.get("text") or ""))
             elif btype == "thinking":
-                think_parts.append(str(blk.get("thinking") or ""))
+                th_val = str(blk.get("thinking") or "")
+                think_parts.append(th_val)
+                tb_item: Dict[str, Any] = {"type": "thinking", "thinking": th_val}
+                if blk.get("signature"):
+                    tb_item["signature"] = str(blk["signature"])
+                thinking_blocks.append(tb_item)
+            elif btype == "redacted_thinking":
+                rdata = str(blk.get("data") or "")
+                if rdata:
+                    thinking_blocks.append({"type": "redacted_thinking", "data": rdata})
             elif btype == "tool_use":
                 norm_tool_calls.append({
                     "id": str(blk.get("id") or f"call_{idx + 1}"),
@@ -1219,13 +1364,13 @@ def _parse_non_stream_json_response(
                 continue
             itype = item.get("type")
             if itype == "message" and not text_parts:
-                for sub in item.get("content") or []:
-                    if isinstance(sub, dict) and sub.get("type") in ("output_text", "text"):
-                        text_parts.append(str(sub.get("text") or ""))
+                m_txt = _extract_responses_message_text(item)
+                if m_txt:
+                    text_parts.append(m_txt)
             elif itype == "reasoning":
-                for sub in item.get("summary") or []:
-                    if isinstance(sub, dict) and sub.get("text"):
-                        think_parts.append(str(sub["text"]))
+                r_txt = _extract_responses_reasoning_item(item)
+                if r_txt:
+                    think_parts.append(r_txt)
             elif itype == "function_call":
                 fn_args = item.get("arguments")
                 if not isinstance(fn_args, str):
@@ -1252,10 +1397,7 @@ def _parse_non_stream_json_response(
         choice0 = choices[0]
         msg = choice0.get("message") or {}
         content = _extract_content_text(msg.get("content"))
-        raw_thinking = msg.get("reasoning_content")
-        if raw_thinking is None:
-            raw_thinking = msg.get("reasoning")
-        thinking = _extract_content_text(raw_thinking)
+        thinking = _extract_reasoning_text(msg)
         norm_tool_calls = []
         for idx, tc in enumerate(msg.get("tool_calls") or []):
             if not isinstance(tc, dict):
@@ -1295,7 +1437,7 @@ def _parse_non_stream_json_response(
         r_det.get("reasoning_tokens") if r_det.get("reasoning_tokens") is not None else raw_usage.get("reasoning_tokens")
     )
 
-    return {
+    out_res: Dict[str, Any] = {
         "ok": True,
         "content": content,
         "thinking": thinking,
@@ -1323,6 +1465,9 @@ def _parse_non_stream_json_response(
         "effective_max_tokens": int(max_tok),
         "truncated_tool_calls": truncated_tc,
     }
+    if thinking_blocks:
+        out_res["thinking_blocks"] = thinking_blocks
+    return out_res
 
 
 def _emit_call_log(
@@ -1627,37 +1772,31 @@ def stream_chat_completion(
                 fmt, endpoint, headers, payload = _build_request_spec(
                     messages, tools, system_prompt, cfg, int(max_tok), stream=True, include_stream_options=False
                 )
-                try:
-                    resp = _open_stream(payload)
-                except urllib.error.HTTPError as he2:
-                    err_s = f"HTTP {he2.code}: {_parse_http_error(he2)}"
-                    _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
-                    raise LLMClientError(err_s, status_code=he2.code) from he2
-                except Exception as exc2:
-                    if stop_event is not None and stop_event.is_set():
-                        return _make_aborted_res()
-                    err_s = sanitize_error_text(f"LLM 流式调用异常: {exc2}")
-                    if _is_transient_ssl_eof_error(exc2, err_s) and conn_attempt < len(_SINGLE_PROFILE_TRANSIENT_BACKOFF_S):
-                        delay_s = _SINGLE_PROFILE_TRANSIENT_BACKOFF_S[conn_attempt]
-                        conn_attempt += 1
-                        _fire({
-                            "type": "llm_notice",
-                            "kind": "network_retry",
-                            "level": "warn",
-                            "title": f"[{prof_name}] 瞬态断连，{delay_s:.1f}s 后重试 #{conn_attempt}",
-                            "detail": err_s,
-                            "profile_name": prof_name,
-                            "model": cfg["model"],
-                        })
-                        if _sleep_cancellable(delay_s, stop_event):
-                            return _make_aborted_res()
-                        continue
-                    _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
-                    raise LLMClientError(err_s) from exc2
-            else:
-                err_s = f"HTTP {he.code}: {err_detail}"
-                _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
-                raise LLMClientError(err_s, status_code=he.code) from he
+                continue
+            err_s = f"HTTP {he.code}: {err_detail}"
+            if (
+                he.code in _RETRYABLE_PRE_STREAM_HTTP_CODES
+                and is_retryable_stream_error(he.code, err_detail)
+                and conn_attempt < len(_SINGLE_PROFILE_TRANSIENT_BACKOFF_S)
+            ):
+                base_delay = _SINGLE_PROFILE_TRANSIENT_BACKOFF_S[conn_attempt]
+                delay_s = _parse_retry_after_seconds(getattr(he, "headers", None), base_delay)
+                conn_attempt += 1
+                _fire({
+                    "type": "llm_notice",
+                    "kind": "http_retry",
+                    "level": "warn",
+                    "title": f"[{prof_name}] HTTP {he.code} 瞬态异常，{delay_s:.1f}s 后重试 #{conn_attempt}",
+                    "detail": sanitize_error_text(err_s),
+                    "profile_name": prof_name,
+                    "model": cfg["model"],
+                    "status_code": he.code,
+                })
+                if _sleep_cancellable(delay_s, stop_event):
+                    return _make_aborted_res()
+                continue
+            _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
+            raise LLMClientError(err_s, status_code=he.code) from he
         except urllib.error.URLError as ue:
             if stop_event is not None and stop_event.is_set():
                 return _make_aborted_res()
@@ -1711,6 +1850,8 @@ def stream_chat_completion(
         tc_map: Dict[Any, Dict[str, Any]] = {}
         tc_order: List[Any] = []
         anth_block_types: Dict[int, str] = {}
+        anth_thinking_blocks: Dict[int, Dict[str, Any]] = {}
+        anth_thinking_order: List[int] = []
 
         model_used = cfg["model"]
         raw_fr = ""
@@ -1844,16 +1985,33 @@ def stream_chat_completion(
                                     content_parts.append(txt)
                                     _mark_first_token()
                                     _fire({"type": "text_delta", "delta": txt})
-                                elif btype == "thinking" and cb.get("thinking"):
-                                    th = str(cb["thinking"])
-                                    hit = loop_mon.feed("thinking", th)
-                                    if hit is not None:
-                                        loop_hit = hit
-                                        _safe_close_resp(resp)
-                                        break
-                                    thinking_parts.append(th)
-                                    _mark_first_token()
-                                    _fire({"type": "thinking_delta", "delta": th})
+                                elif btype == "thinking":
+                                    th_init = str(cb.get("thinking") or "")
+                                    sig_init = str(cb.get("signature") or "")
+                                    anth_thinking_blocks[idx] = {
+                                        "type": "thinking",
+                                        "thinking_parts": [th_init] if th_init else [],
+                                        "sig_parts": [sig_init] if sig_init else [],
+                                    }
+                                    if idx not in anth_thinking_order:
+                                        anth_thinking_order.append(idx)
+                                    if th_init:
+                                        hit = loop_mon.feed("thinking", th_init)
+                                        if hit is not None:
+                                            loop_hit = hit
+                                            _safe_close_resp(resp)
+                                            break
+                                        thinking_parts.append(th_init)
+                                        _mark_first_token()
+                                        _fire({"type": "thinking_delta", "delta": th_init})
+                                elif btype == "redacted_thinking":
+                                    rdata = str(cb.get("data") or "")
+                                    anth_thinking_blocks[idx] = {
+                                        "type": "redacted_thinking",
+                                        "data": rdata,
+                                    }
+                                    if idx not in anth_thinking_order:
+                                        anth_thinking_order.append(idx)
                         elif ev_type == "content_block_delta":
                             idx = int(ev.get("index") or 0)
                             delta = ev.get("delta") or {}
@@ -1879,9 +2037,30 @@ def stream_chat_completion(
                                         loop_hit = hit
                                         _safe_close_resp(resp)
                                         break
+                                    if idx not in anth_thinking_blocks:
+                                        anth_thinking_blocks[idx] = {
+                                            "type": "thinking",
+                                            "thinking_parts": [],
+                                            "sig_parts": [],
+                                        }
+                                        anth_thinking_order.append(idx)
+                                    if anth_thinking_blocks[idx].get("type") == "thinking":
+                                        anth_thinking_blocks[idx]["thinking_parts"].append(th)
                                     thinking_parts.append(th)
                                     _mark_first_token()
                                     _fire({"type": "thinking_delta", "delta": th})
+                            elif dtype == "signature_delta":
+                                sig_d = str(delta.get("signature") or "")
+                                if sig_d:
+                                    if idx not in anth_thinking_blocks:
+                                        anth_thinking_blocks[idx] = {
+                                            "type": "thinking",
+                                            "thinking_parts": [],
+                                            "sig_parts": [],
+                                        }
+                                        anth_thinking_order.append(idx)
+                                    if anth_thinking_blocks[idx].get("type") == "thinking":
+                                        anth_thinking_blocks[idx]["sig_parts"].append(sig_d)
                             elif dtype == "input_json_delta":
                                 part = str(delta.get("partial_json") or "")
                                 if part and idx in tc_map:
@@ -1913,7 +2092,11 @@ def stream_chat_completion(
                             sse_error_code = _extract_sse_error_code(eo)
                             break
                         if ev_type == "response.output_text.delta":
-                            txt = str(ev.get("delta") or "")
+                            raw_d = ev.get("delta")
+                            if isinstance(raw_d, dict):
+                                txt = str(raw_d.get("text") or raw_d.get("content") or "")
+                            else:
+                                txt = str(raw_d if raw_d is not None else (ev.get("text") or ev.get("content") or ""))
                             if txt:
                                 hit = loop_mon.feed("text", txt)
                                 if hit is not None:
@@ -1923,8 +2106,24 @@ def stream_chat_completion(
                                 content_parts.append(txt)
                                 _mark_first_token()
                                 _fire({"type": "text_delta", "delta": txt})
+                        elif ev_type == "response.output_text.done":
+                            if not content_parts:
+                                txt = str(ev.get("text") or ev.get("content") or "")
+                                if txt:
+                                    hit = loop_mon.feed("text", txt)
+                                    if hit is not None:
+                                        loop_hit = hit
+                                        _safe_close_resp(resp)
+                                        break
+                                    content_parts.append(txt)
+                                    _mark_first_token()
+                                    _fire({"type": "text_delta", "delta": txt})
                         elif ev_type in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta", "response.reasoning.delta"):
-                            th = str(ev.get("delta") or "")
+                            raw_d = ev.get("delta")
+                            if isinstance(raw_d, dict):
+                                th = str(raw_d.get("text") or raw_d.get("content") or "")
+                            else:
+                                th = str(raw_d if raw_d is not None else (ev.get("text") or ev.get("content") or ""))
                             if th:
                                 hit = loop_mon.feed("thinking", th)
                                 if hit is not None:
@@ -1934,6 +2133,18 @@ def stream_chat_completion(
                                 thinking_parts.append(th)
                                 _mark_first_token()
                                 _fire({"type": "thinking_delta", "delta": th})
+                        elif ev_type in ("response.reasoning_summary_text.done", "response.reasoning_text.done"):
+                            if not thinking_parts:
+                                th = str(ev.get("text") or ev.get("content") or "")
+                                if th:
+                                    hit = loop_mon.feed("thinking", th)
+                                    if hit is not None:
+                                        loop_hit = hit
+                                        _safe_close_resp(resp)
+                                        break
+                                    thinking_parts.append(th)
+                                    _mark_first_token()
+                                    _fire({"type": "thinking_delta", "delta": th})
                         elif ev_type == "response.output_item.added":
                             item = ev.get("item") or {}
                             if isinstance(item, dict) and item.get("type") == "function_call":
@@ -1947,6 +2158,53 @@ def stream_chat_completion(
                                     tc_order.append(key)
                                 _mark_first_token()
                                 _fire({"type": "tool_call_delta", "name": tc_map[key]["name"], "delta": ""})
+                        elif ev_type == "response.output_item.done":
+                            item = ev.get("item") or {}
+                            if isinstance(item, dict):
+                                itype = str(item.get("type") or "")
+                                if itype == "function_call":
+                                    key = str(item.get("id") or item.get("call_id") or f"fc_{len(tc_order)}")
+                                    if key not in tc_map:
+                                        tc_map[key] = {
+                                            "id": str(item.get("call_id") or item.get("id") or key),
+                                            "name": str(item.get("name") or ""),
+                                            "args_parts": [],
+                                        }
+                                        tc_order.append(key)
+                                    else:
+                                        if item.get("call_id"):
+                                            tc_map[key]["id"] = str(item["call_id"])
+                                        if item.get("name") and not tc_map[key]["name"]:
+                                            tc_map[key]["name"] = str(item["name"])
+                                    done_args = item.get("arguments")
+                                    if done_args is not None and not "".join(tc_map[key]["args_parts"]).strip():
+                                        arg_s = done_args if isinstance(done_args, str) else json.dumps(done_args, ensure_ascii=False)
+                                        if arg_s:
+                                            tc_map[key]["args_parts"] = [arg_s]
+                                            _mark_first_token()
+                                            _fire({"type": "tool_call_delta", "name": tc_map[key]["name"], "delta": arg_s})
+                                elif itype == "reasoning" and not thinking_parts:
+                                    r_txt = _extract_responses_reasoning_item(item)
+                                    if r_txt:
+                                        hit = loop_mon.feed("thinking", r_txt)
+                                        if hit is not None:
+                                            loop_hit = hit
+                                            _safe_close_resp(resp)
+                                            break
+                                        thinking_parts.append(r_txt)
+                                        _mark_first_token()
+                                        _fire({"type": "thinking_delta", "delta": r_txt})
+                                elif itype == "message" and not content_parts:
+                                    m_txt = _extract_responses_message_text(item)
+                                    if m_txt:
+                                        hit = loop_mon.feed("text", m_txt)
+                                        if hit is not None:
+                                            loop_hit = hit
+                                            _safe_close_resp(resp)
+                                            break
+                                        content_parts.append(m_txt)
+                                        _mark_first_token()
+                                        _fire({"type": "text_delta", "delta": m_txt})
                         elif ev_type == "response.function_call_arguments.delta":
                             key = str(ev.get("item_id") or ev.get("call_id") or (tc_order[-1] if tc_order else "fc_0"))
                             part = str(ev.get("delta") or "")
@@ -1957,6 +2215,18 @@ def stream_chat_completion(
                                 tc_map[key]["args_parts"].append(part)
                                 _mark_first_token()
                                 _fire({"type": "tool_call_delta", "name": tc_map[key]["name"], "delta": part})
+                        elif ev_type == "response.function_call_arguments.done":
+                            key = str(ev.get("item_id") or ev.get("call_id") or (tc_order[-1] if tc_order else "fc_0"))
+                            done_args = ev.get("arguments")
+                            if key not in tc_map:
+                                tc_map[key] = {"id": key, "name": str(ev.get("name") or ""), "args_parts": []}
+                                tc_order.append(key)
+                            if done_args is not None and not "".join(tc_map[key]["args_parts"]).strip():
+                                arg_s = done_args if isinstance(done_args, str) else json.dumps(done_args, ensure_ascii=False)
+                                if arg_s:
+                                    tc_map[key]["args_parts"] = [arg_s]
+                                    _mark_first_token()
+                                    _fire({"type": "tool_call_delta", "name": tc_map[key]["name"], "delta": arg_s})
                         elif ev_type == "response.failed":
                             r_obj = ev.get("response") or {}
                             eo = (r_obj.get("error") if isinstance(r_obj, dict) else None) or ev.get("error") or {}
@@ -1973,6 +2243,42 @@ def stream_chat_completion(
                                 if isinstance(u_r, dict):
                                     p1, c1, cr1, cw1 = _extract_usage_metrics(u_r, fmt)
                                     prompt_t, comp_t, cache_r, cache_w = p1, c1, cr1, cw1
+                                # Fallback for relays that omit item deltas and only emit final output on completed
+                                had_streamed_content = bool(content_parts)
+                                had_streamed_thinking = bool(thinking_parts)
+                                had_streamed_tc = bool(tc_map)
+                                if not had_streamed_content and isinstance(r_obj.get("output_text"), str) and r_obj["output_text"]:
+                                    content_parts.append(r_obj["output_text"])
+                                    had_streamed_content = True
+                                    _mark_first_token()
+                                    _fire({"type": "text_delta", "delta": r_obj["output_text"]})
+                                for out_idx, out_item in enumerate(r_obj.get("output") or []):
+                                    if not isinstance(out_item, dict):
+                                        continue
+                                    otype = str(out_item.get("type") or "")
+                                    if otype == "message" and not had_streamed_content:
+                                        m_txt = _extract_responses_message_text(out_item)
+                                        if m_txt:
+                                            content_parts.append(m_txt)
+                                            _mark_first_token()
+                                            _fire({"type": "text_delta", "delta": m_txt})
+                                    elif otype == "reasoning" and not had_streamed_thinking:
+                                        r_txt = _extract_responses_reasoning_item(out_item)
+                                        if r_txt:
+                                            thinking_parts.append(r_txt)
+                                            _mark_first_token()
+                                            _fire({"type": "thinking_delta", "delta": r_txt})
+                                    elif otype == "function_call" and not had_streamed_tc:
+                                        key = str(out_item.get("id") or out_item.get("call_id") or f"fc_{out_idx}")
+                                        fn_args = out_item.get("arguments")
+                                        arg_s = fn_args if isinstance(fn_args, str) else json.dumps(fn_args or {}, ensure_ascii=False)
+                                        tc_map[key] = {
+                                            "id": str(out_item.get("call_id") or out_item.get("id") or key),
+                                            "name": str(out_item.get("name") or ""),
+                                            "args_parts": [arg_s] if arg_s else [],
+                                        }
+                                        tc_order.append(key)
+                                        _mark_first_token()
 
                     else:
                         # OpenAI Chat Completions SSE
@@ -1996,9 +2302,7 @@ def stream_chat_completion(
                         delta = c0.get("delta") or {}
                         if not isinstance(delta, dict):
                             continue
-                        d_think = delta.get("reasoning_content")
-                        if d_think is None:
-                            d_think = delta.get("reasoning")
+                        d_think = _extract_reasoning_text(delta)
                         if isinstance(d_think, str) and d_think:
                             hit = loop_mon.feed("thinking", d_think)
                             if hit is not None:
@@ -2037,14 +2341,28 @@ def stream_chat_completion(
                                 tc_map[idx]["id"] = str(tc["id"])
                             fn = tc.get("function") or {}
                             if isinstance(fn, dict):
-                                if fn.get("name"):
-                                    tc_map[idx]["name"] += str(fn["name"])
+                                name_updated = False
+                                raw_fn_name = fn.get("name")
+                                if raw_fn_name:
+                                    fn_part = str(raw_fn_name)
+                                    cur_name = tc_map[idx]["name"]
+                                    if not cur_name:
+                                        tc_map[idx]["name"] = fn_part
+                                        name_updated = True
+                                    elif fn_part == cur_name:
+                                        pass
+                                    elif fn_part.startswith(cur_name):
+                                        tc_map[idx]["name"] = fn_part
+                                        name_updated = True
+                                    else:
+                                        tc_map[idx]["name"] = cur_name + fn_part
+                                        name_updated = True
                                 arg_d = fn.get("arguments")
                                 if isinstance(arg_d, str) and arg_d:
                                     tc_map[idx]["args_parts"].append(arg_d)
                                     _mark_first_token()
                                     _fire({"type": "tool_call_delta", "name": tc_map[idx]["name"], "delta": arg_d})
-                                elif fn.get("name"):
+                                elif name_updated:
                                     _mark_first_token()
                                     _fire({"type": "tool_call_delta", "name": tc_map[idx]["name"], "delta": ""})
         except LLMClientError:
@@ -2246,7 +2564,26 @@ def stream_chat_completion(
         resp_body={"content": content[:2000], "thinking": thinking[:1000], "tool_calls": norm_tool_calls, "usage": {"prompt_tokens": prompt_t, "completion_tokens": comp_t, "cache_read_tokens": cache_r, "cache_write_tokens": cache_w}},
     )
 
-    return {
+    stream_thinking_blocks: List[Dict[str, Any]] = []
+    for tb_idx in anth_thinking_order:
+        tb_raw = anth_thinking_blocks.get(tb_idx)
+        if not isinstance(tb_raw, dict):
+            continue
+        if tb_raw.get("type") == "thinking":
+            tb_item: Dict[str, Any] = {
+                "type": "thinking",
+                "thinking": "".join(tb_raw.get("thinking_parts") or []),
+            }
+            sig_full = "".join(tb_raw.get("sig_parts") or [])
+            if sig_full:
+                tb_item["signature"] = sig_full
+            stream_thinking_blocks.append(tb_item)
+        elif tb_raw.get("type") == "redacted_thinking":
+            rdata = str(tb_raw.get("data") or "")
+            if rdata:
+                stream_thinking_blocks.append({"type": "redacted_thinking", "data": rdata})
+
+    out_stream: Dict[str, Any] = {
         "ok": True,
         "content": content,
         "thinking": thinking,
@@ -2274,6 +2611,9 @@ def stream_chat_completion(
         "effective_max_tokens": int(max_tok),
         "truncated_tool_calls": truncated_tc,
     }
+    if stream_thinking_blocks:
+        out_stream["thinking_blocks"] = stream_thinking_blocks
+    return out_stream
 
 
 _ORIG_CHAT_COMPLETION = chat_completion

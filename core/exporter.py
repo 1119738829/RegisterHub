@@ -23,11 +23,56 @@ def _safe_csv_cell(val: Any) -> str:
     return s
 
 
+_GENERIC_LEDGER_DIRS = frozenset({"results", "result", "data", "output", "outputs", "tmp", "temp"})
+_SITE_CONTAINER_DIRS = frozenset({"results", "sites", "output", "outputs", "data"})
+
+
+def _load_sidecar_accounts_meta(filepath: Path) -> Dict[str, Dict[str, Dict[str, str]]]:
+    meta_path = filepath.with_name("accounts_meta.json")
+    if not meta_path.is_file():
+        return {"by_key": {}, "by_email": {}}
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return {
+                "by_key": raw.get("by_key") if isinstance(raw.get("by_key"), dict) else {},
+                "by_email": raw.get("by_email") if isinstance(raw.get("by_email"), dict) else {},
+            }
+    except Exception:
+        pass
+    return {"by_key": {}, "by_email": {}}
+
+
+def _infer_site_from_ledger_path(filepath: Path) -> str:
+    """Infer site slug from per-site subdir layouts (e.g. results/<site>/accounts.txt or <site>-register/results/accounts.txt)."""
+    try:
+        parent = filepath.parent
+        p_name = parent.name.strip()
+        p_low = p_name.lower()
+        gp = parent.parent
+        gp_name = gp.name.strip() if gp else ""
+        gp_low = gp_name.lower()
+        if p_low and p_low not in _GENERIC_LEDGER_DIRS and gp_low in _SITE_CONTAINER_DIRS:
+            return p_low.replace("-", "_")
+        if p_low in ("results", "output", "data") and gp_low.endswith("-register"):
+            slug = gp_low[: -len("-register")].strip("-_ ")
+            if slug:
+                return slug.replace("-", "_")
+    except Exception:
+        pass
+    return ""
+
+
 def parse_accounts_file(filepath: Path) -> List[Dict[str, str]]:
-    """Parse 'email----password----username[----api_key]' accounts file."""
+    """Parse 'email----password----username[----api_key]' accounts file with site/created_at attribution."""
     accounts = []
     if not filepath.exists():
         return accounts
+
+    meta_map = _load_sidecar_accounts_meta(filepath)
+    by_key = meta_map.get("by_key") or {}
+    by_email = meta_map.get("by_email") or {}
+    dir_site = _infer_site_from_ledger_path(filepath)
 
     with open(filepath, "r", encoding="utf-8", errors="replace") as f:
         for line in f:
@@ -42,11 +87,22 @@ def parse_accounts_file(filepath: Path) -> List[Dict[str, str]]:
             # Backward-compat for legacy 3-col lines where api_key was stored in pwd
             if not api_key and pwd.startswith(("sk-", "gsk_", "rk_", "api_")):
                 api_key = pwd
+            email_low = email.lower()
+            meta_rec = (by_key.get(f"{email_low}|{api_key}") if api_key else None) or by_email.get(email_low)
+            site = ""
+            created_at = ""
+            if isinstance(meta_rec, dict):
+                site = str(meta_rec.get("site") or "").strip().lower().replace("-", "_")
+                created_at = str(meta_rec.get("created_at") or "").strip()
+            if not site:
+                site = dir_site
             accounts.append({
                 "email": email,
                 "password": pwd,
                 "username": user,
                 "api_key": api_key,
+                "site": site,
+                "created_at": created_at,
             })
     return accounts
 

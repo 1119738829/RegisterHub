@@ -293,14 +293,10 @@ class StandardRunner:
                 f"residential_only=true 要求使用内置代理池（proxy.mode='builtin'），当前模式为 {self.proxy_mode!r}；拒绝降级直连"
             )
 
-        if self.proxy_server and self.proxy_mode != "direct":
-            try:
-                return proxy_url_to_playwright_dict(str(self.proxy_server)), mask_proxy_url(str(self.proxy_server))
-            except Exception:
-                return {"server": str(self.proxy_server)}, mask_proxy_url(str(self.proxy_server))
+        if self.proxy_mode == "direct":
+            return None, ""
 
-        if self.proxy_server and self.proxy_mode == "direct":
-            # Respect explicit HTTP_PROXY / HTTPS_PROXY env or legacy config when proxy_server is set
+        if self.proxy_server:
             try:
                 return proxy_url_to_playwright_dict(str(self.proxy_server)), mask_proxy_url(str(self.proxy_server))
             except Exception:
@@ -375,27 +371,9 @@ class StandardRunner:
             if self.cdp_endpoint:
                 self.log("info", f"Connecting to external fingerprint browser at {self.cdp_endpoint}...")
                 browser = connect_fingerprint_browser(p, self.cdp_endpoint)
-                context = browser.contexts[0] if browser.contexts else browser.new_context(viewport={"width": 1280, "height": 800})
             else:
                 browser = self._launch_browser(p)
-                context = browser.new_context(
-                    no_viewport=True
-                )
 
-            if self.enable_stealth:
-                apply_stealth_to_context(context)
-                self.log("info", "Anti-fingerprint masking scripts injected into context.")
-
-            if not (self.config.get("browser") or {}).get("allow_private_targets"):
-                self._attach_context_ssrf_guard(context)
-
-            if getattr(self, "_calibrated_zoom", None) and not self.headless:
-                try:
-                    from core.calibrator import build_zoom_init_script
-                    context.add_init_script(build_zoom_init_script(self._calibrated_zoom))
-                except Exception:
-                    pass
-            
             from core.stages import (
                 begin_stage_collector,
                 clear_stage_collector,
@@ -404,89 +382,123 @@ class StandardRunner:
                 stage_timer,
             )
 
-            for idx in range(1, count + 1):
-                self.log("info", f"=== Processing task [{idx}/{count}] ===")
-                page = context.new_page()
-                page.set_default_timeout(self.timeout_ms)
-                adapter = None
-                task_start = time.time()
-                begin_stage_collector()
-                _task_ok = False
-                _fail_reason = ""
-                
-                try:
-                    adapter = adapter_cls(page, context, self.config)
-                    with stage_timer("attempt"):
-                        ok = adapter.run()
-                    _task_ok = bool(ok)
-                    elapsed = round(time.time() - task_start, 2)
-                    if ok:
-                        self.log("success", f"Task [{idx}/{count}] finished successfully in {elapsed}s!")
-                        self.save_success(adapter.account_data, site_name=site_name)
-                        success_count += 1
-                        if not self.headless:
-                            time.sleep(2)
+            initialized_ctx_ids: set[int] = set()
+            try:
+                for idx in range(1, count + 1):
+                    self.log("info", f"=== Processing task [{idx}/{count}] ===")
+                    owns_context = False
+                    if self.cdp_endpoint:
+                        existing_ctxs = getattr(browser, "contexts", None) or []
+                        if existing_ctxs:
+                            context = existing_ctxs[0]
+                        else:
+                            context = browser.new_context(viewport={"width": 1280, "height": 800})
+                            owns_context = True
                     else:
-                        snap = self.capture_snapshot(page, f"task_{idx}_failed")
-                        self.log("warn", f"Task [{idx}/{count}] failed after {elapsed}s.")
-                        _fail_reason = "adapter returned False"
-                        self.save_failed("Form submission returned False", adapter.account_data, snap, site_name=site_name)
-                        if not self.headless:
-                            self.log("info", "Keeping window visible for 5 seconds for review...")
-                            time.sleep(5)
-                except Exception as e:
-                    elapsed = round(time.time() - task_start, 2)
-                    snap = self.capture_snapshot(page, f"task_{idx}_exception")
-                    self.log("error", f"Task [{idx}/{count}] encountered exception after {elapsed}s: {e}")
-                    acc_data = getattr(adapter, "account_data", {}) if adapter is not None else {}
-                    _fail_reason = str(e)[:120]
-                    self.save_failed(str(e), acc_data, snap, site_name=site_name)
-                    if not self.headless:
-                        self.log("info", "Keeping window visible for 6 seconds before closing...")
-                        time.sleep(6)
-                finally:
+                        context = browser.new_context(no_viewport=True)
+                        owns_context = True
+
+                    if owns_context or id(context) not in initialized_ctx_ids:
+                        if not owns_context:
+                            initialized_ctx_ids.add(id(context))
+                        if self.enable_stealth:
+                            apply_stealth_to_context(context)
+                            self.log("info", "Anti-fingerprint masking scripts injected into context.")
+
+                        if not (self.config.get("browser") or {}).get("allow_private_targets"):
+                            self._attach_context_ssrf_guard(context)
+
+                        if getattr(self, "_calibrated_zoom", None) and not self.headless:
+                            try:
+                                from core.calibrator import build_zoom_init_script
+                                context.add_init_script(build_zoom_init_script(self._calibrated_zoom))
+                            except Exception:
+                                pass
+
+                    page = None
+                    adapter = None
+                    task_start = time.time()
+                    begin_stage_collector()
+                    _task_ok = False
+                    _fail_reason = ""
+
                     try:
-                        _email = str((getattr(adapter, "account_data", {}) or {}).get("email") or "")
-                        record_metric(
-                            getattr(self, "output_dir", "results"),
-                            site=site_name,
-                            email=_email,
-                            ok=_task_ok,
-                            duration_s=time.time() - task_start,
-                            stage_ms=snapshot_stage_ms(),
-                            reason=_fail_reason,
-                        )
-                    except Exception:
-                        pass
-                    clear_stage_collector()
-                    mc = getattr(adapter, "mail_client", None) if adapter is not None else None
-                    if mc is not None and callable(getattr(mc, "release", None)):
+                        page = context.new_page()
+                        page.set_default_timeout(self.timeout_ms)
+                        adapter = adapter_cls(page, context, self.config)
+                        with stage_timer("attempt"):
+                            ok = adapter.run()
+                        _task_ok = bool(ok)
+                        elapsed = round(time.time() - task_start, 2)
+                        if ok:
+                            self.log("success", f"Task [{idx}/{count}] finished successfully in {elapsed}s!")
+                            self.save_success(adapter.account_data, site_name=site_name)
+                            success_count += 1
+                            if not self.headless:
+                                time.sleep(2)
+                        else:
+                            snap = self.capture_snapshot(page, f"task_{idx}_failed")
+                            self.log("warn", f"Task [{idx}/{count}] failed after {elapsed}s.")
+                            _fail_reason = "adapter returned False"
+                            self.save_failed("Form submission returned False", adapter.account_data, snap, site_name=site_name)
+                            if not self.headless:
+                                self.log("info", "Keeping window visible for 5 seconds for review...")
+                                time.sleep(5)
+                    except Exception as e:
+                        elapsed = round(time.time() - task_start, 2)
+                        snap = self.capture_snapshot(page, f"task_{idx}_exception") if page is not None else None
+                        self.log("error", f"Task [{idx}/{count}] encountered exception after {elapsed}s: {e}")
+                        acc_data = getattr(adapter, "account_data", {}) if adapter is not None else {}
+                        _fail_reason = str(e)[:120]
+                        self.save_failed(str(e), acc_data, snap, site_name=site_name)
+                        if not self.headless:
+                            self.log("info", "Keeping window visible for 6 seconds before closing...")
+                            time.sleep(6)
+                    finally:
                         try:
-                            mc.release()
+                            _email = str((getattr(adapter, "account_data", {}) or {}).get("email") or "")
+                            record_metric(
+                                getattr(self, "output_dir", "results"),
+                                site=site_name,
+                                email=_email,
+                                ok=_task_ok,
+                                duration_s=time.time() - task_start,
+                                stage_ms=snapshot_stage_ms(),
+                                reason=_fail_reason,
+                            )
                         except Exception:
                             pass
-                    try:
-                        page.close()
-                    except Exception:
-                        pass
-                if idx < count:
-                    try:
-                        delay_s = max(0.0, min(120.0, float((self.config.get("defaults") or {}).get("delay_between_s") or 0.0)))
-                    except (TypeError, ValueError):
-                        delay_s = 0.0
-                    if delay_s > 0:
-                        self.log("info", f"Waiting {delay_s:.1f}s cooldown before next account...")
-                        time.sleep(delay_s)
-
-            if not self.cdp_endpoint:
+                        clear_stage_collector()
+                        mc = getattr(adapter, "mail_client", None) if adapter is not None else None
+                        if mc is not None and callable(getattr(mc, "release", None)):
+                            try:
+                                mc.release()
+                            except Exception:
+                                pass
+                        if page is not None:
+                            try:
+                                page.close()
+                            except Exception:
+                                pass
+                        if owns_context:
+                            initialized_ctx_ids.discard(id(context))
+                            try:
+                                context.close()
+                            except Exception:
+                                pass
+                    if idx < count:
+                        try:
+                            delay_s = max(0.0, min(120.0, float((self.config.get("defaults") or {}).get("delay_between_s") or 0.0)))
+                        except (TypeError, ValueError):
+                            delay_s = 0.0
+                        if delay_s > 0:
+                            self.log("info", f"Waiting {delay_s:.1f}s cooldown before next account...")
+                            time.sleep(delay_s)
+            finally:
                 try:
-                    context.close()
+                    browser.close()
                 except Exception:
                     pass
-            try:
-                browser.close()
-            except Exception:
-                pass
 
         self.log("info", f"Session completed. Success: {success_count}/{count}")
         if success_count > 0 and not os.environ.get("REGISTERHUB_NO_BANNER", "").strip():

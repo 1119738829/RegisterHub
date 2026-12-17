@@ -131,10 +131,15 @@ class _LiteJob:
             self.finished_at = time.time()
             subs = list(self._subs)
         for q in subs:
-            try:
-                q.put_nowait(None)
-            except queue.Full:
-                pass
+            for _ in range(8):
+                try:
+                    q.put_nowait(None)
+                    break
+                except queue.Full:
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        continue
         self._persist()
 
     def _persist(self) -> None:
@@ -189,8 +194,24 @@ class _LiteJobManager:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._jobs: Dict[str, _LiteJob] = {}
+        self._max_jobs: int = 64
         self._seq = 0
         atexit.register(self.stop_all)
+
+    def _prune_jobs_unlocked(self) -> None:
+        max_keep = max(1, int(self._max_jobs))
+        if len(self._jobs) <= max_keep:
+            return
+        for old_id in list(self._jobs.keys()):
+            if len(self._jobs) <= max_keep:
+                break
+            old_job = self._jobs.get(old_id)
+            if old_job is None:
+                continue
+            with old_job._lock:
+                is_running = old_job.status == "running"
+            if not is_running:
+                self._jobs.pop(old_id, None)
 
     def active_job(self) -> Optional[_LiteJob]:
         with self._lock:
@@ -237,6 +258,7 @@ class _LiteJobManager:
             jid = f"lite_{int(time.time())}_{self._seq}"
             job = _LiteJob(jid, adapter, count)
             self._jobs[jid] = job
+            self._prune_jobs_unlocked()
 
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
@@ -924,11 +946,8 @@ def _verify_stream_ticket(tok: str) -> bool:
         return False
     now = time.monotonic()
     with _STREAM_TICKET_LOCK:
-        exp = _STREAM_TICKETS.get(clean)
-        if exp is None:
-            return False
-        if exp <= now:
-            _STREAM_TICKETS.pop(clean, None)
+        exp = _STREAM_TICKETS.pop(clean, None)
+        if exp is None or exp <= now:
             return False
         return True
 
@@ -1254,6 +1273,11 @@ class LiteRequestHandler(BaseHTTPRequestHandler):
                     try:
                         ev = sub_q.get(timeout=12.0)
                     except queue.Empty:
+                        if job.status != "running":
+                            end_chunk = f"data: {json.dumps({'type': 'status', 'status': job.status, 'returncode': job.returncode})}\n\n"
+                            self.wfile.write(end_chunk.encode("utf-8"))
+                            self.wfile.flush()
+                            break
                         self.wfile.write(b": keepalive\n\n")
                         self.wfile.flush()
                         continue
@@ -1380,12 +1404,15 @@ class LiteRequestHandler(BaseHTTPRequestHandler):
             if not sess:
                 self._send_json({"error": "Agent session not found"}, status=404)
                 return
+            raw_after_seq: Optional[int] = None
             try:
                 if "after_seq" in qs:
-                    since = max(0, int((qs.get("after_seq") or ["0"])[0]) + 1)
+                    raw_after_seq = int((qs.get("after_seq") or ["-1"])[0])
+                    since = max(0, raw_after_seq + 1)
                 else:
                     since = max(0, int((qs.get("since") or ["0"])[0]))
             except Exception:
+                raw_after_seq = None
                 since = 0
             last_id_hdr = (self.headers.get("Last-Event-ID") or "").strip()
             if since == 0 and last_id_hdr:
@@ -1401,12 +1428,14 @@ class LiteRequestHandler(BaseHTTPRequestHandler):
             self.send_header("X-Accel-Buffering", "no")
             self.end_headers()
             hist, sub_q = sess.subscribe(keep_open=keep_open)
+            if raw_after_seq is not None and raw_after_seq == 0 and sess.next_seq == 0 and not hist:
+                since = 0
             sent_live_terminal = False
             last_error = ""
             try:
                 max_seen_seq = sess.next_seq - 1
                 if keep_open:
-                    conn_ev = {"type": "connected", "seq": max(0, sess.next_seq - 1), "status": sess.status}
+                    conn_ev = {"type": "connected", "seq": max(-1, sess.next_seq - 1), "status": sess.status}
                     self.wfile.write(f"data: {json.dumps(conn_ev, ensure_ascii=False)}\n\n".encode("utf-8"))
                 for idx, item in enumerate(hist):
                     raw_seq = item.get("seq")
@@ -1427,7 +1456,7 @@ class LiteRequestHandler(BaseHTTPRequestHandler):
                         ev = sub_q.get(timeout=12.0)
                     except queue.Empty:
                         if keep_open:
-                            ping_ev = {"type": "ping", "seq": max(0, sess.next_seq - 1)}
+                            ping_ev = {"type": "ping", "seq": max(-1, sess.next_seq - 1)}
                             self.wfile.write(f"data: {json.dumps(ping_ev, ensure_ascii=False)}\n\n".encode("utf-8"))
                         else:
                             self.wfile.write(b": keepalive\n\n")

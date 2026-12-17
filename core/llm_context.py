@@ -310,26 +310,168 @@ def resolve_context_window_tokens(
     return resolve_context_window_k(profile, model_name) * 1000
 
 
-_INLINE_THINK_OPEN_RE = re.compile(r"<(think|thinking)\b[^>]*>", re.I)
-_INLINE_THINK_CLOSE_RE = re.compile(r"</(think|thinking)\s*>", re.I)
+_INLINE_THINK_TAG_NAMES: tuple[str, ...] = (
+    "antml:thinking",
+    "antthinking",
+    "reflection",
+    "seed:think",
+    "reasoning",
+    "thinking",
+    "thought",
+    "think",
+)
+_INLINE_THINK_TAG_ALT = "|".join(re.escape(t) for t in _INLINE_THINK_TAG_NAMES)
+_INLINE_THINK_OPEN_RE = re.compile(rf"<({_INLINE_THINK_TAG_ALT})(?:\s+[^>]*)?>", re.I)
+_INLINE_THINK_CLOSE_RE = re.compile(rf"</({_INLINE_THINK_TAG_ALT})\s*>", re.I)
+_INLINE_THINK_ANY_RE = re.compile(rf"</?(?:{_INLINE_THINK_TAG_ALT})(?:\s|>)", re.I)
 
 
-def split_inline_thinking_tags(content: str, existing_thinking: str = "") -> Tuple[str, str]:
-    """安全剥离正文中的 `<think>...</think>` / `<thinking>...</thinking>` 标签并并入 thinking 字段。
+def _is_self_closing_tag(tag_text: str) -> bool:
+    return tag_text.rstrip().endswith("/>")
+
+
+def _find_inline_code_end(text: str, start: int) -> int:
+    """从行内反引号起点 start 查找同长度闭合反引号（不跨空行段落）；未闭合返回 -1。"""
+    n = len(text)
+    if start >= n or text[start] != "`":
+        return -1
+    end_open = start
+    while end_open < n and text[end_open] == "`":
+        end_open += 1
+    bt_len = end_open - start
+    pos = end_open
+    while pos < n:
+        ch = text[pos]
+        if ch == "\n" and (
+            (pos + 1 < n and text[pos + 1] == "\n")
+            or (pos + 2 < n and text[pos + 1] == "\r" and text[pos + 2] == "\n")
+        ):
+            return -1
+        if ch == "`":
+            end_close = pos
+            while end_close < n and text[end_close] == "`":
+                end_close += 1
+            if (end_close - pos) == bt_len:
+                return end_close
+            pos = end_close
+            continue
+        pos += 1
+    return -1
+
+
+def _find_fence_end(text: str, start: int, fence_char: str, fence_len: int) -> int:
+    """从围栏首行之后查找匹配的闭合代码围栏行尾下标；未闭合返回 -1。"""
+    n = len(text)
+    pos = start
+    while pos < n:
+        line_end = text.find("\n", pos)
+        next_pos = n if line_end == -1 else line_end + 1
+        ws = pos
+        while ws < next_pos and text[ws] in (" ", "\t"):
+            ws += 1
+        if ws < next_pos and text[ws] == fence_char:
+            end_run = ws
+            while end_run < next_pos and text[end_run] == fence_char:
+                end_run += 1
+            if (end_run - ws) >= fence_len and text[end_run:next_pos].strip() == "":
+                return next_pos
+        pos = next_pos
+    return -1
+
+
+def _find_think_close(text: str, start: int) -> Optional[re.Match[str]]:
+    """在已打开的思考标签内部查找闭合标签，跳过行内反引号与已闭合围栏代码块内的字面量。"""
+    n = len(text)
+    i = start
+    at_line_start = start == 0 or text[start - 1] == "\n"
+    while i < n:
+        if at_line_start:
+            ws = i
+            while ws < n and text[ws] in (" ", "\t"):
+                ws += 1
+            if ws < n and text[ws] in ("`", "~"):
+                fch = text[ws]
+                end_run = ws
+                while end_run < n and text[end_run] == fch:
+                    end_run += 1
+                run_len = end_run - ws
+                if run_len >= 3:
+                    line_end = text.find("\n", end_run)
+                    next_pos = n if line_end == -1 else line_end + 1
+                    info_rest = text[end_run:next_pos]
+                    if fch == "~" or "`" not in info_rest:
+                        closed_at = _find_fence_end(text, next_pos, fch, run_len)
+                        if closed_at != -1:
+                            i = closed_at
+                            at_line_start = True
+                            continue
+
+        ch = text[i]
+        if ch == "`":
+            code_end = _find_inline_code_end(text, i)
+            if code_end != -1:
+                i = code_end
+                at_line_start = i == 0 or text[i - 1] == "\n"
+                continue
+        elif ch == "<":
+            m_close = _INLINE_THINK_CLOSE_RE.match(text, i)
+            if m_close:
+                return m_close
+        at_line_start = ch == "\n"
+        i += 1
+    return None
+
+
+def _could_be_think_tag_prefix(tail: str) -> bool:
+    """判定字符串尾部（以 `<` 开头）是否为受支持思考开/闭标签的合法不完整前缀。"""
+    if not tail or tail[0] != "<" or len(tail) > 96 or "\n" in tail or ">" in tail:
+        return False
+    low = tail.lower()
+    if low in ("<", "</"):
+        return True
+    if low.startswith("</"):
+        rest = low[2:]
+        for name in _INLINE_THINK_TAG_NAMES:
+            if name.startswith(rest):
+                return True
+            if rest.startswith(name) and rest[len(name) :].strip() == "":
+                return True
+        return False
+    rest = low[1:]
+    for name in _INLINE_THINK_TAG_NAMES:
+        if name.startswith(rest):
+            return True
+        if rest.startswith(name) and len(rest) > len(name) and rest[len(name)] in (" ", "\t"):
+            return True
+    return False
+
+
+def split_inline_thinking_tags(
+    content: str,
+    existing_thinking: str = "",
+    close_unclosed: bool = True,
+) -> Tuple[str, str]:
+    """安全剥离正文中的内联思考标签并并入 thinking 字段。
+
+    支持标签（大小写不敏感）：
+      `think` / `thinking` / `thought` / `reasoning` / `reflection` /
+      `seed:think` / `antthinking` / `antml:thinking`。
 
     单遍扫描：
-    - 顶层三反引号/波浪线围栏代码块原样保留（不破坏代码片段中的示例标签）；
-    - `<thinking>...</thinking>` 内部允许包含代码块（完整折叠进 thinking，不被误切）；
-    - 兼容 DeepSeek/R1 类模型省略开头 `<think>`、仅输出尾部 `</think>` 的前缀思考模式。
+    - 顶层三反引号/波浪线围栏代码块与行内反引号内的标签字面量原样保留；
+    - 思考标签内部讨论 `` `</think>` `` 或围栏代码块内的闭合标签不会提前截断思考；
+    - `close_unclosed=True` 时，流截断/中止导致的未闭合开标签后续全部归入 `thinking`；
+    - 兼容 DeepSeek/R1 省略开头 `<think>` 仅输出尾部 `</think>` 的前缀思考模式，
+      同时剥离同正文内多次出现的孤立闭合标签 `</think>` 等。
     """
     raw_content = str(content or "")
     base_thinking = str(existing_thinking or "").strip()
-    low_raw = raw_content.lower()
-    if not raw_content or ("<think" not in low_raw and "</think" not in low_raw):
+    if not raw_content or "<" not in raw_content or not _INLINE_THINK_ANY_RE.search(raw_content):
         return raw_content, base_thinking
 
     extracted: list[str] = []
     out_chars: list[str] = []
+    saw_tag = False
     n = len(raw_content)
     i = 0
     in_fence = False
@@ -351,7 +493,8 @@ def split_inline_thinking_tags(content: str, existing_thinking: str = "") -> Tup
                 if run_len >= 3:
                     line_end = raw_content.find("\n", end_run)
                     line_end = n if line_end == -1 else line_end + 1
-                    if not in_fence:
+                    info_rest = raw_content[end_run:line_end]
+                    if not in_fence and (ch == "~" or "`" not in info_rest):
                         in_fence = True
                         fence_char = ch
                         fence_len = run_len
@@ -359,7 +502,7 @@ def split_inline_thinking_tags(content: str, existing_thinking: str = "") -> Tup
                         i = line_end
                         at_line_start = True
                         continue
-                    if ch == fence_char and run_len >= fence_len and raw_content[end_run:line_end].strip() == "":
+                    if in_fence and ch == fence_char and run_len >= fence_len and info_rest.strip() == "":
                         in_fence = False
                         fence_char = ""
                         fence_len = 0
@@ -368,24 +511,56 @@ def split_inline_thinking_tags(content: str, existing_thinking: str = "") -> Tup
                         at_line_start = True
                         continue
 
+        if not in_fence and raw_content[i] == "`":
+            code_end = _find_inline_code_end(raw_content, i)
+            if code_end != -1:
+                out_chars.append(raw_content[i:code_end])
+                i = code_end
+                at_line_start = i == 0 or raw_content[i - 1] == "\n"
+                continue
+            # 未闭合的孤立反引号按字面量逐个消费，不吞掉后续正文
+            end_bt = i
+            while end_bt < n and raw_content[end_bt] == "`":
+                end_bt += 1
+            out_chars.append(raw_content[i:end_bt])
+            i = end_bt
+            at_line_start = False
+            continue
+
         if not in_fence and raw_content[i] == "<":
             m_open = _INLINE_THINK_OPEN_RE.match(raw_content, i)
-            if m_open:
-                m_close = _INLINE_THINK_CLOSE_RE.search(raw_content, m_open.end())
+            if m_open and not _is_self_closing_tag(m_open.group(0)):
+                m_close = _find_think_close(raw_content, m_open.end())
                 if m_close:
+                    saw_tag = True
                     inner = raw_content[m_open.end() : m_close.start()].strip()
                     if inner:
                         extracted.append(inner)
                     i = m_close.end()
                     at_line_start = i == 0 or raw_content[i - 1] == "\n"
                     continue
-            # 兼容模型省略开头 <think> 仅输出 `...思考内容...</think>` 的场景
+                if close_unclosed:
+                    saw_tag = True
+                    inner = raw_content[m_open.end() :].strip()
+                    if inner:
+                        extracted.append(inner)
+                    i = n
+                    break
+
             m_orphan_close = _INLINE_THINK_CLOSE_RE.match(raw_content, i)
-            if m_orphan_close and not extracted:
-                prefix_think = _INLINE_THINK_OPEN_RE.sub("", "".join(out_chars)).strip()
-                if prefix_think:
-                    extracted.append(prefix_think)
-                out_chars.clear()
+            if m_orphan_close:
+                if not saw_tag:
+                    prefix_raw = "".join(out_chars)
+                    prefix_think = _INLINE_THINK_OPEN_RE.sub("", prefix_raw).strip()
+                    promote_prefix = bool(prefix_think) and (
+                        not base_thinking or prefix_think in base_thinking or base_thinking in prefix_think
+                    )
+                    if promote_prefix:
+                        extracted.append(prefix_think)
+                        out_chars.clear()
+                    saw_tag = True
+                else:
+                    saw_tag = True
                 i = m_orphan_close.end()
                 at_line_start = i == 0 or raw_content[i - 1] == "\n"
                 continue
@@ -395,7 +570,7 @@ def split_inline_thinking_tags(content: str, existing_thinking: str = "") -> Tup
         at_line_start = ch == "\n"
         i += 1
 
-    if not extracted:
+    if not saw_tag and not extracted:
         return raw_content, base_thinking
 
     clean_content = re.sub(r"\n{3,}", "\n\n", "".join(out_chars)).strip()
@@ -407,6 +582,288 @@ def split_inline_thinking_tags(content: str, existing_thinking: str = "") -> Tup
             merged_parts.append(chunk)
     merged_thinking = "\n\n".join(merged_parts).strip()
     return clean_content, merged_thinking
+
+
+class InlineThinkingStreamSplitter:
+    """纯标准库流式思考标签拆分状态机：将文本流实时拆为 `("thinking", ...)` 与 `("text", ...)`。
+
+    - 支持跨 chunk 拆分的 `<thi` + `nk>`、`</antml:` + `thinking>` 等受支持思考标签；
+    - 尊重 Markdown 围栏代码块（```` ``` ```` / `~~~`）与行内反引号跨度，防止讨论 `` `</think>` `` 提前截断；
+    - 自动剥离正文内偶发的孤立闭合标签 `</think>` 等；
+    - 流结束调用 `flush(close_unclosed=True)` 收拢未闭合状态与挂起缓冲。
+    """
+
+    def __init__(self) -> None:
+        self._pending: str = ""
+        self._in_think: bool = False
+        self._in_fence: bool = False
+        self._fence_char: str = ""
+        self._fence_len: int = 0
+        self._in_inline_code: bool = False
+        self._inline_bt_len: int = 0
+        self._at_line_start: bool = True
+        self._prev_was_newline: bool = False
+
+    @property
+    def in_thinking(self) -> bool:
+        return self._in_think
+
+    def _emit_to(self, out: list[tuple[str, str]], kind: str, text: str) -> None:
+        if not text:
+            return
+        if out and out[-1][0] == kind:
+            out[-1] = (kind, out[-1][1] + text)
+        else:
+            out.append((kind, text))
+
+    def _cur_channel(self) -> str:
+        return "thinking" if self._in_think else "text"
+
+    def _scan_buffer(self, *, final: bool, close_unclosed: bool) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        buf = self._pending
+        n = len(buf)
+        i = 0
+
+        while i < n:
+            # 1) 行首围栏代码块检测（兼容跨 chunk 拆分的缩进 + ```/~~~ 围栏头/尾）
+            if self._at_line_start and not self._in_inline_code:
+                ws = i
+                while ws < n and buf[ws] in (" ", "\t"):
+                    ws += 1
+                if ws == n:
+                    if not final and (n - i) <= 16:
+                        break
+                    self._emit_to(out, self._cur_channel(), buf[i:n])
+                    i = n
+                    continue
+                ch_first = buf[ws]
+                if (not self._in_fence and ch_first in ("`", "~")) or (
+                    self._in_fence and ch_first == self._fence_char
+                ):
+                    end_run = ws
+                    while end_run < n and buf[end_run] == ch_first:
+                        end_run += 1
+                    run_len = end_run - ws
+                    if end_run == n and not final:
+                        # 围栏字符可能延续到下一个 chunk，先暂存
+                        break
+                    if run_len >= 3 and not self._in_fence:
+                        nl_pos = buf.find("\n", end_run)
+                        if nl_pos == -1:
+                            # 反引号围栏 info 行不允许再含反引号（否则为行内代码）
+                            rest_line = buf[end_run:n]
+                            if ch_first == "`" and "`" in rest_line:
+                                # 降级为行内代码处理，落入下方反引号分支
+                                if ws > i:
+                                    self._emit_to(out, self._cur_channel(), buf[i:ws])
+                                    i = ws
+                                self._at_line_start = False
+                                self._prev_was_newline = False
+                                continue
+                            if not final and (n - i) <= 128:
+                                break
+                            # 超长 info 行或流结束：按围栏开启行直接输出
+                            self._in_fence = True
+                            self._fence_char = ch_first
+                            self._fence_len = run_len
+                            self._emit_to(out, self._cur_channel(), buf[i:n])
+                            self._at_line_start = False
+                            self._prev_was_newline = False
+                            i = n
+                            continue
+                        info_rest = buf[end_run:nl_pos]
+                        if ch_first == "`" and "`" in info_rest:
+                            if ws > i:
+                                self._emit_to(out, self._cur_channel(), buf[i:ws])
+                                i = ws
+                            self._at_line_start = False
+                            self._prev_was_newline = False
+                            continue
+                        self._in_fence = True
+                        self._fence_char = ch_first
+                        self._fence_len = run_len
+                        self._emit_to(out, self._cur_channel(), buf[i : nl_pos + 1])
+                        self._at_line_start = True
+                        self._prev_was_newline = True
+                        i = nl_pos + 1
+                        continue
+                    if self._in_fence and ch_first == self._fence_char and run_len >= self._fence_len:
+                        nl_pos = buf.find("\n", end_run)
+                        if nl_pos == -1:
+                            if not final and buf[end_run:n].strip() == "" and (n - i) <= 64:
+                                break
+                            if buf[end_run:n].strip() == "":
+                                self._in_fence = False
+                                self._fence_char = ""
+                                self._fence_len = 0
+                            self._emit_to(out, self._cur_channel(), buf[i:n])
+                            self._at_line_start = False
+                            self._prev_was_newline = False
+                            i = n
+                            continue
+                        if buf[end_run:nl_pos].strip() == "":
+                            self._in_fence = False
+                            self._fence_char = ""
+                            self._fence_len = 0
+                            self._emit_to(out, self._cur_channel(), buf[i : nl_pos + 1])
+                            self._at_line_start = True
+                            self._prev_was_newline = True
+                            i = nl_pos + 1
+                            continue
+                # 既非围栏开始也非围栏结束：先吐出行首缩进，继续正常扫描该行首个非空白字符
+                if ws > i:
+                    self._emit_to(out, self._cur_channel(), buf[i:ws])
+                    i = ws
+                    self._at_line_start = False
+                    self._prev_was_newline = False
+                    continue
+
+            ch = buf[i]
+
+            # 2) 围栏代码块内部：只追踪换行，所有标签原样透传
+            if self._in_fence:
+                nl_pos = buf.find("\n", i)
+                if nl_pos == -1:
+                    self._emit_to(out, self._cur_channel(), buf[i:n])
+                    self._at_line_start = False
+                    self._prev_was_newline = False
+                    i = n
+                else:
+                    self._emit_to(out, self._cur_channel(), buf[i : nl_pos + 1])
+                    self._at_line_start = True
+                    self._prev_was_newline = True
+                    i = nl_pos + 1
+                continue
+
+            # 3) 行内反引号跨度检测与保护（不跨空行段落 \n\n，防单反引号永久卡死）
+            if ch == "`":
+                end_bt = i
+                while end_bt < n and buf[end_bt] == "`":
+                    end_bt += 1
+                if end_bt == n and not final:
+                    break
+                bt_len = end_bt - i
+                if not self._in_inline_code:
+                    self._in_inline_code = True
+                    self._inline_bt_len = bt_len
+                elif bt_len == self._inline_bt_len:
+                    self._in_inline_code = False
+                    self._inline_bt_len = 0
+                self._emit_to(out, self._cur_channel(), buf[i:end_bt])
+                self._at_line_start = False
+                self._prev_was_newline = False
+                i = end_bt
+                continue
+
+            if self._in_inline_code:
+                if ch == "\r":
+                    self._emit_to(out, self._cur_channel(), ch)
+                    i += 1
+                    continue
+                if ch == "\n":
+                    if self._prev_was_newline:
+                        self._in_inline_code = False
+                        self._inline_bt_len = 0
+                    self._emit_to(out, self._cur_channel(), ch)
+                    self._at_line_start = True
+                    self._prev_was_newline = True
+                    i += 1
+                    continue
+                # 批量消费直到下一个 `、\r 或 \n
+                next_bt = buf.find("`", i)
+                next_cr = buf.find("\r", i)
+                next_nl = buf.find("\n", i)
+                stop_at = n
+                for cand in (next_bt, next_cr, next_nl):
+                    if cand != -1 and cand < stop_at:
+                        stop_at = cand
+                if stop_at == i:
+                    stop_at = i + 1
+                self._emit_to(out, self._cur_channel(), buf[i:stop_at])
+                self._at_line_start = False
+                self._prev_was_newline = False
+                i = stop_at
+                continue
+
+            # 4) 思考开/闭标签检测（支持跨 chunk 拆分）
+            if ch == "<":
+                m_open = _INLINE_THINK_OPEN_RE.match(buf, i)
+                if m_open and not _is_self_closing_tag(m_open.group(0)):
+                    self._in_think = True
+                    self._at_line_start = False
+                    self._prev_was_newline = False
+                    i = m_open.end()
+                    continue
+
+                m_close = _INLINE_THINK_CLOSE_RE.match(buf, i)
+                if m_close:
+                    self._in_think = False
+                    self._in_inline_code = False
+                    self._inline_bt_len = 0
+                    self._at_line_start = False
+                    self._prev_was_newline = False
+                    i = m_close.end()
+                    continue
+
+                tail = buf[i:n]
+                if not final and _could_be_think_tag_prefix(tail):
+                    break
+                if final and close_unclosed and _could_be_think_tag_prefix(tail) and len(tail) >= 3:
+                    # 流截断于半个思考开/闭标签（如 `<thi` 或 `</th`）时避免脏片段漏入正文
+                    if self._in_think:
+                        i = n
+                        continue
+                    if tail.lower().startswith(("</", "<think", "<thought", "<reason", "<reflect", "<seed:", "<ant")):
+                        i = n
+                        continue
+
+                self._emit_to(out, self._cur_channel(), ch)
+                self._at_line_start = False
+                self._prev_was_newline = False
+                i += 1
+                continue
+
+            if ch == "\n":
+                self._emit_to(out, self._cur_channel(), ch)
+                self._at_line_start = True
+                self._prev_was_newline = True
+                i += 1
+                continue
+
+            # 普通文本快速批量推进到下一个特殊字符 (`<`, `` ` ``, `\n`)
+            next_lt = buf.find("<", i)
+            next_bt = buf.find("`", i)
+            next_nl = buf.find("\n", i)
+            stop_at = n
+            for cand in (next_lt, next_bt, next_nl):
+                if cand != -1 and cand < stop_at:
+                    stop_at = cand
+            if stop_at == i:
+                stop_at = i + 1
+            self._emit_to(out, self._cur_channel(), buf[i:stop_at])
+            self._at_line_start = False
+            self._prev_was_newline = False
+            i = stop_at
+
+        self._pending = buf[i:] if not final else ""
+        return out
+
+    def feed(self, chunk: str) -> list[tuple[str, str]]:
+        if not chunk:
+            return []
+        self._pending += str(chunk)
+        return self._scan_buffer(final=False, close_unclosed=False)
+
+    def flush(self, *, close_unclosed: bool = True) -> list[tuple[str, str]]:
+        if not self._pending:
+            if close_unclosed:
+                self._in_think = False
+            return []
+        out = self._scan_buffer(final=True, close_unclosed=close_unclosed)
+        if close_unclosed:
+            self._in_think = False
+        return out
 
 
 # ---------------------------------------------------------------------------

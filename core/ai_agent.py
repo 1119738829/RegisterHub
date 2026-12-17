@@ -94,6 +94,8 @@ _DELTA_EVENT_TYPES = frozenset({"text_delta", "thinking_delta", "tool_call_delta
 
 _COMPACTION_TAG_OPEN = "<compaction-checkpoint>"
 _COMPACTION_TAG_CLOSE = "</compaction-checkpoint>"
+_COMPACTION_SUMMARY_TAG_OPEN = "<compaction-summary>"
+_COMPACTION_SUMMARY_TAG_CLOSE = "</compaction-summary>"
 _COMPACTION_SYSTEM_PROMPT = (
     "你是严谨的工程会话上下文压缩器。你的任务是将历史注册工程对话与工具结果浓缩为结构化中文检查点，"
     "以便主 Agent 无缝继续工作，绝不能丢失关键 URL、已验证的选择器、报错根因、已修改文件或产出凭据状态。"
@@ -2658,9 +2660,13 @@ def _extract_previous_compaction_summary(messages: List[Dict[str, Any]]) -> Tupl
     if not messages or not isinstance(messages[0], dict):
         return "", 0
     content = str(messages[0].get("content") or "")
-    if _COMPACTION_TAG_OPEN in content and _COMPACTION_TAG_CLOSE in content:
-        inner = content.split(_COMPACTION_TAG_OPEN, 1)[1].split(_COMPACTION_TAG_CLOSE, 1)[0].strip()
-        return inner, 1
+    for open_tag, close_tag in (
+        (_COMPACTION_TAG_OPEN, _COMPACTION_TAG_CLOSE),
+        (_COMPACTION_SUMMARY_TAG_OPEN, _COMPACTION_SUMMARY_TAG_CLOSE),
+    ):
+        if open_tag in content and close_tag in content:
+            inner = content.split(open_tag, 1)[1].split(close_tag, 1)[0].strip()
+            return inner, 1
     return "", 0
 
 
@@ -2777,6 +2783,50 @@ def _push_control_event_nowait(q: "queue.Queue[Optional[Dict[str, Any]]]", ev: O
         pass
 
 
+_UI_MESSAGE_EVENT_TYPES = frozenset({
+    "user_msg",
+    "assistant_msg",
+    "compaction",
+    "system_msg",
+    "llm_notice",
+    "approval_required",
+    "approval_resolved",
+    "tool_start",
+    "tool_end",
+})
+_UI_EVENTS_MAX_CAP = 5000
+
+
+def _merge_ui_and_ring_events(
+    ui_events: List[Dict[str, Any]],
+    ring_events: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Merge persistent UI dialogue events with ring-buffered events without duplicating seqs."""
+    if not ui_events:
+        return list(ring_events)
+    merged: List[Dict[str, Any]] = [dict(e) for e in ui_events if isinstance(e, dict)]
+    seen_seqs = {
+        e["seq"]
+        for e in merged
+        if isinstance(e.get("seq"), int) and not isinstance(e.get("seq"), bool)
+    }
+    for ev in ring_events:
+        if not isinstance(ev, dict):
+            continue
+        seq = ev.get("seq")
+        if isinstance(seq, int) and not isinstance(seq, bool):
+            if seq in seen_seqs:
+                continue
+            seen_seqs.add(seq)
+        merged.append(dict(ev))
+    merged.sort(
+        key=lambda e: (
+            e["seq"] if isinstance(e.get("seq"), int) and not isinstance(e.get("seq"), bool) else 10**9
+        )
+    )
+    return merged
+
+
 class AgentSession:
     """Single persisted AI registration session with SSE pub/sub, steering/followup queue, telemetry, and process tracking."""
 
@@ -2793,6 +2843,7 @@ class AgentSession:
         plan: Optional[List[Dict[str, str]]] = None,
         usage: Optional[Dict[str, int]] = None,
         events: Optional[List[Dict[str, Any]]] = None,
+        ui_events: Optional[List[Dict[str, Any]]] = None,
         messages: Optional[List[Dict[str, Any]]] = None,
         next_seq: Optional[int] = None,
         llm_profile_id: str = "",
@@ -2866,6 +2917,21 @@ class AgentSession:
                 max_seq = s_val
             norm_events.append(ev_copy)
         self.events: List[Dict[str, Any]] = norm_events
+        if ui_events is not None:
+            norm_ui: List[Dict[str, Any]] = []
+            for raw_u in ui_events:
+                if not isinstance(raw_u, dict):
+                    continue
+                u_copy = dict(raw_u)
+                u_seq = u_copy.get("seq")
+                if isinstance(u_seq, int) and not isinstance(u_seq, bool) and u_seq > max_seq:
+                    max_seq = u_seq
+                norm_ui.append(u_copy)
+            self.ui_events: List[Dict[str, Any]] = norm_ui[-_UI_EVENTS_MAX_CAP:]
+        else:
+            self.ui_events = [
+                dict(e) for e in norm_events if str(e.get("type") or "") in _UI_MESSAGE_EVENT_TYPES
+            ][-_UI_EVENTS_MAX_CAP:]
         computed_next = max_seq + 1
         self._next_seq: int = (
             max(int(next_seq), computed_next)
@@ -2984,6 +3050,10 @@ class AgentSession:
             self.events.append(ev)
             if len(self.events) > 500:
                 self.events = self.events[-400:]
+            if event_type in _UI_MESSAGE_EVENT_TYPES:
+                self.ui_events.append(ev)
+                if len(self.ui_events) > _UI_EVENTS_MAX_CAP:
+                    self.ui_events = self.ui_events[-_UI_EVENTS_MAX_CAP:]
             subs = list(self._subs)
         for q, _ in subs:
             _push_control_event_nowait(q, ev)
@@ -3127,6 +3197,7 @@ class AgentSession:
                 },
                 "next_seq": self._next_seq,
                 "events": list(self.events),
+                "ui_events": list(self.ui_events),
             }
 
     def to_markdown(self) -> str:
@@ -3146,7 +3217,7 @@ class AgentSession:
             ctx = self.context_tokens
             tok_s = self.last_tok_s
             ttft = self.last_ttft_ms
-            events = list(self.events)
+            events = _merge_ui_and_ring_events(list(self.ui_events), list(self.events))
             side_qs = list(self.side_questions)
 
         in_t = int(usage.get("prompt_tokens") or 0)
@@ -3322,6 +3393,7 @@ class AgentSession:
                     "usage": dict(self.usage),
                     "next_seq": self._next_seq,
                     "events": list(self.events),
+                    "ui_events": list(self.ui_events),
                     "messages": trimmed_msgs,
                 }
             try:
@@ -3361,6 +3433,7 @@ class AgentSession:
             plan=data.get("plan") if isinstance(data.get("plan"), list) else [],
             usage=data.get("usage") if isinstance(data.get("usage"), dict) else None,
             events=data.get("events") if isinstance(data.get("events"), list) else [],
+            ui_events=data.get("ui_events") if isinstance(data.get("ui_events"), list) else None,
             messages=_repair_dangling_tool_calls(raw_msgs),
             next_seq=raw_next_seq if isinstance(raw_next_seq, int) and not isinstance(raw_next_seq, bool) else None,
             llm_profile_id=str(data.get("llm_profile_id") or ""),
@@ -3865,6 +3938,78 @@ def _redact_tool_args_for_event(fn_name: str, args: Dict[str, Any]) -> Dict[str,
     return redacted
 
 
+class _SideSessionProxy:
+    """Lightweight isolated session proxy for /btw tool execution without mutating main session state."""
+
+    def __init__(self, session_id: str, stop_ev: threading.Event) -> None:
+        self.id = session_id
+        self._stop_event = stop_ev
+        self._lock = threading.Lock()
+        self._active_proc: Optional[subprocess.Popen[str]] = None
+        self._active_pid: Optional[int] = None
+
+    def is_stop_requested(self) -> bool:
+        return self._stop_event.is_set()
+
+    def set_active_process(
+        self,
+        proc: subprocess.Popen[str],
+        stop_ev: Optional[threading.Event] = None,
+    ) -> None:
+        with self._lock:
+            if (stop_ev is not None and stop_ev.is_set()) or self._stop_event.is_set():
+                kill_now = True
+            else:
+                self._active_proc = proc
+                self._active_pid = proc.pid
+                kill_now = False
+        if kill_now:
+            _kill_process_tree(proc.pid, proc)
+
+    def clear_active_process(self, proc: subprocess.Popen[str]) -> None:
+        with self._lock:
+            if self._active_proc is proc:
+                self._active_proc = None
+                self._active_pid = None
+
+    def kill_active_process(self) -> None:
+        with self._lock:
+            pid, proc = self._active_pid, self._active_proc
+            self._active_pid = None
+            self._active_proc = None
+        if pid or proc:
+            _kill_process_tree(pid, proc)
+
+
+def _trim_side_messages_to_budget(
+    messages: List[Dict[str, Any]],
+    system_prompt: str,
+    token_budget: int,
+    anchor_idx: int,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """Prune side-question messages safely to stay inside context window while preserving current question and tool pairs."""
+    msgs = _repair_dangling_tool_calls(list(messages))
+    eff_budget = max(2048, int(token_budget))
+    anc = max(0, min(int(anchor_idx), max(0, len(msgs) - 1)))
+    while len(msgs) > 2 and (
+        len(msgs) > _HISTORY_HARD_CAP_MESSAGES or _estimate_history_tokens(msgs, system_prompt) > eff_budget
+    ):
+        if anc > 0:
+            drop_n = 2 if anc >= 2 and msgs[0].get("role") == "user" and msgs[1].get("role") == "assistant" else 1
+            msgs = msgs[drop_n:]
+            anc = max(0, anc - drop_n)
+            continue
+        # anchor_idx == 0: keep msgs[0] (current question) and drop oldest assistant+tool group after it
+        next_group = next(
+            (i for i in range(2, len(msgs)) if isinstance(msgs[i], dict) and msgs[i].get("role") != "tool"),
+            None,
+        )
+        if next_group is None or next_group >= len(msgs):
+            break
+        msgs = [msgs[0]] + msgs[next_group:]
+    return _repair_dangling_tool_calls(msgs), anc
+
+
 class SingleAgentManager:
     """Strict single-thread manager for autonomous registration sessions."""
 
@@ -3875,6 +4020,7 @@ class SingleAgentManager:
         self._compacting_sessions: set[str] = set()
         self._approvals: List[Dict[str, Any]] = []
         self._approval_events: Dict[str, threading.Event] = {}
+        self._side_stops: Dict[str, threading.Event] = {}
         atexit.register(self.stop_all)
 
     def set_external_busy_check(self, fn: Optional[Callable[[], Optional[str]]]) -> None:
@@ -3998,6 +4144,14 @@ class SingleAgentManager:
             target = next((a for a in self._approvals if a.get("id") == approval_id), None)
             if not target:
                 raise KeyError(f"未找到审批记录: {approval_id}")
+            cur_status = str(target.get("status") or "")
+            if cur_status != "pending":
+                return {
+                    "ok": True,
+                    "id": approval_id,
+                    "status": cur_status,
+                    "already_resolved": True,
+                }
             target["status"] = dec
             target["decided_at"] = time.strftime("%H:%M:%S")
             sid = str(target.get("session_id") or "")
@@ -4124,13 +4278,20 @@ class SingleAgentManager:
         kept_events: List[Dict[str, Any]],
         *,
         stop_after_user_turn: bool,
+        total_events: Optional[List[Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
-        kept_users = sum(
-            1
+        kept_user_evs = [
+            ev
             for ev in kept_events
             if isinstance(ev, dict) and ev.get("type") == "user_msg" and not ev.get("steered")
+        ]
+        kept_users = len(kept_user_evs)
+        nudge_prefixes = (
+            "上一轮输出因触发 max_tokens",
+            "你上一轮未输出可见回复",
+            "[用户运行中实时纠偏]",
+            "【/goal 守门员督战",
         )
-        nudge_prefixes = ("上一轮输出因触发 max_tokens", "你上一轮未输出可见回复")
         if kept_users <= 0:
             sliced = [
                 copy.deepcopy(m)
@@ -4139,21 +4300,78 @@ class SingleAgentManager:
             ]
             return _repair_dangling_tool_calls(sliced)
 
-        seen = 0
-        cut_idx = len(llm_messages)
+        has_compaction = False
+        real_user_indices: List[int] = []
         for i, m in enumerate(llm_messages):
             if not isinstance(m, dict) or str(m.get("role") or "") != "user":
                 continue
             txt = str(m.get("content") or "")
+            if _COMPACTION_TAG_OPEN in txt or _COMPACTION_SUMMARY_TAG_OPEN in txt:
+                has_compaction = True
+                continue
             if any(txt.startswith(pf) for pf in nudge_prefixes):
                 continue
-            seen += 1
-            if seen == kept_users and stop_after_user_turn:
-                cut_idx = i + 1
-                break
-            if seen > kept_users:
-                cut_idx = i
-                break
+            real_user_indices.append(i)
+
+        if has_compaction:
+            if total_events is not None:
+                total_users = sum(
+                    1
+                    for ev in total_events
+                    if isinstance(ev, dict) and ev.get("type") == "user_msg" and not ev.get("steered")
+                )
+                dropped_users = max(0, total_users - len(real_user_indices))
+                target_users = max(0, kept_users - dropped_users)
+            else:
+                kept_texts = [str(ev.get("content") or "").strip() for ev in kept_user_evs]
+                llm_texts = [str(llm_messages[idx].get("content") or "").strip() for idx in real_user_indices]
+                matched_k = 0
+                max_k = min(len(kept_texts), len(llm_texts))
+                for k in range(max_k, 0, -1):
+                    ok_match = True
+                    for offset in range(k):
+                        kt = kept_texts[len(kept_texts) - k + offset]
+                        lt = llm_texts[offset]
+                        if not kt or (kt != lt and kt not in lt):
+                            ok_match = False
+                            break
+                    if ok_match:
+                        matched_k = k
+                        break
+                if matched_k > 0:
+                    target_users = matched_k
+                else:
+                    last_cmp_idx = -1
+                    for ev_i, ev in enumerate(kept_events):
+                        if isinstance(ev, dict) and ev.get("type") == "compaction":
+                            last_cmp_idx = ev_i
+                    if last_cmp_idx >= 0:
+                        target_users = sum(
+                            1
+                            for ev in kept_events[last_cmp_idx + 1 :]
+                            if isinstance(ev, dict) and ev.get("type") == "user_msg" and not ev.get("steered")
+                        )
+                    else:
+                        target_users = 0
+
+            if target_users <= 0:
+                cut_idx = real_user_indices[0] if real_user_indices else len(llm_messages)
+            elif target_users <= len(real_user_indices):
+                if stop_after_user_turn:
+                    cut_idx = real_user_indices[target_users - 1] + 1
+                else:
+                    cut_idx = real_user_indices[target_users] if target_users < len(real_user_indices) else len(llm_messages)
+            else:
+                cut_idx = len(llm_messages)
+            return _repair_dangling_tool_calls(copy.deepcopy(llm_messages[:cut_idx]))
+
+        if kept_users <= len(real_user_indices):
+            if stop_after_user_turn:
+                cut_idx = real_user_indices[kept_users - 1] + 1
+            else:
+                cut_idx = real_user_indices[kept_users] if kept_users < len(real_user_indices) else len(llm_messages)
+        else:
+            cut_idx = len(llm_messages)
         return _repair_dangling_tool_calls(copy.deepcopy(llm_messages[:cut_idx]))
 
     def fork_session(
@@ -4167,7 +4385,7 @@ class SingleAgentManager:
         if orig is None:
             raise KeyError(f"会话不存在: {session_id}")
         with orig._lock:
-            ev_snap = copy.deepcopy(orig.events)
+            ev_snap = copy.deepcopy(_merge_ui_and_ring_events(orig.ui_events, orig.events))
             msg_snap = copy.deepcopy(orig.messages)
             orig_title = orig.title
             orig_url = orig.target_url
@@ -4191,6 +4409,7 @@ class SingleAgentManager:
                 msg_snap,
                 kept_events,
                 stop_after_user_turn=(ev_type == "user_msg"),
+                total_events=ev_snap,
             )
         else:
             kept_events = ev_snap
@@ -4200,6 +4419,7 @@ class SingleAgentManager:
         custom_title = str(title or "").strip()[:80]
         new_title = custom_title or f"{orig_title[:72]} · 分叉"
         new_steps = sum(1 for m in new_msgs if isinstance(m, dict) and m.get("role") == "tool")
+        kept_ui = [dict(e) for e in kept_events if isinstance(e, dict) and str(e.get("type") or "") in _UI_MESSAGE_EVENT_TYPES]
 
         forked = AgentSession(
             new_sid,
@@ -4213,7 +4433,8 @@ class SingleAgentManager:
             context_tokens=orig_ctx,
             steps_count=new_steps,
             plan=orig_plan,
-            events=kept_events,
+            events=kept_events[-500:],
+            ui_events=kept_ui,
             messages=new_msgs,
             uploads=orig_uploads,
             pinned=False,
@@ -4240,20 +4461,25 @@ class SingleAgentManager:
         with sess._lock:
             if sess.status in ("running", "waiting_approval"):
                 raise RuntimeError("会话正在运行，请先停止后再回溯")
-            ev_idx = self._find_event_index(sess.events, clean_mid)
+            all_ev = _merge_ui_and_ring_events(sess.ui_events, sess.events)
+            ev_idx = self._find_event_index(all_ev, clean_mid)
             if ev_idx < 0:
                 raise KeyError(f"消息不存在: {clean_mid}")
-            target_ev = sess.events[ev_idx]
+            target_ev = all_ev[ev_idx]
             if str(target_ev.get("type") or "") != "user_msg":
                 raise ValueError("只能从用户消息节点回溯重来")
             rewound_text = str(target_ev.get("content") or "")
-            kept_events = copy.deepcopy(sess.events[:ev_idx])
+            kept_events = copy.deepcopy(all_ev[:ev_idx])
             new_msgs = self._slice_llm_messages_by_events(
                 sess.messages,
                 kept_events,
                 stop_after_user_turn=False,
+                total_events=all_ev,
             )
-            sess.events = kept_events
+            sess.events = kept_events[-500:]
+            sess.ui_events = [
+                dict(e) for e in kept_events if isinstance(e, dict) and str(e.get("type") or "") in _UI_MESSAGE_EVENT_TYPES
+            ]
             sess.messages = new_msgs
             sess.steps_count = sum(1 for m in new_msgs if isinstance(m, dict) and m.get("role") == "tool")
             sess.status = "idle"
@@ -4317,10 +4543,13 @@ class SingleAgentManager:
         existed = sess is not None
         if sess is not None:
             sess.mark_deleted()
+            self.stop_side_question(session_id)
             sess.stop()
             with self._lock:
                 self._sessions.pop(session_id, None)
                 self._approvals = [a for a in self._approvals if a.get("session_id") != session_id]
+        else:
+            self.stop_side_question(session_id)
         fp = AGENT_SESSIONS_DIR / f"{session_id}.json"
         if fp.is_file():
             try:
@@ -4570,9 +4799,20 @@ class SingleAgentManager:
             "markdown": sess.to_markdown(),
         }
 
+    def stop_side_question(self, session_id: str) -> Dict[str, Any]:
+        with self._lock:
+            ev = self._side_stops.get(session_id)
+        if ev is not None:
+            ev.set()
+            return {"ok": True, "id": session_id, "stopped": True}
+        return {"ok": True, "id": session_id, "stopped": False}
+
     def stop_all(self) -> None:
         with self._lock:
             sessions = list(self._sessions.values())
+            side_stops = list(self._side_stops.values())
+        for ev in side_stops:
+            ev.set()
         for s in sessions:
             if s.status in ("running", "waiting_approval"):
                 s.stop()
@@ -5008,6 +5248,7 @@ class SingleAgentManager:
         keep_recent_tokens: Optional[int] = None,
         llm_profile_id: str = "",
         llm_model: str = "",
+        force: bool = False,
     ) -> Dict[str, Any]:
         """Manual LLM context compaction: summarizes older messages into a checkpoint card while preserving UI history."""
         sess = self.get_session(session_id)
@@ -5041,7 +5282,7 @@ class SingleAgentManager:
                 runtime_ov=runtime_ov,
                 keep_recent_tokens=keep_budget,
                 custom_instructions=custom_clean,
-                force=True,
+                force=bool(force),
                 recorded_context_tokens=rec_ctx,
                 session_id=session_id,
             )
@@ -5124,7 +5365,7 @@ class SingleAgentManager:
             with self._lock:
                 self._compacting_sessions.discard(session_id)
 
-    # ---------------------- Streaming /btw Side Questions ----------------------
+    # ---------------------- Streaming /btw Side Questions (Full Controlled ReAct) ----------------------
 
     def _prepare_side_question_context(
         self,
@@ -5132,48 +5373,80 @@ class SingleAgentManager:
         question: str,
         llm_profile_id: str = "",
         llm_model: str = "",
+        llm_reasoning_effort: str = "",
     ) -> Tuple[str, str, List[Dict[str, Any]], Optional[Dict[str, Any]]]:
         q_text = str(question or "").strip()
         if not q_text:
             raise ValueError("旁白提问内容不能为空")
+        from core.llm_context import normalize_session_reasoning_effort
+
         saved_cfg = _load_saved_agent_config_if_exists()
         default_pid = str(saved_cfg.get("llm_profile_id") or "").strip() if saved_cfg else ""
         with sess._lock:
-            prof_id = str(llm_profile_id or "").strip() or sess.llm_profile_id
-            mod_ov = str(llm_model or "").strip() or sess.llm_model
+            raw_pid = str(llm_profile_id or "").strip()
+            prof_id = "" if raw_pid == "__follow_global__" else (raw_pid or sess.llm_profile_id)
+            raw_mod = str(llm_model or "").strip()
+            mod_ov = "" if raw_mod == "__follow_profile__" else (raw_mod or sess.llm_model)
+            raw_eff = str(llm_reasoning_effort or "").strip()
+            if raw_eff == "__follow_profile__":
+                effort_ov = ""
+            elif raw_eff:
+                effort_ov = normalize_session_reasoning_effort(raw_eff)
+            else:
+                effort_ov = sess.llm_reasoning_effort
             title = sess.title
             status = sess.status
+            last_err = sess.last_error
             t_url = sess.target_url
             plan_lines = [f"- [{st.get('status', 'pending')}] {st.get('title', '')}" for st in sess.plan]
+            merged_ev = _merge_ui_and_ring_events(sess.ui_events, sess.events)
             recent_lines: List[str] = []
-            for ev in sess.events[-12:]:
+            for ev in merged_ev[-18:]:
                 et = str(ev.get("type") or "")
                 if et == "user_msg":
-                    recent_lines.append(f"[user] {str(ev.get('content') or '')[:450]}")
+                    recent_lines.append(f"[user] {str(ev.get('content') or '')[:600]}")
                 elif et == "assistant_msg":
-                    recent_lines.append(f"[assistant] {str(ev.get('content') or '')[:450]}")
+                    recent_lines.append(f"[assistant] {str(ev.get('content') or '')[:600]}")
                 elif et == "tool_end":
-                    recent_lines.append(f"[tool:{ev.get('name')}] ok={ev.get('ok')} -> {json.dumps(ev.get('result') or {}, ensure_ascii=False)[:350]}")
+                    recent_lines.append(
+                        f"[tool:{ev.get('name')}] ok={ev.get('ok')} -> {json.dumps(ev.get('result') or {}, ensure_ascii=False)[:450]}"
+                    )
             prev_sqs = list(sess.side_questions[-4:])
 
         side_sys = (
-            "你是 RegisterHub 会话的独立旁白答疑助手（/btw）。\n"
-            "请仅依据以下只读会话快照用简洁中文直接回答用户问题，不中断主任务，也不要虚构工具调用。\n\n"
+            "你是 RegisterHub 会话的独立旁白答疑助手（/btw），拥有受控的 ReAct 工具调用能力。\n"
+            "1. 需要核实站点、适配器、源码、日志、账本或运行环境时，请直接调用真实工具查证，严禁臆测或伪造工具输出。\n"
+            "2. 你的提问、工具调用与回复仅存在于旁白通道，严禁干扰或中断主任务，也不允许修改主会话执行计划（update_plan 已禁用）。\n"
+            "3. 请用简洁、准确、结论先行的中文回答用户问题。\n\n"
             f"- 会话标题: {title}\n"
             f"- 当前状态: {status}\n"
             f"- 目标 URL: {t_url or '(未设置)'}\n"
+            f"- 最近错误: {last_err or '(无)'}\n"
             f"- 执行计划:\n{chr(10).join(plan_lines) if plan_lines else '(暂无)'}\n\n"
             f"- 最近进展:\n{chr(10).join(recent_lines) if recent_lines else '(暂无)'}"
         )
+        if "输出与思考卫生纪律" not in side_sys:
+            side_sys = side_sys.rstrip() + _STREAM_LOOP_HYGIENE_PROMPT
+
         side_messages: List[Dict[str, Any]] = []
         for sq in prev_sqs:
             pq = str(sq.get("question") or "").strip()
             pa = str(sq.get("answer") or "").strip()
-            if pq and pa:
+            prev_tools = sq.get("tools") if isinstance(sq.get("tools"), list) else []
+            if pq and (pa or prev_tools):
                 side_messages.append({"role": "user", "content": pq})
-                side_messages.append({"role": "assistant", "content": pa})
+                if prev_tools:
+                    t_sum = ", ".join(
+                        f"{t.get('name')}({'ok' if t.get('ok', True) else 'err'})"
+                        for t in prev_tools[:8]
+                        if isinstance(t, dict) and t.get("name")
+                    )
+                    asst_txt = f"{pa}\n\n[旁白已执行工具: {t_sum}]" if pa else f"[旁白已执行工具: {t_sum}]"
+                else:
+                    asst_txt = pa
+                side_messages.append({"role": "assistant", "content": asst_txt})
         side_messages.append({"role": "user", "content": q_text})
-        runtime_ov = self._resolve_runtime_override(prof_id, mod_ov, default_pid)
+        runtime_ov = self._resolve_runtime_override(prof_id, mod_ov, default_pid, effort_ov)
         return q_text, side_sys, side_messages, runtime_ov
 
     def _finalize_side_question_item(
@@ -5183,6 +5456,9 @@ class SingleAgentManager:
         res: Dict[str, Any],
         latency_ms: float,
         item_id: str = "",
+        *,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        steps: int = 1,
     ) -> Dict[str, Any]:
         u = res.get("usage") or {}
         in_tok = max(0, int(res.get("input_tokens") or u.get("prompt_tokens") or 0))
@@ -5203,11 +5479,14 @@ class SingleAgentManager:
             "output_tokens": out_tok,
             "cache_read_tokens": cr_tok,
             "cache_hit_pct": hit_pct,
+            "steps": max(1, int(steps or 1)),
             "ts": time.strftime("%H:%M:%S"),
         }
         thinking_txt = str(res.get("thinking") or "").strip()
         if thinking_txt:
             item["thinking"] = thinking_txt
+        if tools:
+            item["tools"] = [dict(t) for t in tools]
         with sess._lock:
             sess.side_questions.append(item)
             if len(sess.side_questions) > 30:
@@ -5223,25 +5502,22 @@ class SingleAgentManager:
         *,
         llm_profile_id: str = "",
         llm_model: str = "",
+        llm_reasoning_effort: str = "",
+        max_steps: Optional[int] = None,
     ) -> Dict[str, Any]:
-        sess = self.get_session(session_id)
-        if sess is None:
-            raise KeyError(f"会话不存在: {session_id}")
-        q_text, side_sys, side_messages, runtime_ov = self._prepare_side_question_context(
-            sess, question, llm_profile_id=llm_profile_id, llm_model=llm_model
+        res = self.stream_side_question(
+            session_id,
+            question,
+            llm_profile_id=llm_profile_id,
+            llm_model=llm_model,
+            llm_reasoning_effort=llm_reasoning_effort,
+            max_steps=max_steps,
+            on_event=None,
+            stop_event=None,
         )
-        t0 = time.perf_counter()
-        res = _call_compat_chat_completion(
-            messages=side_messages,
-            tools=None,
-            system_prompt=side_sys,
-            config_override=runtime_ov,
-            timeout=45.0,
-            session_id=f"{session_id}:btw",
-        )
-        ms = round((time.perf_counter() - t0) * 1000.0, 1)
-        item = self._finalize_side_question_item(sess, q_text, res, ms)
-        return {"ok": True, "item": item}
+        if not res.get("ok"):
+            raise RuntimeError(str(res.get("error") or "旁白提问失败"))
+        return {"ok": True, "item": res["item"]}
 
     def stream_side_question(
         self,
@@ -5250,6 +5526,8 @@ class SingleAgentManager:
         *,
         llm_profile_id: str = "",
         llm_model: str = "",
+        llm_reasoning_effort: str = "",
+        max_steps: Optional[int] = None,
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         stop_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
@@ -5257,9 +5535,44 @@ class SingleAgentManager:
         if sess is None:
             raise KeyError(f"会话不存在: {session_id}")
         q_text, side_sys, side_messages, runtime_ov = self._prepare_side_question_context(
-            sess, question, llm_profile_id=llm_profile_id, llm_model=llm_model
+            sess,
+            question,
+            llm_profile_id=llm_profile_id,
+            llm_model=llm_model,
+            llm_reasoning_effort=llm_reasoning_effort,
         )
+        eff_cfg = load_agent_config()
+        saved_cfg = _load_saved_agent_config_if_exists()
+        default_pid = str((saved_cfg or eff_cfg).get("llm_profile_id") or "").strip()
+        if max_steps is not None:
+            try:
+                eff_max_steps = max(0, min(1000, int(max_steps)))
+            except (TypeError, ValueError):
+                eff_max_steps = MAX_STEPS_PER_TURN
+        else:
+            raw_ms = eff_cfg.get("max_steps")
+            try:
+                eff_max_steps = MAX_STEPS_PER_TURN if raw_ms is None else max(0, min(1000, int(raw_ms)))
+            except (TypeError, ValueError):
+                eff_max_steps = MAX_STEPS_PER_TURN
+
+        allowed_tools = set(eff_cfg.get("enabled_tools") or [t["function"]["name"] for t in TOOL_SCHEMAS])
+        allowed_tools.discard("update_plan")  # 旁路禁止改写主会话计划表
+        side_tools = [t for t in TOOL_SCHEMAS if t["function"]["name"] in allowed_tools]
+
         item_id = f"btw_{secrets.token_hex(4)}"
+        eff_stop_ev = stop_event if stop_event is not None else threading.Event()
+        side_proxy = _SideSessionProxy(sess.id, eff_stop_ev)
+
+        with self._lock:
+            prev_side_ev = self._side_stops.get(session_id)
+            if prev_side_ev is not None and prev_side_ev is not eff_stop_ev:
+                prev_side_ev.set()
+            self._side_stops[session_id] = eff_stop_ev
+
+        with sess._lock:
+            eff_pid_ctx = str(llm_profile_id or "").strip() or sess.llm_profile_id or default_pid
+            eff_mod_ctx = str(llm_model or "").strip() or sess.llm_model or sess.model
 
         def _push(ev: Dict[str, Any]) -> None:
             if callable(on_event):
@@ -5271,24 +5584,99 @@ class SingleAgentManager:
         _push({"type": "start", "id": item_id, "question": q_text})
         t0 = time.perf_counter()
 
-        use_sync = (
-            llm_client.chat_completion is not llm_client._ORIG_CHAT_COMPLETION
-            and llm_client.stream_chat_completion is llm_client._ORIG_STREAM_CHAT_COMPLETION
-        )
-        if use_sync:
-            res = _call_compat_chat_completion(
-                messages=side_messages,
-                tools=None,
-                system_prompt=side_sys,
-                config_override=runtime_ov,
-                timeout=45.0,
-                session_id=f"{session_id}:btw",
+        loop_messages: List[Dict[str, Any]] = list(side_messages)
+        anchor_idx = max(0, len(loop_messages) - 1)
+        executed_tools: List[Dict[str, Any]] = []
+        used_tc_ids: set[str] = set()
+        failed_call_streaks: Dict[str, int] = {}
+        consecutive_loop_guard_hits = 0
+        loop_retry_ts: List[float] = []
+        revive_retry_ts: List[float] = []
+        transient_nudge_msg: Optional[Dict[str, Any]] = None
+        max_tokens_override: Optional[int] = None
+        max_tokens_escalated = False
+        max_tokens_recovery_count = 0
+
+        answer_parts: List[str] = []
+        final_thinking = ""
+        total_in = 0
+        total_out = 0
+        total_cr = 0
+        first_ttft_ms: Optional[float] = None
+        last_tok_s = 0.0
+        last_model = ""
+        has_emitted_thinking = False
+        has_emitted_text = False
+        step_idx = 0
+        reached_step_limit = False
+
+        def _make_aborted_result(partial_content: str = "", partial_thinking: str = "") -> Dict[str, Any]:
+            ms_now = round((time.perf_counter() - t0) * 1000.0, 1)
+            merged_ans_list = list(answer_parts)
+            if partial_content:
+                merged_ans_list.append(partial_content)
+            merged_ans = "\n\n".join(p for p in merged_ans_list if p).strip()
+            if merged_ans or executed_tools:
+                res_p = {
+                    "content": merged_ans,
+                    "thinking": partial_thinking or final_thinking,
+                    "model": last_model,
+                    "input_tokens": total_in,
+                    "output_tokens": total_out,
+                    "cache_read_tokens": total_cr,
+                    "tok_s": last_tok_s,
+                    "ttft_ms": first_ttft_ms if first_ttft_ms is not None else ms_now,
+                    "latency_ms": ms_now,
+                }
+                item = self._finalize_side_question_item(
+                    sess,
+                    q_text,
+                    res_p,
+                    ms_now,
+                    item_id=item_id,
+                    tools=executed_tools or None,
+                    steps=max(1, step_idx),
+                )
+                _push({"type": "done", "ok": True, "aborted": True, "item": item})
+                return {"ok": True, "aborted": True, "item": item}
+            _push({"type": "done", "ok": False, "aborted": True, "error": "已停止生成"})
+            return {"ok": False, "aborted": True, "error": "已停止生成", "item": None}
+
+        def _invoke_side_llm(call_msgs: List[Dict[str, Any]], call_tools: Optional[List[Dict[str, Any]]]) -> Dict[str, Any]:
+            nonlocal has_emitted_thinking, has_emitted_text
+            step_emitted_thinking = False
+            step_emitted_text = False
+
+            use_sync = (
+                llm_client.chat_completion is not llm_client._ORIG_CHAT_COMPLETION
+                and llm_client.stream_chat_completion is llm_client._ORIG_STREAM_CHAT_COMPLETION
             )
-            if res.get("thinking"):
-                _push({"type": "thinking_delta", "delta": str(res["thinking"])})
-            if res.get("content"):
-                _push({"type": "delta", "delta": str(res["content"])})
-        else:
+            if use_sync:
+                res_s = _call_compat_chat_completion(
+                    messages=call_msgs,
+                    tools=call_tools,
+                    system_prompt=side_sys,
+                    config_override=runtime_ov,
+                    timeout=60.0,
+                    max_tokens_override=max_tokens_override,
+                    session_id=f"{session_id}:btw",
+                )
+                th_s = str(res_s.get("thinking") or "")
+                if th_s:
+                    if has_emitted_thinking and not step_emitted_thinking:
+                        _push({"type": "thinking_delta", "delta": "\n\n"})
+                    step_emitted_thinking = True
+                    has_emitted_thinking = True
+                    _push({"type": "thinking_delta", "delta": th_s})
+                ct_s = str(res_s.get("content") or "")
+                if ct_s:
+                    if has_emitted_text and not step_emitted_text:
+                        _push({"type": "delta", "delta": "\n\n"})
+                    step_emitted_text = True
+                    has_emitted_text = True
+                    _push({"type": "delta", "delta": ct_s})
+                return res_s
+
             buf_type = ""
             buf_chunks: List[str] = []
             buf_chars = 0
@@ -5296,9 +5684,21 @@ class SingleAgentManager:
 
             def _flush() -> None:
                 nonlocal buf_type, buf_chunks, buf_chars, last_flush
-                if buf_chunks and buf_type:
-                    out_type = "thinking_delta" if buf_type == "thinking_delta" else "delta"
-                    _push({"type": out_type, "delta": "".join(buf_chunks)})
+                nonlocal has_emitted_thinking, has_emitted_text, step_emitted_thinking, step_emitted_text
+                if buf_chunks and buf_type in ("text_delta", "thinking_delta"):
+                    chunk_joined = "".join(buf_chunks)
+                    if buf_type == "thinking_delta":
+                        if has_emitted_thinking and not step_emitted_thinking:
+                            _push({"type": "thinking_delta", "delta": "\n\n"})
+                        step_emitted_thinking = True
+                        has_emitted_thinking = True
+                        _push({"type": "thinking_delta", "delta": chunk_joined})
+                    else:
+                        if has_emitted_text and not step_emitted_text:
+                            _push({"type": "delta", "delta": "\n\n"})
+                        step_emitted_text = True
+                        has_emitted_text = True
+                        _push({"type": "delta", "delta": chunk_joined})
                     buf_chunks = []
                     buf_chars = 0
                     buf_type = ""
@@ -5307,8 +5707,18 @@ class SingleAgentManager:
             def _on_ev(ev: Dict[str, Any]) -> None:
                 nonlocal buf_type, buf_chars, last_flush
                 et = str(ev.get("type") or "")
+                if et == "tool_call_delta":
+                    # Never mix tool_call_delta into text "delta"
+                    _flush()
+                    t_nm = str(ev.get("name") or "").strip()
+                    t_dl = str(ev.get("delta") or "")
+                    if t_nm or t_dl:
+                        _push({"type": "tool_call_delta", "name": t_nm or "tool", "delta": t_dl})
+                    return
+                if et not in ("text_delta", "thinking_delta"):
+                    return
                 delta = str(ev.get("delta") or "")
-                if et not in ("text_delta", "thinking_delta") or not delta:
+                if not delta:
                     return
                 if buf_type and buf_type != et:
                     _flush()
@@ -5321,46 +5731,458 @@ class SingleAgentManager:
                     _flush()
 
             try:
-                res = llm_client.stream_chat_completion(
-                    messages=side_messages,
-                    tools=None,
+                return llm_client.stream_chat_completion(
+                    messages=call_msgs,
+                    tools=call_tools,
                     system_prompt=side_sys,
                     config_override=runtime_ov,
-                    timeout=60.0,
+                    timeout=90.0,
+                    max_tokens_override=max_tokens_override,
                     on_event=_on_ev,
-                    stop_event=stop_event,
+                    stop_event=eff_stop_ev,
                     session_id=f"{session_id}:btw",
                 )
             finally:
                 _flush()
 
-        ms = round((time.perf_counter() - t0) * 1000.0, 1)
-        if res.get("aborted"):
-            partial = str(res.get("partial_content") or res.get("content") or "").strip()
-            if partial:
-                res_p = dict(res)
-                res_p["content"] = partial
-                item = self._finalize_side_question_item(sess, q_text, res_p, ms, item_id=item_id)
-                _push({"type": "done", "ok": True, "aborted": True, "item": item})
-                return {"ok": True, "aborted": True, "item": item}
-            _push({"type": "done", "ok": False, "aborted": True, "error": "已停止生成"})
-            return {"ok": False, "aborted": True, "error": "已停止生成", "item": None}
+        try:
+            while True:
+                if eff_stop_ev.is_set():
+                    return _make_aborted_result()
 
-        if res.get("ok") is False:
-            err_msg = str(res.get("error") or "旁白提问生成失败")
-            _push({"type": "done", "ok": False, "error": err_msg})
-            return {"ok": False, "error": err_msg, "item": None}
+                if eff_max_steps > 0 and step_idx >= eff_max_steps:
+                    reached_step_limit = True
+                    break
 
-        item = self._finalize_side_question_item(sess, q_text, res, ms, item_id=item_id)
-        _push({
-            "type": "done",
-            "ok": True,
-            "item": item,
-            "answer": item["answer"],
-            "model": item["model"],
-            "latency_ms": item["latency_ms"],
-        })
-        return {"ok": True, "item": item}
+                # Context window overflow protection before each ReAct step
+                ctx_win = llm_profiles.resolve_context_window(eff_pid_ctx, eff_mod_ctx)
+                ctx_budget = max(4096, int(ctx_win * 0.80))
+                loop_messages, anchor_idx = _trim_side_messages_to_budget(
+                    loop_messages,
+                    side_sys,
+                    ctx_budget,
+                    anchor_idx,
+                )
+                call_msgs = (
+                    list(loop_messages) + [transient_nudge_msg]
+                    if transient_nudge_msg is not None
+                    else list(loop_messages)
+                )
+
+                try:
+                    res = _invoke_side_llm(call_msgs, side_tools)
+                except Exception as exc:
+                    if eff_stop_ev.is_set():
+                        return _make_aborted_result()
+                    err_msg = str(exc) or "旁白提问生成失败"
+                    _push({"type": "done", "ok": False, "error": err_msg})
+                    return {"ok": False, "error": err_msg, "item": None}
+
+                if eff_stop_ev.is_set() or res.get("aborted"):
+                    partial_c = str(res.get("partial_content") or res.get("content") or "").strip()
+                    partial_t = str(res.get("partial_thinking") or res.get("thinking") or "").strip()
+                    return _make_aborted_result(partial_content=partial_c, partial_thinking=partial_t)
+
+                # Stream loop guard auto-retry (never pollutes loop_messages)
+                if res.get("ok") is False and res.get("loop_aborted"):
+                    now_m = time.monotonic()
+                    loop_retry_ts = [t for t in loop_retry_ts if (now_m - t) <= _STREAM_LOOP_RETRY_WINDOW_S]
+                    if len(loop_retry_ts) < _STREAM_LOOP_RETRY_MAX and not eff_stop_ev.is_set():
+                        loop_retry_ts.append(now_m)
+                        _push({"type": "stream_reset", "reason": "loop_guard"})
+                        transient_nudge_msg = {
+                            "role": "user",
+                            "content": (
+                                "【系统自动纠偏】上一轮旁白输出因重复打转已被熔断且未写入历史。"
+                                "请精简思考，直接调用真实工具或给出简洁结论。"
+                            ),
+                        }
+                        continue
+                    err_msg = str(res.get("error") or "旁白流式防循环熔断")
+                    _push({"type": "done", "ok": False, "error": err_msg})
+                    return {"ok": False, "error": err_msg, "item": None}
+
+                # Recoverable mid-stream drop retry
+                raw_mid_sc = res.get("status_code")
+                mid_status = raw_mid_sc if isinstance(raw_mid_sc, int) and not isinstance(raw_mid_sc, bool) else None
+                mid_err_txt = str(res.get("error") or "")
+                mid_retryable = (
+                    bool(res["retryable_mid_error"])
+                    if "retryable_mid_error" in res
+                    else is_retryable_stream_error(mid_status, mid_err_txt)
+                )
+                if (
+                    res.get("ok") is False
+                    and res.get("stream_mid_error")
+                    and mid_retryable
+                    and (mid_status is None or mid_status not in (400, 401, 402, 403, 404, 413, 422))
+                    and not eff_stop_ev.is_set()
+                ):
+                    now_m = time.monotonic()
+                    revive_retry_ts = [t for t in revive_retry_ts if (now_m - t) <= _STREAM_REVIVE_WINDOW_S]
+                    if len(revive_retry_ts) < _STREAM_REVIVE_MAX:
+                        attempt_idx = len(revive_retry_ts)
+                        backoff_s = _STREAM_REVIVE_BACKOFFS_S[min(attempt_idx, len(_STREAM_REVIVE_BACKOFFS_S) - 1)]
+                        revive_retry_ts.append(now_m)
+                        _push({"type": "stream_reset", "reason": "stream_revive"})
+                        if eff_stop_ev.wait(backoff_s):
+                            return _make_aborted_result()
+                        continue
+
+                if res.get("ok") is False:
+                    err_msg = mid_err_txt or "旁白提问生成失败"
+                    _push({"type": "done", "ok": False, "error": err_msg})
+                    return {"ok": False, "error": err_msg, "item": None}
+
+                transient_nudge_msg = None
+                u = res.get("usage") or {}
+                total_in += max(0, int(res.get("input_tokens") or u.get("prompt_tokens") or 0))
+                total_out += max(0, int(res.get("output_tokens") or u.get("completion_tokens") or 0))
+                total_cr += max(0, int(res.get("cache_read_tokens") or u.get("cache_read_tokens") or 0))
+                if first_ttft_ms is None and float(res.get("ttft_ms") or 0.0) > 0:
+                    first_ttft_ms = float(res["ttft_ms"])
+                if float(res.get("tok_s") or 0.0) > 0:
+                    last_tok_s = float(res["tok_s"])
+                if res.get("model"):
+                    last_model = str(res["model"])
+
+                turn_content = str(res.get("content") or "").strip()
+                turn_thinking = str(res.get("thinking") or "").strip()
+                tool_calls = list(res.get("tool_calls") or [])
+                raw_fr = str(res.get("stop_reason") or res.get("finish_reason") or "").strip().lower()
+                stop_reason = "max_tokens" if raw_fr in ("length", "max_tokens", "incomplete") else raw_fr
+                truncated_tc = bool(res.get("truncated_tool_calls")) or (stop_reason == "max_tokens" and bool(tool_calls))
+                eff_cap = int(res.get("effective_max_tokens") or 0)
+
+                if truncated_tc:
+                    if (not max_tokens_escalated) or (max_tokens_recovery_count < _MAX_OUTPUT_TOKENS_RECOVERY_LIMIT):
+                        if not max_tokens_escalated:
+                            max_tokens_escalated = True
+                        else:
+                            max_tokens_recovery_count += 1
+                        max_tokens_override = _compute_next_max_tokens_override(eff_cap, max_tokens_override)
+                        loop_messages.append({
+                            "role": "user",
+                            "content": (
+                                f"上一轮输出因触发 max_tokens 截断，上限已抬升至 {max_tokens_override} tokens。"
+                                "请精简思考并直接给出完整工具调用或结论。"
+                            ),
+                        })
+                        continue
+                    if turn_content:
+                        answer_parts.append(turn_content)
+                    if turn_thinking:
+                        final_thinking = turn_thinking
+                    trunc_note = (
+                        "输出因触发 max_tokens 截断导致工具调用不完整，已达到自动恢复上限并终止本轮，"
+                        "未执行截断的工具调用。请缩小问题范围或调大模型 max_tokens 后重试。"
+                    )
+                    answer_parts.append(trunc_note)
+                    _push({"type": "delta", "delta": ("\n\n" if has_emitted_text else "") + trunc_note})
+                    has_emitted_text = True
+                    break
+
+                if stop_reason == "max_tokens" and not tool_calls and not turn_content:
+                    if (not max_tokens_escalated) or (max_tokens_recovery_count < _MAX_OUTPUT_TOKENS_RECOVERY_LIMIT):
+                        if not max_tokens_escalated:
+                            max_tokens_escalated = True
+                        else:
+                            max_tokens_recovery_count += 1
+                        max_tokens_override = _compute_next_max_tokens_override(eff_cap, max_tokens_override)
+                        loop_messages.append({
+                            "role": "user",
+                            "content": (
+                                f"上一轮输出因触发 max_tokens 截断，上限已抬升至 {max_tokens_override} tokens。"
+                                "请精简思考并直接给出完整工具调用或结论。"
+                            ),
+                        })
+                        continue
+                    if turn_thinking:
+                        final_thinking = turn_thinking
+                    trunc_note = (
+                        "输出因触发 max_tokens 截断且未返回有效正文，已达到自动恢复上限并终止本轮。"
+                        "请缩小问题范围或调大模型 max_tokens 后重试。"
+                    )
+                    answer_parts.append(trunc_note)
+                    _push({"type": "delta", "delta": ("\n\n" if has_emitted_text else "") + trunc_note})
+                    has_emitted_text = True
+                    break
+
+                max_tokens_recovery_count = 0
+                step_idx += 1
+
+                if turn_content:
+                    answer_parts.append(turn_content)
+
+                if not tool_calls:
+                    final_thinking = turn_thinking
+                    break
+
+                # Deduplicate tool_call ids across steps
+                deduped_calls: List[Dict[str, Any]] = []
+                for tc in tool_calls:
+                    if not isinstance(tc, dict):
+                        continue
+                    tc_copy = dict(tc)
+                    raw_id = str(tc_copy.get("id") or "").strip() or f"btw_call_{step_idx}_{secrets.token_hex(3)}"
+                    if raw_id in used_tc_ids:
+                        raw_id = f"{raw_id}_{secrets.token_hex(3)}"
+                    used_tc_ids.add(raw_id)
+                    tc_copy["id"] = raw_id
+                    deduped_calls.append(tc_copy)
+                tool_calls = deduped_calls
+
+                asst_rec: Dict[str, Any] = {"role": "assistant", "content": turn_content or None, "tool_calls": tool_calls}
+                if turn_thinking:
+                    cleaned_th = strip_degenerate_thinking_tags(turn_thinking)
+                    if cleaned_th:
+                        asst_rec["thinking"] = cleaned_th
+                if res.get("thinking_blocks"):
+                    asst_rec["thinking_blocks"] = res["thinking_blocks"]
+                loop_messages.append(asst_rec)
+
+                step_tool_thinking = turn_thinking
+                halted_by_loop_guard = False
+                step_had_guard_or_loop_block = False
+                step_had_ok_tool = False
+
+                for tc_idx, tc in enumerate(tool_calls):
+                    if eff_stop_ev.is_set():
+                        return _make_aborted_result()
+
+                    call_id = str(tc.get("id") or f"btw_call_{step_idx}_{tc_idx + 1}")
+                    fn = tc.get("function") or {}
+                    fn_name = str(fn.get("name") or "").strip()
+                    raw_args = fn.get("arguments") or "{}"
+
+                    parse_err = ""
+                    try:
+                        parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                        if not isinstance(parsed_args, dict):
+                            parsed_args = {}
+                    except Exception as pe:
+                        parsed_args = {}
+                        parse_err = f"工具参数 JSON 解析失败: {pe}"
+
+                    safe_args = _redact_tool_args_for_event(fn_name, parsed_args)
+                    ts_tool = time.strftime("%H:%M:%S")
+                    cur_tool_thinking = ""
+                    if step_tool_thinking and tc_idx == 0:
+                        cur_tool_thinking = step_tool_thinking
+                        step_tool_thinking = ""
+
+                    start_ev: Dict[str, Any] = {
+                        "type": "tool_start",
+                        "id": item_id,
+                        "call_id": call_id,
+                        "name": fn_name,
+                        "args": safe_args,
+                        "step": step_idx,
+                        "ts": ts_tool,
+                    }
+                    if cur_tool_thinking:
+                        start_ev["thinking"] = cur_tool_thinking
+                    _push(start_ev)
+
+                    t_tool = time.perf_counter()
+                    sig_salt = _code_salt(fn_name, parsed_args)
+                    try:
+                        call_sig = hashlib.sha256(
+                            f"{fn_name}:{json.dumps(parsed_args, sort_keys=True, ensure_ascii=False)}|{sig_salt}".encode(
+                                "utf-8", errors="replace"
+                            )
+                        ).hexdigest()
+                    except Exception:
+                        call_sig = f"{fn_name}:{repr(parsed_args)[:500]}|{sig_salt}"
+                    prev_same_fails = failed_call_streaks.get(call_sig, 0)
+
+                    if parse_err:
+                        tool_res: Dict[str, Any] = {"ok": False, "error": parse_err}
+                    elif fn_name == "update_plan":
+                        tool_res = {
+                            "ok": False,
+                            "blocked_by_side_policy": True,
+                            "error": "旁路提问模式下禁止修改主会话执行计划（update_plan）",
+                        }
+                    elif fn_name not in allowed_tools:
+                        tool_res = {
+                            "ok": False,
+                            "blocked_by_side_policy": True,
+                            "error": f"工具 {fn_name} 未在旁路提问模式中启用",
+                        }
+                    elif prev_same_fails >= 2:
+                        tool_res = {
+                            "ok": False,
+                            "loop_blocked": True,
+                            "error": (
+                                f"【防死循环熔断】工具 {fn_name} 使用完全相同的参数已连续失败 {prev_same_fails} 次，"
+                                "旁路已拦截重复空转。请换用其他参数/工具或直接给出结论。"
+                            ),
+                        }
+                    else:
+                        guard_policy, matched_rule = self._evaluate_guard_detail(fn_name, parsed_args)
+                        rule_name = str(matched_rule.get("name") or matched_rule.get("id") or "") if matched_rule else ""
+                        if guard_policy == "deny":
+                            tool_res = {
+                                "ok": False,
+                                "blocked_by_guard": True,
+                                "rule": rule_name,
+                                "error": f"被安全拦截规则「{rule_name}」拒绝执行",
+                            }
+                        elif guard_policy == "ask":
+                            tool_res = {
+                                "ok": False,
+                                "blocked_by_guard": True,
+                                "requires_approval": True,
+                                "rule": rule_name,
+                                "error": f"工具 {fn_name} 命中人工审批规则「{rule_name}」，旁路模式不支持挂起审批，已拦截",
+                            }
+                        else:
+                            try:
+                                tool_res = _execute_tool_call_guarded(
+                                    fn_name,
+                                    parsed_args,
+                                    side_proxy,  # type: ignore[arg-type]
+                                    stop_ev=eff_stop_ev,
+                                )
+                            except Exception as te:
+                                tool_res = {"ok": False, "error": f"工具执行异常: {te}"}
+
+                    dur_ms = round((time.perf_counter() - t_tool) * 1000.0, 1)
+                    if eff_stop_ev.is_set():
+                        return _make_aborted_result()
+
+                    t_ok = bool(tool_res.get("ok", True))
+                    if t_ok:
+                        failed_call_streaks.pop(call_sig, None)
+                        step_had_ok_tool = True
+                    else:
+                        failed_call_streaks[call_sig] = prev_same_fails + 1
+                        if (
+                            tool_res.get("loop_blocked")
+                            or tool_res.get("blocked_by_guard")
+                            or tool_res.get("blocked_by_side_policy")
+                        ):
+                            step_had_guard_or_loop_block = True
+
+                    ui_res = _compact_tool_result_for_ui(tool_res)
+                    tool_rec: Dict[str, Any] = {
+                        "id": call_id,
+                        "call_id": call_id,
+                        "name": fn_name,
+                        "args": safe_args,
+                        "ok": t_ok,
+                        "status": "done" if t_ok else "failed",
+                        "duration_ms": dur_ms,
+                        "result": ui_res,
+                        "output": json.dumps(ui_res, ensure_ascii=False)[:12000],
+                        "ts": ts_tool,
+                    }
+                    if cur_tool_thinking:
+                        tool_rec["thinking"] = cur_tool_thinking
+                    executed_tools.append(tool_rec)
+
+                    end_ev: Dict[str, Any] = {
+                        "type": "tool_end",
+                        "id": item_id,
+                        "call_id": call_id,
+                        "name": fn_name,
+                        "ok": t_ok,
+                        "duration_ms": dur_ms,
+                        "result": ui_res,
+                        "output": tool_rec["output"],
+                        "step": step_idx,
+                    }
+                    if cur_tool_thinking:
+                        end_ev["thinking"] = cur_tool_thinking
+                    _push(end_ev)
+
+                    tool_text = json.dumps(tool_res, ensure_ascii=False)
+                    if len(tool_text) > 12_000:
+                        tool_text = tool_text[:12_000] + " ... [truncated]"
+                    loop_messages.append({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "name": fn_name,
+                        "content": tool_text,
+                    })
+
+                if step_had_guard_or_loop_block:
+                    consecutive_loop_guard_hits += 1
+                elif step_had_ok_tool:
+                    consecutive_loop_guard_hits = 0
+
+                if consecutive_loop_guard_hits >= 3:
+                    halted_by_loop_guard = True
+
+                if halted_by_loop_guard:
+                    halt_ans = "检测到旁路工具调用连续多次触发防死循环熔断或安全拦截，已自动暂停并汇总当前已获取的信息。"
+                    answer_parts.append(halt_ans)
+                    _push({"type": "delta", "delta": ("\n\n" if has_emitted_text else "") + halt_ans})
+                    has_emitted_text = True
+                    break
+
+            # Graceful wrap-up if explicit max_steps > 0 was reached without a final tool-less answer
+            if reached_step_limit and not eff_stop_ev.is_set():
+                wrap_msgs = _repair_dangling_tool_calls(loop_messages) + [{
+                    "role": "user",
+                    "content": f"已达到旁路单轮最大步数上限（{eff_max_steps} 步），当前已关闭工具调用。请基于已有查证结果直接用简洁中文回答用户问题。",
+                }]
+                try:
+                    wrap_res = _invoke_side_llm(wrap_msgs, [])
+                    if eff_stop_ev.is_set() or wrap_res.get("aborted"):
+                        return _make_aborted_result()
+                    if wrap_res.get("ok") is not False:
+                        wu = wrap_res.get("usage") or {}
+                        total_in += max(0, int(wrap_res.get("input_tokens") or wu.get("prompt_tokens") or 0))
+                        total_out += max(0, int(wrap_res.get("output_tokens") or wu.get("completion_tokens") or 0))
+                        total_cr += max(0, int(wrap_res.get("cache_read_tokens") or wu.get("cache_read_tokens") or 0))
+                        if wrap_res.get("model"):
+                            last_model = str(wrap_res["model"])
+                        w_txt = str(wrap_res.get("content") or "").strip()
+                        if w_txt:
+                            answer_parts.append(w_txt)
+                        if wrap_res.get("thinking"):
+                            final_thinking = str(wrap_res["thinking"]).strip()
+                except Exception:
+                    pass
+
+            ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            merged_answer = "\n\n".join(p for p in answer_parts if p).strip()
+            final_res: Dict[str, Any] = {
+                "content": merged_answer,
+                "thinking": final_thinking,
+                "model": last_model,
+                "input_tokens": total_in,
+                "output_tokens": total_out,
+                "cache_read_tokens": total_cr,
+                "tok_s": last_tok_s,
+                "ttft_ms": first_ttft_ms if first_ttft_ms is not None else ms,
+                "latency_ms": ms,
+            }
+            item = self._finalize_side_question_item(
+                sess,
+                q_text,
+                final_res,
+                ms,
+                item_id=item_id,
+                tools=executed_tools or None,
+                steps=max(1, step_idx),
+            )
+            _push({
+                "type": "done",
+                "ok": True,
+                "item": item,
+                "answer": item["answer"],
+                "model": item["model"],
+                "latency_ms": item["latency_ms"],
+            })
+            return {"ok": True, "item": item}
+        finally:
+            side_proxy.kill_active_process()
+            with self._lock:
+                if self._side_stops.get(session_id) is eff_stop_ev:
+                    self._side_stops.pop(session_id, None)
 
     # ---------------------- Message Dispatch & Main Loop ----------------------
 
@@ -6026,12 +6848,16 @@ class SingleAgentManager:
                         cleaned_thinking = strip_degenerate_thinking_tags(thinking)
                         if cleaned_thinking:
                             assistant_record["thinking"] = cleaned_thinking
+                if resp.get("thinking_blocks"):
+                    assistant_record["thinking_blocks"] = resp["thinking_blocks"]
                 with sess._lock:
                     sess.messages.append(assistant_record)
 
                 step_tool_thinking = ""
                 if content:
                     msg_extra: Dict[str, Any] = {"id": f"m_a_{secrets.token_hex(4)}", "step": step, "metrics": turn_metrics}
+                    if tool_calls:
+                        msg_extra["has_tool_calls"] = True
                     if thinking:
                         msg_extra["thinking"] = thinking
                     sess.emit("assistant_msg", content=content, **msg_extra)
@@ -6126,7 +6952,13 @@ class SingleAgentManager:
                     rule_name = str(matched_rule.get("name") or matched_rule.get("id") or "") if matched_rule else ""
 
                     safe_event_args = _redact_tool_args_for_event(fn_name, parsed_args)
-                    sess.emit("tool_start", call_id=call_id, name=fn_name, args=safe_event_args)
+                    cur_tool_thinking = ""
+                    tool_start_extra: Dict[str, Any] = {}
+                    if step_tool_thinking and tc_idx == 0:
+                        cur_tool_thinking = step_tool_thinking
+                        tool_start_extra["thinking"] = cur_tool_thinking
+                        step_tool_thinking = ""
+                    sess.emit("tool_start", call_id=call_id, name=fn_name, args=safe_event_args, **tool_start_extra)
                     t_tool = time.perf_counter()
                     sess.set_active_tool(fn_name, t_tool, stop_ev=stop_ev)
                     import hashlib as _hashlib
@@ -6243,9 +7075,8 @@ class SingleAgentManager:
 
                     ui_res = _compact_tool_result_for_ui(tool_res)
                     tool_end_extra: Dict[str, Any] = {}
-                    if step_tool_thinking and tc_idx == 0:
-                        tool_end_extra["thinking"] = step_tool_thinking
-                        step_tool_thinking = ""
+                    if cur_tool_thinking:
+                        tool_end_extra["thinking"] = cur_tool_thinking
                     if isinstance(tool_res, dict) and tool_res.get("checkpoint_id"):
                         tool_end_extra["checkpoint_id"] = str(tool_res["checkpoint_id"])
                     sess.emit(

@@ -18,8 +18,10 @@ import email.header as _stdlib_email_header
 import email.utils as _stdlib_email_utils
 import hashlib
 import html as _stdlib_html
+from html.parser import HTMLParser
 import imaplib
 import json
+import math
 import re
 import sqlite3
 import threading
@@ -270,7 +272,9 @@ def _parse_icloud_link_payload(raw_body: str, *, content_type: str = "", top: in
                 if not isinstance(item, dict):
                     continue
                 subj = str(item.get("subject") or item.get("title") or "iCloud 接码邮件").strip()
-                sender = str(item.get("from") or item.get("sender") or item.get("from_address") or "").strip()
+                sender = restore_icloud_hme_sender(
+                    str(item.get("from") or item.get("sender") or item.get("from_address") or "").strip()
+                )
                 htm = str(item.get("html") or item.get("body_html") or item.get("html_body") or "")
                 txt = str(item.get("text") or item.get("body") or item.get("content") or item.get("code") or "")
                 if not htm and ("<html" in txt.lower() or "<body" in txt.lower() or "<div" in txt.lower()):
@@ -385,6 +389,160 @@ def _decode_mime_header(raw: str | None) -> str:
         else:
             out.append(str(chunk))
     return "".join(out).strip()
+
+
+_ICLOUD_HME_KNOWN_TLDS = frozenset({
+    "com", "net", "org", "io", "ai", "co", "uk", "cn", "jp", "de", "fr", "us",
+    "ca", "au", "eu", "ru", "kr", "tw", "hk", "sg", "in", "nl", "ch", "se",
+    "me", "cc", "tv", "gg", "dev", "app", "top", "xyz", "edu", "gov", "mil",
+    "info", "biz", "pro", "site", "online", "cloud", "tech", "email", "store",
+})
+_ICLOUD_HME_ADDR_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+)_at_"
+    r"([A-Za-z0-9-]+(?:_[A-Za-z0-9-]+)+)@(?:icloud|me|mac)\.com(?![A-Za-z0-9.-])",
+    re.I,
+)
+
+
+def restore_icloud_hme_sender(sender: str) -> str:
+    """还原 Apple iCloud Hide My Email (HME) 改写发件人地址。
+
+    Apple 转发 HME 邮件时会将 `xxx@domain.tld` 改写为 `xxx_at_domain_tld_<hash>@icloud.com`，
+    导致按原站点域名/发件人做 `matcher` 匹配失效。本函数原地还原邮箱地址（保留显示名），
+    对普通 `@icloud.com` 与非 HME 地址零改动。
+    """
+    raw = str(sender or "")
+    if "_at_" not in raw.lower():
+        return raw
+
+    def _replace(m: re.Match[str]) -> str:
+        local = m.group(1)
+        dom_parts = [p for p in m.group(2).split("_") if p]
+        if len(dom_parts) < 2:
+            return m.group(0)
+        # HME 尾部随机 hash 段（非已知顶级域时剥离）
+        if len(dom_parts) >= 3 and dom_parts[-1].lower() not in _ICLOUD_HME_KNOWN_TLDS:
+            dom_parts = dom_parts[:-1]
+        domain = ".".join(dom_parts).lower()
+        return f"{local.lower()}@{domain}"
+
+    return _ICLOUD_HME_ADDR_RE.sub(_replace, raw)
+
+
+_ANCHOR_NOISE_TEXT_RE = re.compile(
+    r"^(?:unsubscribe|opt[- ]?out|privacy(?:\s+policy)?|terms(?:\s+of\s+(?:service|use))?|"
+    r"manage\s+(?:preferences|subscriptions?)|email\s+preferences|help(?:\s+center)?|"
+    r"support|contact\s+us|view\s+in\s+browser|learn\s+more|cookie\s+policy|"
+    r"退订|退訂|取消订阅|取消訂閱|隐私政策|隱私政策|服务条款|服務條款|帮助中心|幫助中心)$",
+    re.I,
+)
+_ANCHOR_STRONG_CTA_RE = re.compile(
+    r"verify|confirm|activate|validate|magic\s+link|sign\s*in|log\s*in|"
+    r"complete\s+(?:sign\s*up|registration)|accept\s+invite|reset\s+password|"
+    r"验证|驗證|确认|確認|激活|立即登录|立即登入|点击登录|點擊登入|登录|登入",
+    re.I,
+)
+_TRACKING_PIXEL_URL_RE = re.compile(
+    r"(?:/(?:wf/)?open(?:[/?#]|$)|/track(?:ing)?/open|/pixel(?:[/?#.]|$)|"
+    r"/beacon(?:[/?#]|$)|/1x1(?:\.|[/?#]|$)|/o\.gif(?:[?#]|$))",
+    re.I,
+)
+_STRONG_ACTION_URL_RE = re.compile(
+    r"verify|confirm|activate|validate|magic|sign[-_]?in|log[-_]?in|auth|reset|callback|onboard|invite",
+    re.I,
+)
+_TOKEN_PARAM_URL_RE = re.compile(
+    r"(?:[?&](?:token|code|key|oobCode|ticket|sig|signature|hash|upn|nonce|otp|"
+    r"magic_token|auth_token|verify_token|confirm_token)=|"
+    r"/(?:verify|confirm|activate|magic|auth|login|callback)/[A-Za-z0-9._~-]{16,})",
+    re.I,
+)
+_HIDDEN_STYLE_RE = re.compile(
+    r"(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?(?:\s|;|$)|font-size\s*:\s*0(?:\s|px|em|rem|;|$))",
+    re.I,
+)
+_PIXEL_DIM_RE = re.compile(r"^\s*(?:0|1)(?:px)?\s*$", re.I)
+
+
+def _extract_html_anchor_links(html_text: str) -> list[tuple[str, str]]:
+    """严格提取真实 `<a href="...">` 链接及锚文本，跳过 data-href、追踪像素与 <footer> 页脚区。"""
+    if not html_text:
+        return []
+    out: list[tuple[str, str]] = []
+
+    class _AnchorParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self.ignored_depth = 0
+            self.footer_depth = 0
+            self.in_a = False
+            self.a_href = ""
+            self.a_hidden = False
+            self.a_has_pixel_img = False
+            self.a_text_parts: list[str] = []
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            t = tag.lower()
+            if t in ("head", "style", "script", "noscript", "svg", "template"):
+                self.ignored_depth += 1
+                return
+            if t == "footer":
+                self.footer_depth += 1
+                return
+            if self.ignored_depth > 0 or self.footer_depth > 0:
+                return
+            attr_map = {str(k).lower(): (v or "") for k, v in attrs if k}
+            if t == "a":
+                href = attr_map.get("href", "").strip()
+                style = attr_map.get("style", "")
+                self.in_a = True
+                self.a_href = href
+                self.a_hidden = bool(_HIDDEN_STYLE_RE.search(style))
+                self.a_has_pixel_img = False
+                self.a_text_parts = []
+            elif t == "img" and self.in_a:
+                w = attr_map.get("width", "")
+                h = attr_map.get("height", "")
+                style = attr_map.get("style", "")
+                if (
+                    (_PIXEL_DIM_RE.match(w) and (not h or _PIXEL_DIM_RE.match(h)))
+                    or (_PIXEL_DIM_RE.match(h) and (not w or _PIXEL_DIM_RE.match(w)))
+                    or bool(_HIDDEN_STYLE_RE.search(style))
+                ):
+                    self.a_has_pixel_img = True
+
+        def handle_data(self, data: str) -> None:
+            if self.in_a and self.ignored_depth == 0 and self.footer_depth == 0:
+                self.a_text_parts.append(data)
+
+        def handle_endtag(self, tag: str) -> None:
+            t = tag.lower()
+            if t in ("head", "style", "script", "noscript", "svg", "template"):
+                self.ignored_depth = max(0, self.ignored_depth - 1)
+                return
+            if t == "footer":
+                self.footer_depth = max(0, self.footer_depth - 1)
+                return
+            if t == "a" and self.in_a:
+                text = re.sub(r"\s+", " ", _clean_invisible("".join(self.a_text_parts))).strip()
+                if self.a_href and not self.a_hidden and not (self.a_has_pixel_img and not text):
+                    out.append((self.a_href, text))
+                self.in_a = False
+                self.a_href = ""
+                self.a_hidden = False
+                self.a_has_pixel_img = False
+                self.a_text_parts = []
+
+    try:
+        parser = _AnchorParser()
+        parser.feed(html_text)
+        parser.close()
+    except Exception:
+        # 容错回退：严格匹配 <a ... href=...> 且用负向后行断言避开 data-href / xlink:href
+        stripped = re.sub(r"<footer\b[^>]*>[\s\S]*?</footer>", " ", html_text, flags=re.I)
+        for m in re.finditer(r'<a\b[^>]*?(?<![-\w:])href=["\']([^"\']+)["\']', stripped, re.I):
+            out.append((m.group(1), ""))
+    return out
 
 
 _INVISIBLE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\u034f\u00ad\ufeff]+")
@@ -738,38 +896,65 @@ def extract_verification_candidates(
             is_hex = bool(re.fullmatch(r"[0-9a-fA-F]{6,8}", cls[1]))
             _add_code("alphanumeric", cls[1], 0.86 if is_hex else 0.78)
 
-    # --- Tier 3: 验证 / 激活链接提取 ---
+    # --- Tier 3: 验证 / 激活链接提取（<a href="..."> 四级魔法链接排序，避开 data-href、追踪像素与页脚）---
     raw_links: list[tuple[str, float, int]] = []
     link_seq = 0
 
-    def _consider_url(url_raw: str) -> None:
+    def _consider_url(url_raw: str, *, anchor_text: str = "", from_anchor: bool = False) -> None:
         nonlocal link_seq
         url = _stdlib_html.unescape((url_raw or "").strip()).rstrip(".,;)>]\"'")
         if not url.lower().startswith(("http://", "https://")):
             return
-        if _OTP_LINK_BLOCKLIST_RE.search(url):
+        if _OTP_LINK_BLOCKLIST_RE.search(url) or _TRACKING_PIXEL_URL_RE.search(url):
             return
-        if not _OTP_LINK_KEYWORDS_RE.search(url):
+        clean_anchor = re.sub(r"\s+", " ", (anchor_text or "").strip())
+        if clean_anchor and _ANCHOR_NOISE_TEXT_RE.match(clean_anchor):
             return
         parsed = urllib.parse.urlsplit(url)
         if (not parsed.path or parsed.path == "/") and not parsed.query:
             return
-        conf = 0.65
-        if re.search(r"verify|confirm|activate", url, re.I):
-            conf = 0.86
-        elif re.search(r"magic|login|auth", url, re.I):
-            conf = 0.80
-        if re.search(r"(?:token|code|key|oobCode)=", url, re.I):
-            conf += 0.10
+        has_strong_url = bool(_STRONG_ACTION_URL_RE.search(url))
+        has_token_param = bool(_TOKEN_PARAM_URL_RE.search(url))
+        has_link_kw = bool(_OTP_LINK_KEYWORDS_RE.search(url))
+        has_strong_cta = bool(clean_anchor and _ANCHOR_STRONG_CTA_RE.search(clean_anchor))
+        if not (has_link_kw or (from_anchor and has_strong_cta)):
+            return
+
+        # 四级置信度排序：
+        # Tier 1 (0.93-0.96): <a href> 强验证/登录动作 URL 且带 token/code/key/upn（或强 verify/confirm + CTA）
+        # Tier 2 (0.85-0.91): <a href> 强动作 URL 或带明确验证/登录 CTA 锚文本的跳转链接（如 SendGrid/Resend click）
+        # Tier 3 (0.76-0.78): 其它含验证/点击关键词的 <a href> 链接
+        # Tier 4 (0.65-0.74): 正文纯文本回退 URL
+        if from_anchor and has_strong_url and (
+            has_token_param or (bool(re.search(r"verify|confirm|activate", url, re.I)) and has_strong_cta)
+        ):
+            conf = 0.94
+            if re.search(r"verify|confirm|activate", url, re.I):
+                conf += 0.01
+            if has_strong_cta and has_token_param:
+                conf += 0.01
+        elif from_anchor and (has_strong_url or has_strong_cta):
+            conf = 0.88 if (re.search(r"verify|confirm|activate", url, re.I) or has_strong_cta) else 0.85
+            if has_token_param:
+                conf = min(0.91, conf + 0.02)
+        elif from_anchor:
+            conf = 0.78 if has_token_param else 0.76
+        else:
+            if has_strong_url and has_token_param:
+                conf = 0.74
+            elif has_strong_url:
+                conf = 0.70
+            else:
+                conf = 0.65
         link_seq += 1
         raw_links.append((url, min(round(conf, 2), 1.0), link_seq))
 
     if html:
-        for m_href in re.finditer(r'href=["\']([^"\']+)["\']', html, re.I):
-            _consider_url(m_href.group(1))
+        for href_url, anchor_txt in _extract_html_anchor_links(html):
+            _consider_url(href_url, anchor_text=anchor_txt, from_anchor=True)
     if main_body:
         for m_url in re.finditer(r'https?://[^\s<>"\'\)]+', main_body, re.I):
-            _consider_url(m_url.group(0))
+            _consider_url(m_url.group(0), from_anchor=False)
 
     # --- Tier 4: 排序、去重、子串压制与高置信度胜者过滤 ---
     raw_codes.sort(key=lambda item: (-item[2], item[3]))
@@ -811,14 +996,15 @@ def extract_verification_candidates(
 def _parse_rfc822_message(msg_id: str, raw_bytes: bytes) -> dict[str, Any]:
     msg = _stdlib_email.message_from_bytes(raw_bytes)
     subject = _decode_mime_header(msg.get("Subject"))
-    sender = _decode_mime_header(msg.get("From"))
+    sender = restore_icloud_hme_sender(_decode_mime_header(msg.get("From")))
     date_raw = msg.get("Date") or ""
     received_ts = 0.0
     if date_raw:
         try:
             dt = _stdlib_email_utils.parsedate_to_datetime(date_raw)
             if dt is not None:
-                received_ts = dt.timestamp()
+                ts_val = float(dt.timestamp())
+                received_ts = ts_val if (math.isfinite(ts_val) and ts_val > 0) else 0.0
         except Exception:
             received_ts = 0.0
 
@@ -857,7 +1043,8 @@ def _parse_rfc822_message(msg_id: str, raw_bytes: bytes) -> dict[str, Any]:
         "id": str(msg_id),
         "from": sender,
         "subject": subject,
-        "receivedAt": received_ts or time.time(),
+        # 缺失 Date 头或解析失败时返回 0.0，绝不伪造 time.time() 放行陈旧历史邮件绕过 since 过滤
+        "receivedAt": received_ts,
         "date": date_raw,
         "excerpt": excerpt,
         "text": text_body,
@@ -1854,7 +2041,7 @@ class BuiltinMailStore:
                 clean_excerpt = (re.sub(r"\s+", " ", full_text) or raw_preview)[:240]
             out.append({
                 "id": str(m.get("id") or ""),
-                "from": str(from_addr or ""),
+                "from": restore_icloud_hme_sender(str(from_addr or "")),
                 "subject": _clean_invisible(str(m.get("subject") or "")).strip(),
                 "receivedAt": str(m.get("receivedDateTime") or ""),
                 "excerpt": clean_excerpt,

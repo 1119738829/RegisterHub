@@ -13,6 +13,7 @@ import base64
 import datetime
 import json
 import os
+import queue
 import random
 import re
 import subprocess
@@ -28,6 +29,13 @@ from urllib.parse import unquote, urlparse
 _HEALTH_CACHE_LOCK = threading.Lock()
 _HEALTH_CACHE: Dict[str, Any] = {"ts": 0.0, "payload": None}
 _HEALTH_CACHE_TTL_S = 30.0
+_SIDE_QUESTION_HEARTBEAT_S = 10.0
+
+_SAFE_UPLOAD_EXTS = frozenset({
+    ".har", ".json", ".jsonl", ".txt", ".log", ".md", ".csv", ".tsv",
+    ".xml", ".yaml", ".yml", ".html", ".htm", ".css", ".js", ".ts", ".py",
+    ".ini", ".cfg", ".conf", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf",
+})
 
 _BUILTIN_STORE_LOCK = threading.Lock()
 _BUILTIN_MAIL_STORES: Dict[str, Any] = {}
@@ -427,18 +435,40 @@ def enrich_agent_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
 def enrich_agent_detail(detail: Dict[str, Any]) -> Dict[str, Any]:
     """Add Studio AgentSessionDetail fields (`messages`, `plan_steps`, `last_seq`, telemetry, compaction, /btw, queue, goal)."""
     out = enrich_agent_summary(detail)
-    events = out.get("events") if isinstance(out.get("events"), list) else []
+    raw_events = out.get("events") if isinstance(out.get("events"), list) else []
+    raw_ui_events = out.get("ui_events") if isinstance(out.get("ui_events"), list) else []
     messages: List[Dict[str, Any]] = []
     tool_by_call: Dict[str, Dict[str, Any]] = {}
     approval_by_id: Dict[str, Dict[str, Any]] = {}
-    max_seq = 0
+    max_seq = -1
+
+    for src in (raw_events, raw_ui_events):
+        for ev in src:
+            if not isinstance(ev, dict):
+                continue
+            seq = ev.get("seq")
+            if isinstance(seq, int) and not isinstance(seq, bool) and seq > max_seq:
+                max_seq = seq
+
+    if raw_ui_events:
+        seq_map: Dict[int, Dict[str, Any]] = {}
+        extra_unseq: List[Dict[str, Any]] = []
+        seen_unseq_ids: set[int] = set()
+        for src in (raw_ui_events, raw_events):
+            for ev in src:
+                if not isinstance(ev, dict):
+                    continue
+                s_val = ev.get("seq")
+                if isinstance(s_val, int) and not isinstance(s_val, bool):
+                    seq_map[s_val] = ev
+                elif id(ev) not in seen_unseq_ids:
+                    seen_unseq_ids.add(id(ev))
+                    extra_unseq.append(ev)
+        events = [seq_map[k] for k in sorted(seq_map.keys())] + extra_unseq
+    else:
+        events = [ev for ev in raw_events if isinstance(ev, dict)]
 
     for idx, ev in enumerate(events):
-        if not isinstance(ev, dict):
-            continue
-        seq = ev.get("seq")
-        if isinstance(seq, int) and seq > max_seq:
-            max_seq = seq
         et = str(ev.get("type") or "")
         ts = str(ev.get("ts") or "")
         if et == "user_msg":
@@ -459,6 +489,10 @@ def enrich_agent_detail(detail: Dict[str, Any]) -> Dict[str, Any]:
             }
             if ev.get("thinking"):
                 msg_item["thinking"] = str(ev["thinking"])
+            if ev.get("has_tool_calls"):
+                msg_item["has_tool_calls"] = True
+            if ev.get("wrap_up"):
+                msg_item["wrap_up"] = True
             if isinstance(ev.get("metrics"), dict):
                 msg_item["metrics"] = ev["metrics"]
                 if ev["metrics"].get("model"):
@@ -488,6 +522,29 @@ def enrich_agent_detail(detail: Dict[str, Any]) -> Dict[str, Any]:
                 "content": str(ev.get("content") or ""),
                 "ts": ts,
             })
+        elif et == "llm_notice":
+            item = ev.get("item") if isinstance(ev.get("item"), dict) else ev
+            title_txt = str(item.get("title") or item.get("content") or "").strip()
+            if title_txt:
+                notice_entry: Dict[str, Any] = {
+                    "id": str(item.get("id") or f"m_llm_{idx}"),
+                    "role": "llm_notice",
+                    "kind": str(item.get("kind") or "notice"),
+                    "level": str(item.get("level") or "warn"),
+                    "title": title_txt,
+                    "content": str(item.get("content") or title_txt),
+                    "ts": str(item.get("ts") or ts),
+                }
+                if item.get("detail"):
+                    notice_entry["detail"] = str(item["detail"])
+                if item.get("profile_name"):
+                    notice_entry["profile_name"] = str(item["profile_name"])
+                if item.get("model"):
+                    notice_entry["model"] = str(item["model"])
+                sc_val = item.get("status_code")
+                if isinstance(sc_val, int) and not isinstance(sc_val, bool) and sc_val > 0:
+                    notice_entry["status_code"] = sc_val
+                messages.append(notice_entry)
         elif et == "approval_required":
             aid = str(ev.get("approval_id") or f"app_{idx}")
             app_msg = {
@@ -518,6 +575,8 @@ def enrich_agent_detail(detail: Dict[str, Any]) -> Dict[str, Any]:
                 "status": "running",
                 "ts": ts,
             }
+            if ev.get("thinking"):
+                entry["thinking"] = str(ev["thinking"])
             tool_by_call[cid] = entry
             messages.append(entry)
         elif et == "tool_end":
@@ -1212,15 +1271,15 @@ def handle_studio_get(handler: Any, srv: Any, path: str, qs: Dict[str, List[str]
             handler._send_json({"ok": False, "error": "Agent session not found"}, status=404)
             return True
         try:
-            after_seq = int((qs.get("after_seq") or ["0"])[0])
+            after_seq = int((qs.get("after_seq") or ["-1"])[0])
         except Exception:
-            after_seq = 0
+            after_seq = -1
         limit = _parse_int_param((qs.get("limit") or ["200"])[0], 200, 1, 1000)
         detail = sess.to_detail()
         all_after = [
             e
             for e in (detail.get("events") or [])
-            if isinstance(e, dict) and int(e.get("seq") or 0) > after_seq
+            if isinstance(e, dict) and int(e.get("seq") if isinstance(e.get("seq"), int) and not isinstance(e.get("seq"), bool) else -1) > after_seq
         ]
         has_more = len(all_after) > limit
         page_evs = all_after[:limit]
@@ -1228,7 +1287,7 @@ def handle_studio_get(handler: Any, srv: Any, path: str, qs: Dict[str, List[str]
         if page_evs:
             last_seq = int(page_evs[-1].get("seq") or 0)
         else:
-            last_seq = max(after_seq, max(0, next_seq_val - 1))
+            last_seq = max(after_seq, next_seq_val - 1)
         handler._send_json({"ok": True, "events": page_evs, "last_seq": last_seq, "has_more": has_more})
         return True
 
@@ -2218,23 +2277,47 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
         search_q = str(body.get("search") or "").strip().lower()
 
         accounts = parse_accounts_file(srv.ACCOUNTS_FILE) if srv.ACCOUNTS_FILE.exists() else []
+        adapters = srv.list_community_adapters()
+        adapter_names = {str(ad.get("name") or "").lower() for ad in adapters if ad.get("name")}
+        meta_map = _load_accounts_meta(srv)
+        adapter_hints = _build_adapter_hints(srv, adapters)
+        pf_canon = _canonicalize_site_name(proj_filter, adapter_names) if (proj_filter and proj_filter != "all") else ""
         filtered: List[Dict[str, Any]] = []
         for acc in accounts:
             em = str(acc.get("email") or "").strip()
-            pw = str(acc.get("password") or "").strip()
             un = str(acc.get("username") or "").strip()
             ak = str(acc.get("api_key") or "").strip()
-            site = str(acc.get("site") or "").strip().lower()
+            inferred_site, inferred_created = _infer_project_and_time(
+                acc, adapters, meta_map=meta_map, adapter_hints=adapter_hints,
+            )
+            created_at = str(inferred_created or acc.get("created_at") or "").strip()
+            site_raw = str(inferred_site or acc.get("site") or "").strip()
+            site_low = site_raw.lower()
             if proj_filter and proj_filter != "all":
-                if site and site != proj_filter and site.replace("-", "_") != proj_filter.replace("-", "_"):
-                    continue
+                if proj_filter == "未归属":
+                    if site_raw and site_raw != "未归属":
+                        continue
+                else:
+                    if not site_low or site_raw == "未归属":
+                        continue
+                    site_norm = site_low.replace("-", "_")
+                    if (
+                        site_low != proj_filter
+                        and site_norm != proj_filter.replace("-", "_")
+                        and (not pf_canon or site_norm != pf_canon.replace("-", "_"))
+                    ):
+                        continue
             if key_filter == "with_key" and not ak:
                 continue
             if key_filter == "without_key" and ak:
                 continue
-            if search_q and search_q not in f"{em} {un} {ak} {site}".lower():
+            if search_q and search_q not in f"{em} {un} {ak} {site_raw} {created_at}".lower():
                 continue
-            filtered.append(acc)
+            acc_out = dict(acc)
+            acc_out["site"] = "" if site_raw == "未归属" else site_raw
+            if created_at:
+                acc_out["created_at"] = created_at
+            filtered.append(acc_out)
 
         if fmt == "txt":
             content = "\n".join(
@@ -2324,13 +2407,33 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
         proj_filter = str(body.get("project") or "").strip().lower()
         exclude_invalid = bool(body.get("exclude_invalid", True))
         _BAD_PLACEHOLDERS = frozenset({"ok", "active", "none", "null", "n/a", "demo", "test", "pending", "registered"})
-        accounts = parse_accounts_file(srv.ACCOUNTS_FILE)
+        accounts = parse_accounts_file(srv.ACCOUNTS_FILE) if srv.ACCOUNTS_FILE.exists() else []
+        adapters = srv.list_community_adapters()
+        adapter_names = {str(ad.get("name") or "").lower() for ad in adapters if ad.get("name")}
+        meta_map = _load_accounts_meta(srv)
+        adapter_hints = _build_adapter_hints(srv, adapters)
+        pf_canon = _canonicalize_site_name(proj_filter, adapter_names) if (proj_filter and proj_filter != "all") else ""
         keys: List[str] = []
         for a in accounts:
-            site = str(a.get("site") or "").strip().lower()
+            inferred_site, _ = _infer_project_and_time(
+                a, adapters, meta_map=meta_map, adapter_hints=adapter_hints,
+            )
+            site_raw = str(inferred_site or a.get("site") or "").strip()
+            site_low = site_raw.lower()
             if proj_filter and proj_filter != "all":
-                if site and site != proj_filter and site.replace("-", "_") != proj_filter.replace("-", "_"):
-                    continue
+                if proj_filter == "未归属":
+                    if site_raw and site_raw != "未归属":
+                        continue
+                else:
+                    if not site_low or site_raw == "未归属":
+                        continue
+                    site_norm = site_low.replace("-", "_")
+                    if (
+                        site_low != proj_filter
+                        and site_norm != proj_filter.replace("-", "_")
+                        and (not pf_canon or site_norm != pf_canon.replace("-", "_"))
+                    ):
+                        continue
             ak = str(a.get("api_key") or "").strip()
             if not ak:
                 continue
@@ -2509,6 +2612,16 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
             handler._send_json({"ok": False, "error": str(e)}, status=500)
         return True
 
+    m_ag_btw_stop = re.fullmatch(r"/api/agent/sessions/([A-Za-z0-9_-]+)/side-question/stop", path)
+    if m_ag_btw_stop:
+        sid = m_ag_btw_stop.group(1)
+        sess = srv.agent_manager.get_session(sid)
+        if not sess:
+            handler._send_json({"ok": False, "error": "Agent session not found"}, status=404)
+            return True
+        handler._send_json(srv.agent_manager.stop_side_question(sid))
+        return True
+
     m_ag_btw = re.fullmatch(r"/api/agent/sessions/([A-Za-z0-9_-]+)/side-question/stream", path)
     if m_ag_btw:
         sid = m_ag_btw.group(1)
@@ -2523,6 +2636,14 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
 
         prof_id = str(body.get("llm_profile_id") or body.get("profile_id") or "").strip()
         mod_ov = str(body.get("llm_model") or "").strip()
+        effort_ov = str(body.get("llm_reasoning_effort") or body.get("reasoning_effort") or "").strip()
+        raw_ms = body.get("max_steps")
+        max_steps_ov: Optional[int] = None
+        if raw_ms is not None and raw_ms != "":
+            try:
+                max_steps_ov = max(0, min(1000, int(raw_ms)))
+            except (TypeError, ValueError):
+                max_steps_ov = None
 
         handler.send_response(200)
         handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -2532,36 +2653,87 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
         handler.end_headers()
 
         stop_ev = threading.Event()
+        ev_q: queue.Queue[Optional[Dict[str, Any]]] = queue.Queue(maxsize=1024)
 
-        def _write_sse(ev: Dict[str, Any]) -> None:
+        def _enqueue(ev: Optional[Dict[str, Any]]) -> None:
+            for _ in range(4):
+                try:
+                    ev_q.put_nowait(ev)
+                    return
+                except queue.Full:
+                    try:
+                        ev_q.get_nowait()
+                    except queue.Empty:
+                        pass
+
+        def _worker() -> None:
             try:
-                handler.wfile.write(f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8"))
-                handler.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                stop_ev.set()
+                srv.agent_manager.stream_side_question(
+                    sid,
+                    question,
+                    llm_profile_id=prof_id,
+                    llm_model=mod_ov,
+                    llm_reasoning_effort=effort_ov,
+                    max_steps=max_steps_ov,
+                    on_event=_enqueue,
+                    stop_event=stop_ev,
+                )
+            except Exception as e:
+                _enqueue({"type": "error", "ok": False, "error": str(e)})
+            finally:
+                _enqueue(None)
 
+        worker = threading.Thread(target=_worker, name=f"btw-stream-{sid}", daemon=True)
+        worker.start()
+
+        heartbeat_s = max(0.01, float(_SIDE_QUESTION_HEARTBEAT_S))
         try:
-            srv.agent_manager.stream_side_question(
-                sid,
-                question,
-                llm_profile_id=prof_id,
-                llm_model=mod_ov,
-                on_event=_write_sse,
-                stop_event=stop_ev,
-            )
-        except Exception as e:
-            _write_sse({"type": "error", "ok": False, "error": str(e)})
+            while True:
+                try:
+                    ev = ev_q.get(timeout=heartbeat_s)
+                except queue.Empty:
+                    if not worker.is_alive():
+                        if not ev_q.empty():
+                            continue
+                        break
+                    try:
+                        handler.wfile.write(b": ping\n\n")
+                        handler.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        stop_ev.set()
+                        break
+                    continue
+                if ev is None:
+                    break
+                try:
+                    handler.wfile.write(f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8"))
+                    handler.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    stop_ev.set()
+                    break
+        finally:
+            stop_ev.set()
+            worker.join(timeout=2.0)
         return True
 
     m_ag_btw_sync = re.fullmatch(r"/api/agent/sessions/([A-Za-z0-9_-]+)/side-question", path)
     if m_ag_btw_sync:
         sid = m_ag_btw_sync.group(1)
+        raw_ms = body.get("max_steps")
+        max_steps_ov_sync: int = 24
+        if raw_ms is not None and raw_ms != "" and not isinstance(raw_ms, bool):
+            try:
+                max_steps_ov_sync = max(0, min(1000, int(raw_ms)))
+            except (TypeError, ValueError):
+                max_steps_ov_sync = 24
         try:
             res = srv.agent_manager.ask_side_question(
                 sid,
                 str(body.get("question") or ""),
                 llm_profile_id=str(body.get("llm_profile_id") or body.get("profile_id") or ""),
                 llm_model=str(body.get("llm_model") or ""),
+                llm_reasoning_effort=str(body.get("llm_reasoning_effort") or body.get("reasoning_effort") or ""),
+                max_steps=max_steps_ov_sync,
             )
             handler._send_json(res)
         except KeyError as e:
@@ -2572,18 +2744,26 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
 
     m_ag_up = re.fullmatch(r"/api/agent/sessions/([A-Za-z0-9_-]+)/upload", path)
     if m_ag_up:
-        import base64
-
         sid = m_ag_up.group(1)
         sess = srv.agent_manager.get_session(sid)
         if not sess:
             handler._send_json({"ok": False, "error": "Agent session not found"}, status=404)
             return True
-        raw_name = Path(str(body.get("filename") or body.get("name") or "upload.bin")).name
-        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).strip("._") or "upload.bin"
-        b64 = str(body.get("content_b64") or body.get("content_base64") or "")
+        raw_name = Path(str(body.get("filename") or body.get("name") or "upload.txt")).name
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).strip("._") or "upload.txt"
+        ext = Path(safe_name).suffix.lower()
+        if not ext or ext not in _SAFE_UPLOAD_EXTS:
+            handler._send_json({"ok": False, "error": f"不支持的附件扩展名: {ext or '(无)'}"}, status=400)
+            return True
+        b64 = str(body.get("content_b64") or body.get("content_base64") or "").strip()
+        if b64.startswith("data:") and ";base64," in b64:
+            b64 = b64.split(";base64,", 1)[1]
+        b64 = re.sub(r"\s+", "", b64)
+        if not b64:
+            handler._send_json({"ok": False, "error": "附件内容不能为空"}, status=400)
+            return True
         try:
-            data = base64.b64decode(b64, validate=False)
+            data = base64.b64decode(b64, validate=True)
         except Exception as e:
             handler._send_json({"ok": False, "error": f"附件编码非法: {e}"}, status=400)
             return True
@@ -2624,6 +2804,7 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
                 keep_recent_tokens=keep_tok,
                 llm_profile_id=str(body.get("llm_profile_id") or body.get("profile_id") or ""),
                 llm_model=str(body.get("llm_model") or ""),
+                force=bool(body.get("force", True)),
             )
             if isinstance(res.get("session"), dict):
                 res["session"] = enrich_agent_detail(res["session"])
