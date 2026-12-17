@@ -16,8 +16,11 @@
 
 from __future__ import annotations
 
+import math
 import time
 from typing import Any
+
+from core.net_guard import PrivateAddressBlockedError, validate_public_http_url
 
 _LAUNCH_ARGS = ["--disable-blink-features=AutomationControlled"]
 
@@ -85,7 +88,12 @@ def _launch_browser(headless: bool):
     browser = None
     for kwargs in ({"channel": "chrome"}, {}, {"channel": "msedge"}):
         try:
-            browser = pw.chromium.launch(headless=headless, args=_LAUNCH_ARGS, **kwargs)
+            browser = pw.chromium.launch(
+                headless=headless,
+                args=_LAUNCH_ARGS,
+                ignore_default_args=["--enable-automation"],
+                **kwargs,
+            )
             break
         except Exception:
             continue
@@ -108,11 +116,93 @@ def _close_browser(pw, browser) -> None:
         pass
 
 
+def _extract_proxy_server(proxy: dict | str | None) -> str:
+    if isinstance(proxy, dict):
+        return str(proxy.get("server") or "").strip()
+    if isinstance(proxy, str):
+        return proxy.strip()
+    return ""
+
+
+def _clamp_finite_float(value: Any, default: float, lo: float, hi: float) -> float:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(num):
+        return default
+    return max(lo, min(num, hi))
+
+
+def _attach_context_ssrf_guard(context: Any, *, resolve_dns: bool = True) -> None:
+    """挂载与 core/runner.py 同口径的浏览器路由级 HTTP/WebSocket SSRF 拦截器。"""
+    route_fn = getattr(context, "route", None)
+    if not callable(route_fn):
+        return
+
+    def _http_guard(route) -> None:
+        req = getattr(route, "request", None)
+        req_url = str(getattr(req, "url", "") or "").strip()
+        low = req_url.lower()
+        if low.startswith(("data:", "about:", "blob:")):
+            route.continue_()
+            return
+        try:
+            validate_public_http_url(req_url, resolve_dns=resolve_dns)
+        except Exception:
+            try:
+                route.abort("blockedbyclient")
+            except Exception:
+                pass
+            return
+        route.continue_()
+
+    try:
+        route_fn("**/*", _http_guard)
+    except Exception:
+        pass
+
+    ws_route_fn = getattr(context, "route_web_socket", None)
+    if callable(ws_route_fn):
+        def _ws_guard(ws_route) -> None:
+            ws_url = str(getattr(ws_route, "url", "") or "").strip()
+            check_url = ws_url
+            low_ws = check_url.lower()
+            if low_ws.startswith("ws://"):
+                check_url = "http://" + check_url[5:]
+            elif low_ws.startswith("wss://"):
+                check_url = "https://" + check_url[6:]
+            try:
+                validate_public_http_url(check_url, resolve_dns=resolve_dns)
+            except Exception:
+                try:
+                    ws_route.close(code=1008, reason="Blocked by SSRF guard")
+                except Exception:
+                    pass
+                return
+            ws_route.connect_to_server()
+
+        try:
+            ws_route_fn("**/*", _ws_guard)
+        except Exception:
+            pass
+
+
 def _new_page(browser, proxy: dict | None):
     kwargs: dict[str, Any] = {}
     if proxy:
         kwargs["proxy"] = proxy
     context = browser.new_context(**kwargs)
+    try:
+        from core.stealth import apply_stealth_to_context
+
+        apply_stealth_to_context(context)
+    except Exception:
+        pass
+    proxy_url = _extract_proxy_server(proxy)
+    _attach_context_ssrf_guard(context, resolve_dns=(not bool(proxy_url)))
     return context, context.new_page()
 
 
@@ -136,32 +226,63 @@ def detect_captcha_widget(
     settle_s: float = 12.0,
 ) -> dict[str, Any]:
     """检查目标页是否存在可取票的人机盾；SPA 会轮询等 hydrate。"""
-    budget = max(10, min(int(timeout_s), 120))
+    budget = _clamp_finite_float(timeout_s, 30.0, 10.0, 120.0)
+    settle_raw = _clamp_finite_float(settle_s, 12.0, 0.0, 60.0)
+    t0 = time.time()
+    global_deadline = t0 + budget
     out: dict[str, Any] = {
         "ok": False, "url": url, "final_url": "", "title": "",
         "markers": {}, "sitekey": "", "recommendation": "none", "reason": "",
     }
+    proxy_url = _extract_proxy_server(proxy)
+    try:
+        clean_url = validate_public_http_url(url, resolve_dns=(not bool(proxy_url)))
+    except (PrivateAddressBlockedError, ValueError) as exc:
+        err_msg = f"URL 安全校验拦截: {exc}"
+        out["error"] = err_msg
+        out["reason"] = err_msg
+        return out
+
     pw = browser = None
     try:
         pw, browser = _launch_browser(headless)
         _context, page = _new_page(browser, proxy)
         try:
-            page.goto(url, wait_until="domcontentloaded", timeout=budget * 1000)
-        except Exception:
-            pass
+            page.goto(clean_url, wait_until="domcontentloaded", timeout=int(budget * 1000))
+        except Exception as exc:
+            err_msg = f"页面导航失败: {str(exc)[:180]}"
+            out["ok"] = False
+            out["error"] = err_msg
+            out["reason"] = err_msg
+            return out
 
         markers: dict[str, Any] = {}
-        deadline = time.time() + min(float(settle_s), max(3.0, budget / 2.0))
+        after_goto = time.time()
+        settle_budget = min(settle_raw, max(3.0, budget / 2.0))
+        deadline = min(global_deadline, after_goto + settle_budget)
+        form_grace_s = min(3.0, max(0.0, deadline - after_goto))
+        form_seen_at: float | None = None
+        form_polls = 0
         while True:
             try:
                 raw = page.evaluate(_DETECT_JS)
                 markers = raw if isinstance(raw, dict) else {}
             except Exception:
                 markers = {}
-            hit = any(bool(markers.get(k)) for k in ("turnstile", "hcaptcha", "recaptcha", "cf_challenge", "has_form"))
-            if hit or time.time() >= deadline:
+            shield_hit = any(bool(markers.get(k)) for k in ("turnstile", "hcaptcha", "recaptcha", "cf_challenge"))
+            now = time.time()
+            if shield_hit or now >= deadline:
                 break
-            time.sleep(1.0)
+            if markers.get("has_form"):
+                form_polls += 1
+                if form_seen_at is None:
+                    form_seen_at = now
+                elif form_polls >= 4 or (now - form_seen_at) >= form_grace_s:
+                    break
+            rem = deadline - now
+            if rem <= 0:
+                break
+            time.sleep(min(1.0, rem))
         if not markers:
             try:
                 html = (page.content() or "").lower()
@@ -196,7 +317,9 @@ def detect_captcha_widget(
         )
         return out
     except Exception as exc:
-        out["reason"] = f"探测异常: {str(exc)[:140]}"
+        err_msg = f"探测异常: {str(exc)[:140]}"
+        out["error"] = err_msg
+        out["reason"] = err_msg
         return out
     finally:
         _close_browser(pw, browser)
@@ -211,24 +334,40 @@ def grab_ticket(
     poll_s: float = 1.0,
 ) -> dict[str, Any]:
     """真机过盾取票：返回 token / cf_clearance / cookies / ua（拿不到就 ok=false）。"""
-    budget = max(10, min(int(timeout_s), 300))
+    budget = _clamp_finite_float(timeout_s, 60.0, 10.0, 300.0)
+    poll_step = _clamp_finite_float(poll_s, 1.0, 0.2, 10.0)
     t0 = time.time()
     out: dict[str, Any] = {
         "ok": False, "kind": "", "token": "", "cookies": {},
         "cf_clearance": "", "ua": "", "url": url, "elapsed_s": 0.0,
     }
+    proxy_url = _extract_proxy_server(proxy)
+    try:
+        clean_url = validate_public_http_url(url, resolve_dns=(not bool(proxy_url)))
+    except (PrivateAddressBlockedError, ValueError) as exc:
+        out["error"] = f"URL 安全校验拦截: {exc}"
+        return out
+
     pw = browser = None
     try:
         pw, browser = _launch_browser(headless)
         context, page = _new_page(browser, proxy)
         try:
-            page.goto(url, wait_until="domcontentloaded", timeout=budget * 1000)
-        except Exception:
-            pass
+            page.goto(clean_url, wait_until="domcontentloaded", timeout=int(budget * 1000))
+        except Exception as exc:
+            out["ok"] = False
+            out["elapsed_s"] = round(max(0.0, time.time() - t0), 1)
+            out["error"] = f"页面导航失败: {str(exc)[:180]}"
+            return out
 
         token = ""
         kind = ""
-        while time.time() - t0 < budget:
+        cookies: dict[str, str] = {}
+        clearance = ""
+        while True:
+            now = time.time()
+            if now - t0 >= budget:
+                break
             try:
                 got = page.evaluate(_TOKEN_JS)
             except Exception:
@@ -237,17 +376,30 @@ def grab_ticket(
                 kind = str(got.get("type") or "cf")
                 token = str(got.get("token") or "")
                 break
-            time.sleep(max(0.2, float(poll_s)))
+            try:
+                cookies = {c["name"]: c["value"] for c in (context.cookies() or []) if isinstance(c, dict) and "name" in c}
+            except Exception:
+                cookies = {}
+            clearance = str(cookies.get("cf_clearance") or "")
+            if clearance:
+                kind = "cf_clearance"
+                break
+            rem = (t0 + budget) - now
+            if rem <= 0:
+                break
+            time.sleep(min(poll_step, rem))
 
         try:
-            cookies = {c["name"]: c["value"] for c in context.cookies()}
+            final_cookies = {c["name"]: c["value"] for c in (context.cookies() or []) if isinstance(c, dict) and "name" in c}
+            if final_cookies:
+                cookies = final_cookies
         except Exception:
-            cookies = {}
+            pass
         try:
             ua = str(page.evaluate("navigator.userAgent") or "")
         except Exception:
             ua = ""
-        clearance = str(cookies.get("cf_clearance") or "")
+        clearance = str(cookies.get("cf_clearance") or clearance or "")
         out.update(
             {
                 "ok": bool(token or clearance),

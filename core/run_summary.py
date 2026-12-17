@@ -26,7 +26,7 @@ def _pct(vals: list[float], q: float) -> float | None:
 
 
 def summarize(output_dir: str | Path, *, site: str = "", since_ts: str = "") -> dict[str, Any]:
-    """汇总 metrics.jsonl（可按站点与时间前缀过滤）→ 成号率 / 耗时 / wait_mail / 失败分布。"""
+    """汇总 metrics.jsonl（可按站点与起始 ISO 时间戳过滤）→ 成号率 / 耗时 / wait_mail / 失败分布。"""
     path = Path(str(output_dir or "results")) / "metrics.jsonl"
     rows: list[dict[str, Any]] = []
     try:
@@ -47,7 +47,8 @@ def summarize(output_dir: str | Path, *, site: str = "", since_ts: str = "") -> 
     if site:
         rows = [r for r in rows if str(r.get("site") or "") == site]
     if since_ts:
-        rows = [r for r in rows if str(r.get("ts") or "").startswith(since_ts)]
+        cutoff = str(since_ts).strip()
+        rows = [r for r in rows if (ts := str(r.get("ts") or "").strip()) and ts >= cutoff]
 
     total = len(rows)
     ok_rows = [r for r in rows if r.get("ok")]
@@ -123,10 +124,14 @@ def record(
     """汇总 + 追加 `results/batch_summary.jsonl`（失败不阻断）。"""
     s = summarize(output_dir, site=site, since_ts=since_ts)
     try:
+        from core.locks import interprocess_file_lock
+
         p = Path(str(output_dir or "results")) / "batch_summary.jsonl"
         p.parent.mkdir(parents=True, exist_ok=True)
-        with open(p, "a", encoding="utf-8") as f:
-            f.write(json.dumps(s, ensure_ascii=False) + "\n")
+        with interprocess_file_lock(p):
+            with open(p, "a", encoding="utf-8") as f:
+                f.write(json.dumps(s, ensure_ascii=False) + "\n")
+                f.flush()
     except Exception:
         pass
     if callable(log):

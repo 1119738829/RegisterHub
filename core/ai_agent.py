@@ -10,7 +10,7 @@ Strictly single-thread safe for Community Edition:
   - Step-level adapter checkpoints with one-click restore, persistent Guard Rules
     with human-in-the-loop approval gates, follow-up queue, `/goal` mode, and
     streaming `/btw` side questions.
-  - Exposes 16 pure-Community tools via Function Calling (zero private leaks).
+  - Exposes 23 pure-Community tools via Function Calling (zero private leaks).
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ import inspect
 import hashlib
 import json
 import keyword
+import math
 import os
 import queue
 import re
@@ -191,6 +192,13 @@ TOOL_META: Dict[str, Dict[str, str]] = {
     "manage_builtin_mail": {"label": "管理内置邮箱池", "risk": "write", "category": "infra"},
     "manage_builtin_proxies": {"label": "管理内置代理池", "risk": "write", "category": "infra"},
     "verify_accounts": {"label": "核验账号台账与 Key", "risk": "read", "category": "assets"},
+    "detect_captcha_widget": {"label": "探测人机盾与取票可行性", "risk": "read", "category": "recon"},
+    "grab_captcha_ticket": {"label": "真机过盾取票", "risk": "exec", "category": "execution"},
+    "write_core_file": {"label": "受控写入工程源码", "risk": "write", "category": "dev"},
+    "patch_core_file": {"label": "定点补丁修改源码", "risk": "write", "category": "dev"},
+    "append_ledger": {"label": "追加写入结果台账", "risk": "write", "category": "assets"},
+    "read_session_transcript": {"label": "直读历史会话记录", "risk": "read", "category": "session"},
+    "run_dev_command": {"label": "执行白名单开发命令", "risk": "write", "category": "dev"},
 }
 
 TOOL_SCHEMAS: List[Dict[str, Any]] = [
@@ -450,6 +458,41 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "detect_captcha_widget",
+            "description": "使用真机浏览器探测目标注册页是否存在可取票的人机盾（Turnstile / hCaptcha / reCAPTCHA / Cloudflare 5秒盾），带 SPA 沉降轮询，返回 recommendation（ticket / request-fingerprint / none）、markers 与 sitekey。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "以 http:// 或 https:// 开头的公网目标页面 URL"},
+                    "proxy": {"type": "string", "description": "可选代理 URL（留空复用 config.json 代理）"},
+                    "timeout_s": {"type": "integer", "description": "探测超时秒数（10~120，默认 30）"},
+                    "headless": {"type": "boolean", "description": "是否无头模式（默认 true）"},
+                    "settle_s": {"type": "number", "description": "SPA 沉降轮询秒数（默认 12）"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "grab_captcha_ticket",
+            "description": "使用真机浏览器过盾提取 Turnstile/hCaptcha/reCAPTCHA token 或 cf_clearance、cookies 与 User-Agent，供后续纯协议同出口提交复用（拿不到即 fail-closed 返回 ok=false）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "以 http:// 或 https:// 开头的公网目标页面 URL"},
+                    "proxy": {"type": "string", "description": "可选代理 URL（留空复用 config.json 代理；票绑出口 IP，提交时须一致）"},
+                    "timeout_s": {"type": "integer", "description": "取票超时秒数（10~300，默认 60）"},
+                    "headless": {"type": "boolean", "description": "是否无头模式（默认 false，有头真机过盾更稳）"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "update_plan",
             "description": "更新界面右侧/左侧实时展示的执行计划清单。",
             "parameters": {
@@ -528,14 +571,97 @@ def _kill_process_tree(pid: Optional[int], proc: Optional[subprocess.Popen[str]]
                 pass
 
 
-def _read_proxy_from_config() -> str:
+def _read_proxy_policy_from_config() -> Dict[str, Any]:
+    """Read effective proxy mode, residential_only flag, legacy browser.proxy, and builtin DB path from config.json."""
+    mode = "direct"
+    residential_only = False
+    browser_proxy = ""
+    db_path = RESULTS_DIR / "builtin_proxies.db"
     try:
         if CONFIG_FILE.exists():
             raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
-                return str((raw.get("browser") or {}).get("proxy") or "").strip()
+                browser_cfg = raw.get("browser") if isinstance(raw.get("browser"), dict) else {}
+                proxy_cfg = raw.get("proxy") if isinstance(raw.get("proxy"), dict) else {}
+                residential_only = bool(proxy_cfg.get("residential_only", False))
+                browser_proxy = str(browser_cfg.get("proxy") or "").strip()
+                raw_mode = str(proxy_cfg.get("mode") or browser_cfg.get("proxy_mode") or "").strip().lower()
+                if raw_mode in ("direct", "proxy", "builtin"):
+                    mode = raw_mode
+                elif residential_only:
+                    mode = "builtin"
+                else:
+                    mode = "proxy" if browser_proxy else "direct"
+                out_dir_raw = str(raw.get("output_dir") or "").strip()
+                if out_dir_raw:
+                    cand = Path(out_dir_raw)
+                    if not cand.is_absolute():
+                        cand = (CONFIG_FILE.parent / cand).resolve()
+                    db_path = cand / "builtin_proxies.db"
     except Exception:
         pass
+    return {
+        "mode": mode,
+        "residential_only": residential_only,
+        "browser_proxy": browser_proxy,
+        "db_path": db_path,
+    }
+
+
+def _pick_builtin_proxy_entry(
+    db_path: Path,
+    *,
+    residential_only: bool = False,
+    browser_only: bool = True,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Pick an executable proxy entry from BuiltinProxyStore; fail-closed when residential_only=True."""
+    from core.runner import ResidentialProxyUnavailableError, _select_runtime_entries
+
+    if not db_path.is_file():
+        if residential_only:
+            return None, f"residential_only=true 但内置代理池数据库不存在（{db_path}）；拒绝降级直连"
+        return None, None
+    try:
+        from core.proxy_builtin import get_builtin_proxy_store
+
+        store = get_builtin_proxy_store(db_path)
+        entries = store.list_runtime_entries(browser_only=browser_only, auto_replenish=True)
+        entries = _select_runtime_entries(entries, residential_only=residential_only)
+        if entries:
+            picked = entries[0]
+            if picked.get("kind") == "residential_gateway":
+                fresh = store.materialize_gateway_by_id(int(picked["id"]))
+                if fresh:
+                    picked = fresh
+            return picked, None
+        if residential_only:
+            return None, "residential_only=true 但未获取到可用的住宅代理配置；拒绝降级直连"
+        return None, None
+    except ResidentialProxyUnavailableError as exc:
+        return None, str(exc)
+    except Exception as exc:
+        if residential_only:
+            return None, f"residential_only=true 且内置代理池解析失败（{exc}）；拒绝降级直连或机房代理"
+        return None, None
+
+
+def _read_proxy_from_config() -> str:
+    pol = _read_proxy_policy_from_config()
+    mode = pol["mode"]
+    residential_only = bool(pol["residential_only"])
+    if mode == "direct":
+        return ""
+    if mode == "builtin":
+        picked, _err = _pick_builtin_proxy_entry(
+            pol["db_path"],
+            residential_only=residential_only,
+            browser_only=True,
+        )
+        if isinstance(picked, dict) and picked.get("proxy_url"):
+            return str(picked["proxy_url"]).strip()
+        return ""
+    if mode == "proxy":
+        return str(pol["browser_proxy"] or "").strip()
     return ""
 
 
@@ -737,6 +863,145 @@ def tool_probe_url(url: str) -> Dict[str, Any]:
         "server": resp_headers.get("server", ""),
         "warning": fetch_error,
     }
+
+
+def _safe_int_bound(val: Any, default: int, lo: int, hi: int) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(f):
+        return default
+    return max(lo, min(hi, int(f)))
+
+
+def _safe_float_bound(val: Any, default: float, lo: float, hi: float) -> float:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(f):
+        return default
+    return max(lo, min(hi, f))
+
+
+def _resolve_ticket_url_and_proxy(url: str, proxy: str = "") -> Tuple[Optional[str], Optional[Dict[str, str]], Optional[str]]:
+    """SSRF-guard URL and resolve explicit or configured proxy (honoring builtin & residential_only)."""
+    from core.net_guard import PrivateAddressBlockedError, validate_proxy_url, validate_public_http_url
+    from core.secrets import proxy_url_to_playwright_dict
+
+    target = str(url or "").strip()
+    if not target.startswith(("http://", "https://")):
+        return None, None, "URL 必须以 http:// 或 https:// 开头"
+    try:
+        clean_target = validate_public_http_url(target, resolve_dns=False)
+    except (PrivateAddressBlockedError, ValueError) as exc:
+        return None, None, str(exc)
+
+    pw_proxy: Optional[Dict[str, str]] = None
+    explicit_px = str(proxy or "").strip()
+    if explicit_px:
+        try:
+            valid_px = validate_proxy_url(explicit_px)
+            pw_proxy = proxy_url_to_playwright_dict(valid_px)
+        except ValueError as exc:
+            return None, None, f"代理地址非法: {exc}"
+    else:
+        pol = _read_proxy_policy_from_config()
+        mode = pol["mode"]
+        residential_only = bool(pol["residential_only"])
+        if mode == "builtin":
+            picked, err = _pick_builtin_proxy_entry(
+                pol["db_path"],
+                residential_only=residential_only,
+                browser_only=True,
+            )
+            if err:
+                return None, None, err
+            if isinstance(picked, dict):
+                cand_pw = picked.get("playwright_proxy")
+                if isinstance(cand_pw, dict) and cand_pw.get("server"):
+                    pw_proxy = dict(cand_pw)
+                elif picked.get("proxy_url"):
+                    try:
+                        valid_px = validate_proxy_url(str(picked["proxy_url"]))
+                        pw_proxy = proxy_url_to_playwright_dict(valid_px)
+                    except ValueError as exc:
+                        if residential_only:
+                            return None, None, f"内置住宅代理地址非法: {exc}"
+            if residential_only and not pw_proxy:
+                return None, None, "residential_only=true 但未获取到可用的住宅代理配置；拒绝降级直连"
+        elif residential_only:
+            return (
+                None,
+                None,
+                f"residential_only=true 要求使用内置代理池（proxy.mode='builtin'），当前模式为 {mode!r}；拒绝降级直连",
+            )
+        elif mode == "proxy":
+            raw_px = str(pol["browser_proxy"] or "").strip()
+            if raw_px:
+                try:
+                    valid_px = validate_proxy_url(raw_px)
+                    pw_proxy = proxy_url_to_playwright_dict(valid_px)
+                except ValueError as exc:
+                    return None, None, f"代理地址非法: {exc}"
+        # mode == "direct": keep pw_proxy=None without misreading stale browser.proxy
+
+    if pw_proxy is None:
+        try:
+            clean_target = validate_public_http_url(target, resolve_dns=True)
+        except (PrivateAddressBlockedError, ValueError) as exc:
+            return None, None, str(exc)
+
+    return clean_target, pw_proxy, None
+
+
+def tool_detect_captcha_widget(
+    url: str,
+    *,
+    proxy: str = "",
+    timeout_s: int = 30,
+    headless: bool = True,
+    settle_s: float = 12.0,
+) -> Dict[str, Any]:
+    """Tool: Detect interactive captcha/CF shield on a public URL with SSRF guard."""
+    clean_target, pw_proxy, err = _resolve_ticket_url_and_proxy(url, proxy=proxy)
+    if err or not clean_target:
+        return {"ok": False, "url": str(url or "").strip(), "error": err or "非法 URL"}
+    from core.ticket import detect_captcha_widget
+
+    return detect_captcha_widget(
+        clean_target,
+        proxy=pw_proxy,
+        timeout_s=_safe_int_bound(timeout_s, 30, 10, 120),
+        headless=bool(headless),
+        settle_s=_safe_float_bound(settle_s, 12.0, 0.0, 60.0),
+    )
+
+
+def tool_grab_captcha_ticket(
+    url: str,
+    *,
+    proxy: str = "",
+    timeout_s: int = 60,
+    headless: bool = False,
+) -> Dict[str, Any]:
+    """Tool: Grab captcha token / cf_clearance / cookies / UA via real browser (SSRF guarded)."""
+    clean_target, pw_proxy, err = _resolve_ticket_url_and_proxy(url, proxy=proxy)
+    if err or not clean_target:
+        return {"ok": False, "url": str(url or "").strip(), "error": err or "非法 URL"}
+    from core.ticket import grab_ticket
+
+    return grab_ticket(
+        clean_target,
+        proxy=pw_proxy,
+        timeout_s=_safe_int_bound(timeout_s, 60, 10, 300),
+        headless=bool(headless),
+    )
 
 
 def _inspect_adapter_ast(py_file: Path) -> Tuple[List[str], str, int]:
@@ -3133,17 +3398,27 @@ def _get_failure_guard():
 
 
 def _code_salt(name: str, args: Dict[str, Any]) -> str:
-    """把适配器源码 sha 混进熔断键：改完脚本重跑同参数不能被误熔断。"""
+    """把适配器源码与 config.json 的 sha 混进熔断键：改完脚本或配置重跑同参数不能被误熔断。"""
+    parts: List[str] = []
     raw = str((args or {}).get("name") or (args or {}).get("adapter") or "").strip()
-    if not raw:
-        return ""
+    if raw:
+        clean = raw[:-3] if raw.lower().endswith(".py") else raw
+        for cand in (clean, clean.lower().replace("-", "_")):
+            if not cand or "/" in cand or "\\" in cand or ".." in cand:
+                continue
+            try:
+                p = SITES_DIR / f"{cand}.py"
+                if p.is_file():
+                    parts.append("code:" + hashlib.sha256(p.read_bytes()).hexdigest()[:16])
+                    break
+            except OSError:
+                pass
     try:
-        p = SITES_DIR / f"{raw}.py"
-        if p.is_file():
-            return "code:" + hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+        if CONFIG_FILE.is_file():
+            parts.append("cfg:" + hashlib.sha256(CONFIG_FILE.read_bytes()).hexdigest()[:16])
     except OSError:
-        return ""
-    return ""
+        pass
+    return "|".join(parts)
 
 
 def _execute_tool_call_guarded(
@@ -3278,6 +3553,21 @@ def _execute_tool_call(
             base_url=str(args.get("base_url") or ""),
             limit=int(args.get("limit") or 10),
         )
+    if name == "detect_captcha_widget":
+        return tool_detect_captcha_widget(
+            str(args.get("url") or ""),
+            proxy=str(args.get("proxy") or ""),
+            timeout_s=_safe_int_bound(args.get("timeout_s"), 30, 10, 120),
+            headless=bool(args.get("headless", True)),
+            settle_s=_safe_float_bound(args.get("settle_s"), 12.0, 0.0, 60.0),
+        )
+    if name == "grab_captcha_ticket":
+        return tool_grab_captcha_ticket(
+            str(args.get("url") or ""),
+            proxy=str(args.get("proxy") or ""),
+            timeout_s=_safe_int_bound(args.get("timeout_s"), 60, 10, 300),
+            headless=bool(args.get("headless", False)),
+        )
     if name == "update_plan":
         steps = _normalize_plan_steps(args.get("steps"))
         plan_steps = [
@@ -3302,7 +3592,7 @@ def _compact_tool_result_for_ui(result: Dict[str, Any]) -> Dict[str, Any]:
     if len(raw) <= 6000:
         return result
     compact = dict(result)
-    for k in ("code", "output_tail", "content", "skeleton", "diff"):
+    for k in ("code", "output_tail", "content", "skeleton", "diff", "result", "error"):
         if isinstance(compact.get(k), str) and len(compact[k]) > 2500:
             compact[k] = compact[k][:2500] + "\n... [truncated]"
     return compact
@@ -3338,6 +3628,36 @@ def _default_guard_rules() -> List[Dict[str, Any]]:
             "priority": 30,
             "enabled": False,
         },
+        {
+            "id": "rule_confirm_dev_command",
+            "name": "执行开发命令前人工审批",
+            "description": "默认开启：Agent 调用 run_dev_command 执行本地命令前须经人工确认。",
+            "tool": "run_dev_command",
+            "pattern": r".*",
+            "policy": "ask",
+            "priority": 80,
+            "enabled": True,
+        },
+        {
+            "id": "rule_confirm_core_write",
+            "name": "改写工程源码前人工审批",
+            "description": "默认开启：Agent 调用 write_core_file 写入核心代码前须经人工确认。",
+            "tool": "write_core_file",
+            "pattern": r".*",
+            "policy": "ask",
+            "priority": 75,
+            "enabled": True,
+        },
+        {
+            "id": "rule_confirm_core_patch",
+            "name": "补丁修改工程源码前人工审批",
+            "description": "默认开启：Agent 调用 patch_core_file 修补核心代码前须经人工确认。",
+            "tool": "patch_core_file",
+            "pattern": r".*",
+            "policy": "ask",
+            "priority": 75,
+            "enabled": True,
+        },
     ]
 
 
@@ -3361,18 +3681,44 @@ def _normalize_guard_rule(raw: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def load_guard_rules() -> List[Dict[str, Any]]:
+_MIGRATED_DEFAULT_ASK_IDS: Tuple[str, ...] = (
+    "rule_confirm_dev_command",
+    "rule_confirm_core_write",
+    "rule_confirm_core_patch",
+)
+
+
+def _load_guard_rules_unlocked(*, migrate: bool = True) -> List[Dict[str, Any]]:
     fp = _guard_rules_file()
-    with _GUARD_CFG_LOCK:
-        if not fp.is_file():
-            return _default_guard_rules()
-        try:
-            data = json.loads(fp.read_text(encoding="utf-8"))
-            if isinstance(data, list):
-                return [_normalize_guard_rule(r) for r in data if isinstance(r, dict)]
-        except Exception:
-            pass
+    if not fp.is_file():
         return _default_guard_rules()
+    try:
+        data = json.loads(fp.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            rules = [_normalize_guard_rule(r) for r in data if isinstance(r, dict)]
+            if migrate:
+                existing_ids = {r["id"] for r in rules}
+                defaults_by_id = {r["id"]: r for r in _default_guard_rules()}
+                added = False
+                for rid in _MIGRATED_DEFAULT_ASK_IDS:
+                    if rid not in existing_ids and rid in defaults_by_id:
+                        rules.append(dict(defaults_by_id[rid]))
+                        existing_ids.add(rid)
+                        added = True
+                if added:
+                    try:
+                        _save_guard_rules_unlocked(rules)
+                    except Exception:
+                        pass
+            return rules
+    except Exception:
+        pass
+    return _default_guard_rules()
+
+
+def load_guard_rules() -> List[Dict[str, Any]]:
+    with _GUARD_CFG_LOCK:
+        return _load_guard_rules_unlocked(migrate=True)
 
 
 def _save_guard_rules_unlocked(rules: List[Dict[str, Any]]) -> None:
@@ -3455,9 +3801,12 @@ _BUILTIN_HARD_DENY_RULES: Tuple[Dict[str, Any], ...] = (
     {
         "id": "builtin_protect_guard_and_init",
         "name": "内置底线：禁止诊断脚本篡改护栏或适配器入口",
-        "description": "禁止 run_scratch_python 直接改写 sites/__init__.py 或 agent_guard_rules.json。",
-        "tools": ("run_scratch_python",),
-        "pattern": r"""(?:sites[/\\]+__init__\.py|agent_guard_rules\.json)""",
+        "description": "禁止 run_scratch_python / run_dev_command 直接篡改 sites/__init__.py、agent_guard_rules.json 或安全核心模块。",
+        "tools": ("run_scratch_python", "run_dev_command"),
+        "pattern": (
+            r"""(?:sites[/\\]+__init__\.py|agent_guard_rules\.json|"""
+            r"""core[/\\]+(?:ai_agent|dev_tools|net_guard|secrets|locks|failure_guard|__init__)\.py)"""
+        ),
         "policy": "deny",
         "priority": 10000,
         "enabled": True,
@@ -3494,6 +3843,13 @@ def _redact_tool_args_for_event(fn_name: str, args: Dict[str, Any]) -> Dict[str,
     """Redact bulk-import credential payloads before persisting tool_start events to session JSON (A-5)."""
     if not isinstance(args, dict):
         return {}
+    if fn_name in ("detect_captcha_widget", "grab_captcha_ticket"):
+        from core.secrets import mask_proxy_url
+
+        redacted = dict(args)
+        if "proxy" in redacted and isinstance(redacted["proxy"], str) and redacted["proxy"].strip():
+            redacted["proxy"] = mask_proxy_url(redacted["proxy"])
+        return redacted
     if fn_name not in ("manage_builtin_mail", "manage_builtin_proxies"):
         return dict(args)
     from core.secrets import mask_proxy_url, mask_secret_url
@@ -3549,15 +3905,7 @@ class SingleAgentManager:
             raise ValueError(f"正则表达式语法错误: {e}") from e
         rule = _normalize_guard_rule(data)
         with _GUARD_CFG_LOCK:
-            fp = _guard_rules_file()
-            if fp.is_file():
-                try:
-                    raw = json.loads(fp.read_text(encoding="utf-8"))
-                    rules = [_normalize_guard_rule(r) for r in raw if isinstance(r, dict)] if isinstance(raw, list) else _default_guard_rules()
-                except Exception:
-                    rules = _default_guard_rules()
-            else:
-                rules = _default_guard_rules()
+            rules = _load_guard_rules_unlocked(migrate=True)
             idx = next((i for i, r in enumerate(rules) if r["id"] == rule["id"]), -1)
             if idx >= 0:
                 rules[idx] = rule
@@ -3569,15 +3917,7 @@ class SingleAgentManager:
     def delete_guard_rule(self, rule_id: str) -> Dict[str, Any]:
         rid = str(rule_id or "").strip()
         with _GUARD_CFG_LOCK:
-            fp = _guard_rules_file()
-            if fp.is_file():
-                try:
-                    raw = json.loads(fp.read_text(encoding="utf-8"))
-                    rules = [_normalize_guard_rule(r) for r in raw if isinstance(r, dict)] if isinstance(raw, list) else _default_guard_rules()
-                except Exception:
-                    rules = _default_guard_rules()
-            else:
-                rules = _default_guard_rules()
+            rules = _load_guard_rules_unlocked(migrate=True)
             before = len(rules)
             rules = [r for r in rules if r["id"] != rid]
             if len(rules) == before:
@@ -3605,8 +3945,8 @@ class SingleAgentManager:
                 continue
             rt = str(r.get("tool") or "*")
             matched_tool = (rt == "*" or rt == tool_name)
-            # Capability equivalence (A-2): if user guards run_adapter_once, also guard run_scratch_python invoking main.py --run
-            if not matched_tool and rt == "run_adapter_once" and tool_name == "run_scratch_python":
+            # Capability equivalence (A-2): if user guards run_adapter_once, also guard run_scratch_python / run_dev_command invoking main.py --run
+            if not matched_tool and rt == "run_adapter_once" and tool_name in ("run_scratch_python", "run_dev_command"):
                 if any(re.search(r"main\.py[^\n\r]{0,80}--run", b, re.I) for b in blobs):
                     matched_tool = True
             if not matched_tool:
@@ -5791,12 +6131,13 @@ class SingleAgentManager:
                     sess.set_active_tool(fn_name, t_tool, stop_ev=stop_ev)
                     import hashlib as _hashlib
 
+                    sig_salt = _code_salt(fn_name, parsed_args)
                     try:
                         call_sig = _hashlib.sha256(
-                            f"{fn_name}:{json.dumps(parsed_args, sort_keys=True, ensure_ascii=False)}".encode("utf-8", errors="replace")
+                            f"{fn_name}:{json.dumps(parsed_args, sort_keys=True, ensure_ascii=False)}|{sig_salt}".encode("utf-8", errors="replace")
                         ).hexdigest()
                     except Exception:
-                        call_sig = f"{fn_name}:{repr(parsed_args)[:500]}"
+                        call_sig = f"{fn_name}:{repr(parsed_args)[:500]}|{sig_salt}"
                     prev_same_fails = failed_call_streaks.get(call_sig, 0)
                     try:
                         if parse_err:

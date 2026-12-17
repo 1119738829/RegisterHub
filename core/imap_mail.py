@@ -10,11 +10,24 @@ from __future__ import annotations
 import email
 import email.header
 import email.utils
+import functools
 import imaplib
 import re
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
+
+
+def _timed_mail_wait(fn):
+    """统一为 IMAP / 内置邮箱池等信轮询打点 stage_timer('wait_mail')。"""
+    @functools.wraps(fn)
+    def _wrapper(*args, **kwargs):
+        from core.stages import stage_timer
+
+        with stage_timer("wait_mail"):
+            return fn(*args, **kwargs)
+
+    return _wrapper
 
 
 def _decode_header_text(val: Optional[str]) -> str:
@@ -101,6 +114,7 @@ class SingleImapMailClient:
                 except Exception:
                     pass
 
+    @_timed_mail_wait
     def poll_for_verification_code(
         self,
         recipient: Optional[str] = None,
@@ -190,6 +204,7 @@ class BuiltinPoolMailClient:
         self._leased_at = time.time()
         return self.email
 
+    @_timed_mail_wait
     def poll_for_verification_code(
         self,
         timeout_secs: int = 90,

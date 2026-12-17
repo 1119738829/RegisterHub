@@ -6,7 +6,7 @@
 判定：同一 `(tool, canonical_args)` 在 `window_s` 窗口内失败达到 `threshold` 次 → 熔断，
 调用方应换打法（改参数/换出口/换站）而不是继续重试。
 
-与母港/PRO 同源实现（三端共享同一份语义，阈值与窗口一致）：
+与上层调度共享同一份语义，阈值与窗口一致：
 不复制其代码，分类只认"成功/失败"，不含 HTTP 语义；阈值与窗口可配，默认 3 次 / 30 分钟。
 """
 
@@ -40,7 +40,7 @@ def canonical_args(arguments: dict[str, Any] | None) -> str:
 def fingerprint(tool: str, arguments: dict[str, Any] | None, salt: str = "") -> str:
     """指纹 = 工具 + 规范化参数 + （可选）代码/台账指纹。
 
-    salt 由调用方注入：母港用 `_compute_tool_call_sig`（已含入口脚本与 config.json 的 sha），
+    salt 由调用方注入（含入口脚本与 config.json 的 sha），
     这样「改了脚本再跑同一参数」不会被误熔断——这正是复审抓到的 P0。
     """
     raw = f"{str(tool or '').strip()}|{canonical_args(arguments)}|{str(salt or '')}".encode("utf-8")
@@ -119,11 +119,11 @@ class RepeatFailureGuard:
                 self._entries.pop(fp, None)
             return {"count": count, "tripped": count >= self.threshold, "fingerprint": fp}
 
-    def reset(self, tool: str = "", arguments: dict[str, Any] | None = None) -> int:
-        """清零：给了 tool+args 只清该指纹，否则清全部。返回清理条数。"""
+    def reset(self, tool: str = "", arguments: dict[str, Any] | None = None, salt: str = "") -> int:
+        """清零：给了 tool+args(+salt) 只清该指纹，否则清全部。返回清理条数。"""
         with self._lock:
             if tool:
-                fp = fingerprint(tool, arguments)
+                fp = fingerprint(tool, arguments, salt)
                 return 1 if self._entries.pop(fp, None) is not None else 0
             n = len(self._entries)
             self._entries.clear()

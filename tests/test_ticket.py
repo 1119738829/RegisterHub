@@ -36,6 +36,7 @@ class _Page:
 
 
 def _install(monkeypatch, page, cookies=None):
+    monkeypatch.setattr("socket.getaddrinfo", lambda *a, **kw: [(2, 1, 6, "", ("93.184.216.34", 443))])
     monkeypatch.setattr(tk, "_launch_browser", lambda headless: (SimpleNamespace(), SimpleNamespace()))
     monkeypatch.setattr(
         tk, "_new_page",

@@ -486,8 +486,14 @@ def _load_raw_config_dict() -> Dict[str, Any]:
             merged["browser"] = {**default_cfg["browser"], **raw_browser}
             merged["defaults"] = {**default_cfg["defaults"], **raw_defaults}
             merged["mail"] = {**default_cfg["mail"], **raw_mail}
+            if isinstance(raw.get("proxy"), dict):
+                merged["proxy"] = dict(raw["proxy"])
             if "proxy_mode" not in raw_browser:
-                merged["browser"]["proxy_mode"] = "proxy" if str(merged["browser"].get("proxy") or "").strip() else "direct"
+                px_mode = str((raw.get("proxy") or {}).get("mode") or "").strip().lower() if isinstance(raw.get("proxy"), dict) else ""
+                if px_mode in ("direct", "proxy", "builtin"):
+                    merged["browser"]["proxy_mode"] = px_mode
+                else:
+                    merged["browser"]["proxy_mode"] = "proxy" if str(merged["browser"].get("proxy") or "").strip() else "direct"
             if "provider" not in raw_mail:
                 has_imap = bool(str(merged["mail"].get("imap_server") or "").strip())
                 merged["mail"]["provider"] = "imap" if (has_imap and not merged["defaults"].get("use_disposable_mail", True)) else "tempmail"
@@ -539,6 +545,16 @@ def save_config_dict(updates: Dict[str, Any]) -> Dict[str, Any]:
         pm = str(updates["proxy_mode"] or "direct").strip().lower()
         if pm in ("direct", "proxy", "builtin"):
             b["proxy_mode"] = pm
+            if isinstance(cfg.get("proxy"), dict) and "mode" in cfg["proxy"]:
+                cfg["proxy"]["mode"] = pm
+    if "residential_only" in updates:
+        if not isinstance(cfg.get("proxy"), dict):
+            cfg["proxy"] = {}
+        cfg["proxy"]["residential_only"] = bool(updates["residential_only"])
+    if isinstance(updates.get("proxy_section"), dict):
+        cur_px = dict(cfg.get("proxy")) if isinstance(cfg.get("proxy"), dict) else {}
+        cur_px.update(updates["proxy_section"])
+        cfg["proxy"] = cur_px
     if "proxy" in updates:
         val = str(updates["proxy"] or "").strip()
         # Preserve stored proxy credentials when UI echoes back a masked placeholder (http://***@host:port)

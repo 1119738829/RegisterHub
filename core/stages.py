@@ -108,11 +108,14 @@ def record_metric(
     if stage_ms:
         entry["stage_ms"] = {str(k)[:48]: int(v) for k, v in stage_ms.items() if isinstance(v, (int, float))}
     try:
+        from core.locks import interprocess_file_lock
+
         p = Path(str(output_dir or "results")) / "metrics.jsonl"
         p.parent.mkdir(parents=True, exist_ok=True)
-        with open(p, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-            f.flush()
+        with interprocess_file_lock(p):
+            with open(p, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                f.flush()
     except Exception:
         pass
     return entry

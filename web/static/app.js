@@ -147,7 +147,6 @@
     }
     if (target === 'tools') {
       if (!$('#identity-grid').innerHTML) genIdentities();
-      if (!cardsCache.length) genCards();
     }
   }
 

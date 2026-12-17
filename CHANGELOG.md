@@ -4,6 +4,38 @@
 
 ---
 
+## [v1.5.7] - 2026-12-17（安全与稳定性热修：SSRF 闭环 / Git 命令收紧 / 护栏迁移 / 住宅代理对齐）
+
+### 安全加固
+- **混合取票器双层 SSRF 防护（`core/ticket.py`）**：
+  - `detect_captcha_widget` 与 `grab_ticket` 入口直接执行 `validate_public_http_url` 校验（直连开启 DNS 解析校验，经代理时仍严格拒绝内网/回环/云元数据/非 `http(s)` 字面地址）；
+  - `_new_page()` 为 Playwright 上下文挂载与 `core/runner.py` 同口径的 `context.route("**/*", ...)` 与 `route_web_socket("**/*", ...)` 拦截器，阻断 30x 重定向及页面脚本探测回环/私网/云元数据。
+- **受控开发命令与核心文件边界收紧（`core/dev_tools.py`）**：
+  - `_validate_git_command` 将无参全局选项改为严格白名单 fail-closed 拒绝（阻断 `--attr-source`、`--config-env` 及任意未知全局参数）；
+  - 对 `-C` / `--git-dir` / `--work-tree`（含 `=` 与短连写）做工程根目录边界校验，拒绝 `..` 跨仓逃逸；
+  - 扩展 `-c` 危险配置拦截（覆盖 `pager.`、`filter.`、`protocol.`、`difftool.`、`mergetool.`、`core.askpass`/`gitproxy`/`hookspath`/`sshcommand`/`editor`/`pager`/`fsmonitor`、`sequence.editor`、`diff.external`、`alias.` 及 `credential.*.helper`/`diff.*.textconv` 子节模式）；
+  - 收紧 `git checkout`（拦截 `-qf` 等合并短参及 `checkout HEAD <file>` / 现有文件覆写）与 `git switch`（拦截 `-f`/`--force`/`--discard-changes`/`-C`）；将 `core/__init__.py` 纳入 `_FORBIDDEN_FILES`。
+- **护栏规则平滑迁移与硬拒底线对齐（`core/ai_agent.py`）**：
+  - `load_guard_rules()` 对存量 `results/agent_guard_rules.json` 按 `rule_id` 增量补齐新增默认 `ask` 规则（`rule_confirm_dev_command`/`rule_confirm_core_write`/`rule_confirm_core_patch`），保留用户已有同 ID 配置不覆盖；
+  - `_BUILTIN_HARD_DENY_RULES["builtin_protect_guard_and_init"]` 正则对齐全部 7 个受保护核心安全模块。
+
+### 稳定性修复
+- **取票代理策略对齐内置池与住宅硬过滤（`core/ai_agent.py`）**：`_read_proxy_from_config()` 与 `_resolve_ticket_url_and_proxy()` 对齐 `proxy.mode="builtin"` 与 `proxy.residential_only=true`，无可用住宅节点时 fail-closed 报错，不再静默降级直连；`browser.proxy_mode="direct"` 且未设 `proxy.mode` 时不再误读陈旧 `browser.proxy`。
+- **取票器单一全局时间预算与防 `NaN` 死循环（`core/ticket.py`）**：`detect_captcha_widget` 与 `grab_ticket` 共享单一 `t0` 截止时间（避免 `goto + settle` 超出预算），并对 `timeout_s`/`settle_s`/`poll_s` 增加 `math.isfinite` 钳制。
+- **批量执行关闭异常隔离（`core/runner.py`）**：为 `page.close()`、`context.close()`、`browser.close()` 增加独立异常保护，单号页面崩溃不再中断后续批次或跳过 `_record_summary`。
+
+### 质量
+- 新增 P0/P1 安全与稳定性全量回归用例；全量 `pytest tests/ -q`：**234 passed**，跨仓脱敏扫描 **0 残留**。
+
+### English Summary
+- **Hybrid Ticketing SSRF & Budget Hardening (`core/ticket.py`)**: Enforced entry-level `validate_public_http_url` checks in `detect_captcha_widget` and `grab_ticket`, attached Playwright HTTP/WebSocket route SSRF guards in `_new_page()`, unified a single `t0` global deadline across `goto` + `settle`, and guarded `timeout_s`/`settle_s`/`poll_s` with `math.isfinite`.
+- **Fail-Closed Git Command Validation (`core/dev_tools.py`)**: Switched git global flags to an explicit fail-closed allowlist (blocking `--attr-source`, `--config-env`, and unknown flags), bounded `-C`/`--git-dir`/`--work-tree` inside `ROOT_DIR`, expanded `-c` dangerous config key/pattern blocking, tightened `checkout`/`switch` against file overwrites, and added `core/__init__.py` to `_FORBIDDEN_FILES`.
+- **Guard Migration & Ticketing Proxy Alignment (`core/ai_agent.py`)**: Incrementally merged missing default `ask` guard rules for existing `agent_guard_rules.json` without overwriting user overrides, aligned `builtin_protect_guard_and_init` across all 7 protected core modules, and aligned ticketing proxy resolution with `proxy.mode="builtin"`, fail-closed `residential_only`, and clean `direct` handling.
+- **Runner Close Isolation (`core/runner.py`)**: Wrapped `page.close()`, `context.close()`, and `browser.close()` individually so a crashed page never aborts a batch or skips `_record_summary`.
+- **Verification**: Full test suite passes (`234 passed`) with zero desanitization residuals.
+
+---
+
 ## [v1.5.6] - 2026-12-16（合规下线：卡号/CVV 生成工具）
 
 ### 移除
@@ -98,8 +130,8 @@
   四条硬约束（票绑 IP / 绑 UA / 300s / 一票一次）、通道优先级。
 
 ### 实测依据
-- 2026-12-14 对真实站（otari）验证：先探测得 `turnstile=True → ticket`，
-  再取票拿到 794 字符 Turnstile token（20.7s，住宅出口），证明纯协议 403 可用取票破解；
+- 2026-12-14 对某 SPA 目标站验证：先探测得 `turnstile=True → ticket`，
+  再取票拿到 794 字符 Turnstile token（20.7s，住宅出口），证明纯协议 403 可用混合取票通过；
 - 同一站不加沉降轮询时会误判 `none`，因此轮询是必需项而不是优化项。
 
 ### 质量

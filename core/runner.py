@@ -60,6 +60,10 @@ def _resolve_adapter_site_name(adapter_cls: Type[BaseSiteAdapter]) -> str:
     return str(getattr(adapter_cls, "__name__", "") or "unknown").strip().lower()
 
 
+class ResidentialProxyUnavailableError(RuntimeError):
+    """Raised when proxy.residential_only=True but no usable residential proxy exists (fail-closed)."""
+
+
 def _select_runtime_entries(entries: list[dict], *, residential_only: bool = False) -> list[dict]:
     """住宅硬过滤：开启后只留住宅条目；一个都没有就报错，绝不静默改用机房 IP。
 
@@ -71,7 +75,7 @@ def _select_runtime_entries(entries: list[dict], *, residential_only: bool = Fal
         return items
     res_only = [e for e in items if e.get("residential") or e.get("kind") == "residential_gateway"]
     if not res_only:
-        raise RuntimeError("residential_only=true 但内置代理池没有住宅条目；拒绝改用机房 IP")
+        raise ResidentialProxyUnavailableError("residential_only=true 但内置代理池没有住宅条目；拒绝改用机房 IP")
     return res_only
 
 
@@ -97,9 +101,15 @@ class StandardRunner:
         self.enable_stealth = browser_cfg.get("enable_stealth", True)
         self.use_chrome_channel = browser_cfg.get("use_chrome_channel", True)
         self.stealth_backend = str(browser_cfg.get("stealth_backend", "auto") or "auto")
-        self.proxy_mode = str(
-            browser_cfg.get("proxy_mode") or ("proxy" if browser_cfg.get("proxy") else "direct")
-        ).strip().lower()
+        proxy_cfg = config.get("proxy") if isinstance(config.get("proxy"), dict) else {}
+        self.residential_only = bool(proxy_cfg.get("residential_only", False))
+        raw_proxy_mode = str(proxy_cfg.get("mode") or browser_cfg.get("proxy_mode") or "").strip().lower()
+        if raw_proxy_mode in ("direct", "proxy", "builtin"):
+            self.proxy_mode = raw_proxy_mode
+        elif self.residential_only:
+            self.proxy_mode = "builtin"
+        else:
+            self.proxy_mode = "proxy" if browser_cfg.get("proxy") else "direct"
         self.proxy_server = browser_cfg.get("proxy") or os.environ.get("HTTP_PROXY") or os.environ.get("HTTPS_PROXY")
         self.cdp_endpoint = cdp_endpoint or browser_cfg.get("cdp_endpoint")
         self.output_dir = Path(config.get("output_dir", "./results"))
@@ -240,6 +250,7 @@ class StandardRunner:
         """Resolve Playwright proxy dict from built-in proxy pool or config (credentials masked in logs)."""
         from core.secrets import mask_proxy_url, proxy_url_to_playwright_dict
 
+        residential_only = bool((self.config.get("proxy") or {}).get("residential_only", self.residential_only))
         if self.proxy_mode == "builtin":
             db_path = self.output_dir / "builtin_proxies.db"
             if db_path.is_file():
@@ -250,7 +261,7 @@ class StandardRunner:
                     entries = store.list_runtime_entries(browser_only=True, auto_replenish=True)
                     entries = _select_runtime_entries(
                         entries,
-                        residential_only=bool((self.config.get("proxy") or {}).get("residential_only", False)),
+                        residential_only=residential_only,
                     )
                     if entries:
                         picked = entries[0]
@@ -262,9 +273,25 @@ class StandardRunner:
                         if isinstance(pw_dict, dict) and pw_dict.get("server"):
                             label = f"builtin:{picked.get('label') or picked.get('id')} ({picked.get('masked_url') or pw_dict['server']})"
                             return pw_dict, label
+                    if residential_only:
+                        raise ResidentialProxyUnavailableError("residential_only=true 但未获取到可用的住宅代理配置；拒绝降级直连")
+                except ResidentialProxyUnavailableError:
+                    raise
                 except Exception as exc:
+                    if residential_only:
+                        raise ResidentialProxyUnavailableError(
+                            f"residential_only=true 且内置代理池解析失败（{exc}）；拒绝降级直连或机房代理"
+                        ) from exc
                     self.log("warn", f"Built-in proxy pool resolution failed ({exc}); falling back to direct/config.")
+            elif residential_only:
+                raise ResidentialProxyUnavailableError(
+                    f"residential_only=true 但内置代理池数据库不存在（{db_path}）；拒绝降级直连"
+                )
             self.log("warn", "Built-in proxy pool has no enabled browser-compatible proxy; falling back.")
+        elif residential_only:
+            raise ResidentialProxyUnavailableError(
+                f"residential_only=true 要求使用内置代理池（proxy.mode='builtin'），当前模式为 {self.proxy_mode!r}；拒绝降级直连"
+            )
 
         if self.proxy_server and self.proxy_mode != "direct":
             try:
@@ -334,6 +361,7 @@ class StandardRunner:
 
     def execute_adapter(self, adapter_cls: Type[BaseSiteAdapter], count: int = 1) -> int:
         success_count = 0
+        batch_started_ts = time.strftime("%Y-%m-%dT%H:%M:%S")
         site_name = _resolve_adapter_site_name(adapter_cls)
         mode_desc = f"external CDP ({self.cdp_endpoint})" if self.cdp_endpoint else f"desktop browser (headless={self.headless})"
         engine_name, pw_factory = resolve_browser_engine(
@@ -437,7 +465,10 @@ class StandardRunner:
                             mc.release()
                         except Exception:
                             pass
-                    page.close()
+                    try:
+                        page.close()
+                    except Exception:
+                        pass
                 if idx < count:
                     try:
                         delay_s = max(0.0, min(120.0, float((self.config.get("defaults") or {}).get("delay_between_s") or 0.0)))
@@ -448,8 +479,14 @@ class StandardRunner:
                         time.sleep(delay_s)
 
             if not self.cdp_endpoint:
-                context.close()
-            browser.close()
+                try:
+                    context.close()
+                except Exception:
+                    pass
+            try:
+                browser.close()
+            except Exception:
+                pass
 
         self.log("info", f"Session completed. Success: {success_count}/{count}")
         if success_count > 0 and not os.environ.get("REGISTERHUB_NO_BANNER", "").strip():
@@ -460,7 +497,12 @@ class StandardRunner:
         try:
             from core.run_summary import record as _record_summary
 
-            _record_summary(getattr(self, "output_dir", "results"), site=site_name, log=self.log)
+            _record_summary(
+                getattr(self, "output_dir", "results"),
+                site=site_name,
+                since_ts=batch_started_ts,
+                log=self.log,
+            )
         except Exception:
             pass
         return success_count

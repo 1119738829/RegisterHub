@@ -36,8 +36,8 @@ if "%choice%"=="1" (
 )
 if "%choice%"=="2" (
     echo.
-    echo [*] 正在启动 RegisterHub Web 工作台 (http://127.0.0.1:18886)...
-    python main.py --web --port 18886
+    echo [*] 正在启动 RegisterHub Web 工作台 [http://127.0.0.1:18886]...
+    python main.py --web --port 18886 --open
     pause
     goto MENU
 )

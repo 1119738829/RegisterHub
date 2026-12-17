@@ -20,7 +20,7 @@ print(info["recommendation"])   # ticket / request-fingerprint / none
 | `none` | 既无盾也无表单 | 多半打开的不是被拦页面，换 URL |
 
 > SPA 站点（Next.js/React）首屏盾和表单是后挂的，`detect_captcha_widget` 会自动轮询等 hydrate
-> （实测 otari 不加轮询会误判 `none`，加了之后正确识别为 `ticket`）。
+> （实测某 SPA 目标站不加轮询会误判 `none`，加了之后正确识别为 `ticket`）。
 
 ---
 
