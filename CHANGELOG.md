@@ -4,6 +4,51 @@
 
 ---
 
+## [v1.5.8] - 2026-12-17（旁路无限步 ReAct / 思考块全链路收进工具包 / 流式与隔离修复 / 全站前端焕新）
+
+### 新增与升级
+- **旁路提问升级为无限步受控 ReAct 与显式停止（`core/ai_agent.py`、`web/studio_bridge.py`）**：
+  - `/btw` 旁路提问从无工具单轮问答升级为默认无限步全工具 ReAct 通道（同步接口保底 24 步），通过 `_SideSessionProxy` 与主会话消息序列完全隔离，避免污染主上下文；
+  - 新增 `POST /api/agent/sessions/{sid}/side-question/stop` 显式停止接口、10 秒 SSE 心跳保活与客户端断连即停机制，并在删除会话（`delete_session`）时同步终止运行中的旁路流；
+  - 补齐整步结算的死循环/护栏熔断、`max_tokens` 截断耗尽安全退出（防止误执行半截工具参数）以及流式 `tool_end` 事件的 `output` 字段透传。
+- **思考块全链路收进工具包与 8 类标签状态机（`core/llm_context.py`、`web/dist`）**：
+  - 升级流式思考标签状态机，覆盖 8 类思考/推理标签解析与剥离；主对话与旁路提问的推理过程全链路归拢至可折叠工具包内，正文区域零思考文本外溢。
+- **iCloud HME 发件人还原与四级验证链接排序（`core/mail_builtin.py`）**：
+  - 修复缺失 `Date` 头邮件排序异常（归零兜底），新增 iCloud Hide My Email 发件人地址还原与四级魔法验证链接优先级排序，提升收信提码与验证链接提取准确度。
+
+### 稳定性与安全修复
+- **LLM 流式工具名去重与 Cloudflare 52x 退避重试（`core/llm_client.py`）**：
+  - 修复 OpenAI 兼容流式分片回传同名工具时工具名重复拼接畸变的问题；
+  - 补齐多形态 `reasoning` 字段、OpenAI Responses `output_item.done` 与 Anthropic `signature_delta` 透传；
+  - 新增 HTTP 429、5xx 与 Cloudflare `520-526` 瞬断错误指数退避重试。
+- **空会话 `seq=0` 首消息不丢与服务端稳态加固（`web/studio_bridge.py`、`web/server.py`）**：
+  - 修复空会话 `max_seq` 初始化为 `0` 导致首条 `seq=0` 消息被吞的问题（改为 `-1`）；
+  - 独立留存 `ui_events` 保留 `llm_notice`，防止超过 500 条事件环形缓冲截断提示；
+  - 补齐附件上传白名单与严格 base64 校验、Job SSE 防满队列死锁与慢消费淘汰，以及 `stream-ticket` 单次消费防重放。
+- **逐号独立 `BrowserContext` 与 SSRF 守卫修复（`core/runner.py`）**：
+  - 改为逐号新建独立 `BrowserContext`，彻底避免多号连续执行串 Cookie 与本地存储；
+  - 强制初始化 `owns_context` 并在关闭时从已安装守卫集合中 `discard`，消除 CPython 内存地址复用导致跳过 SSRF 路由守卫的隐患；`direct` 模式不再错误套用环境变量代理。
+- **站点筛选导出修复（`core/exporter.py`、`web/studio_bridge.py`）**：
+  - 修复按站点维度筛选导出账号台账与金库资产时过滤条件失效的问题。
+- **全站前端 28 文件修复与中英文切语言零重载（`web/dist`）**：
+  - 同步最新纯净社区版 Studio 前端构建产物，涵盖全站 28 个前端模块修复、思考块折叠归拢以及顶栏中英文一键热切零页面重载。
+
+### 质量
+- 新增旁路 ReAct、思考状态机、流式重试、空会话 `seq=0`、独立上下文与导出筛选全套回归用例；
+- 全量 `pytest tests/ -q`：**251 passed, 0 failed**，纯标准库顶层导入门禁全绿，跨仓脱敏扫描 **0 残留**。
+
+### English Summary
+- **Unlimited-Step Side-Question ReAct, Heartbeat & Explicit Stop (`core/ai_agent.py`, `web/studio_bridge.py`)**: Upgraded `/btw` side questions from single-turn no-tool replies to an unlimited-step tool-enabled ReAct loop (24-step cap for sync calls) isolated via `_SideSessionProxy`, with `POST /api/agent/sessions/{sid}/side-question/stop`, 10s SSE heartbeats, client-disconnect abort, session-delete cancellation, per-step loop/guard circuit breaking, safe `max_tokens` truncation exit, and `tool_end` `output` propagation.
+- **Thinking-Block Consolidation & 8-Tag State Machine (`core/llm_context.py`, `web/dist`)**: Deployed an 8-tag streaming thinking state machine and folded all main-thread and side-question reasoning inside collapsible tool packs with zero raw thinking leakage into assistant replies.
+- **OpenAI Streaming Tool-Name Deduplication & Cloudflare 52x Retry (`core/llm_client.py`)**: Fixed duplicated OpenAI streaming tool-name concatenation, completed multi-shape `reasoning`, Responses `output_item.done`, and Anthropic `signature_delta` passthrough, and added exponential backoff retries for HTTP 429/5xx and Cloudflare 520-526 responses.
+- **Empty-Session `seq=0` Fix & Server Hardening (`web/studio_bridge.py`, `web/server.py`)**: Fixed empty-session `max_seq` (`-1`) so initial `seq=0` events are never dropped, preserved `llm_notice` in separate `ui_events` outside the 500-event ring buffer, enforced upload allowlists and strict base64 checks, prevented full-queue Job SSE deadlocks, and enforced single-use stream tickets.
+- **Per-Account `BrowserContext` Isolation & SSRF Guard Fix (`core/runner.py`)**: Created an isolated `BrowserContext` per account to prevent cookie/storage cross-contamination, initialized `owns_context` with guard-set `discard` on close to eliminate CPython `id()` reuse bypassing SSRF routes, and ensured `direct` mode ignores env proxies.
+- **Site Export Filtering & Mail Engine Fixes (`core/exporter.py`, `core/mail_builtin.py`)**: Fixed per-site filtering for ledger/vault exports; added zero-fallback sorting for missing `Date` headers, iCloud Hide My Email sender restoration, and 4-tier magic verification link ranking.
+- **Frontend Bundle (28 Files) & Zero-Reload i18n (`web/dist`)**: Shipped updated Community Studio assets fixing 28 frontend modules with zero-reload ZH/EN switching.
+- **Verification**: Full regression suite passes (`251 passed, 0 failed`), stdlib-only import gate passes, and cross-edition leak scan reports `0` residuals.
+
+---
+
 ## [v1.5.7] - 2026-12-17（安全与稳定性热修：SSRF 闭环 / Git 命令收紧 / 护栏迁移 / 住宅代理对齐）
 
 ### 安全加固
