@@ -9,9 +9,12 @@
 
 from __future__ import annotations
 
+import base64
 import math
 import re
-from typing import Any, Callable, Dict, Optional, Tuple
+import struct
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 MIN_CONTEXT_WINDOW_K = 16
 MAX_CONTEXT_WINDOW_K = 1000
@@ -1320,4 +1323,444 @@ def lookup_model_reasoning_cap(
         if kl == low_short or kl.endswith("/" + low_short):
             return v
     return None
+
+
+# ==============================================================================
+# 多模态视觉识图共享协议层（纯标准库，Mother / PRO / Community 三仓一致）
+# ==============================================================================
+
+VISION_IMAGE_EXT_TO_MIME: Dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+VISION_ALLOWED_MIMES = frozenset(VISION_IMAGE_EXT_TO_MIME.values())
+VISION_DEFAULT_MAX_IMAGE_BYTES = 5 * 1024 * 1024
+_DATA_IMAGE_URI_RE = re.compile(
+    r"^data:(image/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$",
+    re.I,
+)
+_VISION_UNSUPPORTED_MARKERS: Tuple[str, ...] = (
+    "does not support image",
+    "do not support image",
+    "does not support vision",
+    "vision is not supported",
+    "not support vision",
+    "not support multimodal",
+    "multimodal is not supported",
+    "image_url is not supported",
+    "input_image is not supported",
+    "unknown variant `image_url`",
+    "unknown variant 'image_url'",
+    "unknown variant `input_image`",
+    "unknown variant 'input_image'",
+    "only supports text",
+    "only support text",
+    "image input not supported",
+    "images are not supported",
+    "不支持图片",
+    "不支持图像",
+    "不支持识图",
+    "不支持多模态",
+    "不支持视觉",
+)
+
+_LOG_DATA_URI_RE = re.compile(
+    r"(data:image/[a-zA-Z0-9.+-]+;base64,)([A-Za-z0-9+/=]{128,})",
+    re.IGNORECASE,
+)
+
+
+def sniff_image_mime(raw_bytes: bytes, filename: str = "") -> str:
+    """基于魔数头嗅探真实图片 MIME（防止扩展名与实际编码不符触发 Anthropic 400）。"""
+    if not raw_bytes or len(raw_bytes) < 8:
+        return ""
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    if raw_bytes[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    return ""
+
+
+def read_image_dimensions(raw_bytes: bytes) -> Tuple[int, int]:
+    """纯标准库读取 PNG/JPEG/GIF/WebP 宽高（像素）；无法解析时返回 (0, 0)。"""
+    if not raw_bytes or len(raw_bytes) < 16:
+        return 0, 0
+    try:
+        # PNG: IHDR width/height at offset 16..24
+        if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n") and len(raw_bytes) >= 24:
+            w, h = struct.unpack(">II", raw_bytes[16:24])
+            return int(w), int(h)
+        # GIF: logical screen width/height at offset 6..10
+        if raw_bytes[:6] in (b"GIF87a", b"GIF89a") and len(raw_bytes) >= 10:
+            w, h = struct.unpack("<HH", raw_bytes[6:10])
+            return int(w), int(h)
+        # WebP: VP8X / VP8 / VP8L
+        if raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP" and len(raw_bytes) >= 30:
+            chunk = raw_bytes[12:16]
+            if chunk == b"VP8X" and len(raw_bytes) >= 30:
+                w = 1 + int.from_bytes(raw_bytes[24:27], "little")
+                h = 1 + int.from_bytes(raw_bytes[27:30], "little")
+                return w, h
+            if chunk == b"VP8 " and len(raw_bytes) >= 30:
+                w = struct.unpack("<H", raw_bytes[26:28])[0] & 0x3FFF
+                h = struct.unpack("<H", raw_bytes[28:30])[0] & 0x3FFF
+                return int(w), int(h)
+            if chunk == b"VP8L" and len(raw_bytes) >= 25:
+                bits = struct.unpack("<I", raw_bytes[21:25])[0]
+                w = (bits & 0x3FFF) + 1
+                h = ((bits >> 14) & 0x3FFF) + 1
+                return int(w), int(h)
+        # JPEG: scan SOF markers
+        if raw_bytes.startswith(b"\xff\xd8"):
+            idx = 2
+            n = len(raw_bytes)
+            while idx + 4 <= n:
+                if raw_bytes[idx] != 0xFF:
+                    idx += 1
+                    continue
+                while idx < n and raw_bytes[idx] == 0xFF:
+                    idx += 1
+                if idx >= n:
+                    break
+                marker = raw_bytes[idx]
+                idx += 1
+                if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+                    continue
+                if idx + 2 > n:
+                    break
+                seg_len = struct.unpack(">H", raw_bytes[idx : idx + 2])[0]
+                if seg_len < 2 or idx + seg_len > n:
+                    break
+                if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                    if seg_len >= 7:
+                        h, w = struct.unpack(">HH", raw_bytes[idx + 3 : idx + 7])
+                        return int(w), int(h)
+                    break
+                idx += seg_len
+    except Exception:
+        return 0, 0
+    return 0, 0
+
+
+def encode_image_file_to_part(
+    path: Path | str,
+    *,
+    max_bytes: int = VISION_DEFAULT_MAX_IMAGE_BYTES,
+    detail: str = "auto",
+    name: str = "",
+    subpath: str = "",
+    url: str = "",
+) -> Dict[str, Any]:
+    """读取本地图片并校验魔数与大小，编码为三协议通用的标准多模态图片块。"""
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"图片文件不存在: {p}")
+    size = p.stat().st_size
+    if size <= 0:
+        raise ValueError("图片文件为空")
+    if size > max_bytes:
+        raise ValueError(f"图片大小超限 ({size} > {max_bytes} 字节)")
+    raw = p.read_bytes()
+    mime = sniff_image_mime(raw, p.name)
+    if mime not in VISION_ALLOWED_MIMES:
+        raise ValueError(f"文件内容不是有效的 PNG/JPEG/WebP/GIF 图片: {p.name}")
+    w, h = read_image_dimensions(raw)
+    b64 = base64.b64encode(raw).decode("ascii")
+    eff_detail = str(detail or "auto").strip().lower()
+    if eff_detail not in ("auto", "low", "high"):
+        eff_detail = "auto"
+    return {
+        "type": "image",
+        "mime": mime,
+        "b64": b64,
+        "data_uri": f"data:{mime};base64,{b64}",
+        "detail": eff_detail,
+        "name": str(name or p.name),
+        "subpath": str(subpath or ""),
+        "url": str(url or ""),
+        "size_bytes": len(raw),
+        "width": w,
+        "height": h,
+    }
+
+
+def _normalize_image_item(item: Any) -> Optional[Dict[str, Any]]:
+    """将任意多模态图片项归一为 {mime, b64, data_uri, detail, name}。"""
+    if not isinstance(item, dict):
+        return None
+    detail = str(item.get("detail") or "auto").strip().lower()
+    if detail not in ("auto", "low", "high"):
+        detail = "auto"
+    name = str(item.get("name") or "").strip()
+
+    # 1. 已水合的 canonical dict: {mime, b64, data_uri}
+    mime = str(item.get("mime") or item.get("media_type") or "").strip().lower()
+    b64 = str(item.get("b64") or item.get("data") or "").strip()
+    data_uri = str(item.get("data_uri") or "").strip()
+
+    # 2. Anthropic source dict: {type:"image", source:{type:"base64", media_type, data}}
+    src = item.get("source")
+    if isinstance(src, dict) and str(src.get("type") or "").lower() == "base64":
+        mime = mime or str(src.get("media_type") or "").strip().lower()
+        b64 = b64 or str(src.get("data") or "").strip()
+
+    # 3. OpenAI Chat / Responses image_url
+    raw_iu = item.get("image_url")
+    if isinstance(raw_iu, dict):
+        if raw_iu.get("detail"):
+            d2 = str(raw_iu.get("detail") or "").strip().lower()
+            if d2 in ("auto", "low", "high"):
+                detail = d2
+        data_uri = data_uri or str(raw_iu.get("url") or "").strip()
+    elif isinstance(raw_iu, str) and raw_iu.strip():
+        data_uri = data_uri or raw_iu.strip()
+
+    if data_uri and (not mime or not b64):
+        m = _DATA_IMAGE_URI_RE.match(data_uri)
+        if m:
+            mime = mime or m.group(1).lower()
+            b64 = b64 or re.sub(r"\s+", "", m.group(2))
+
+    if mime == "image/jpg":
+        mime = "image/jpeg"
+    if mime and b64:
+        if not data_uri:
+            data_uri = f"data:{mime};base64,{b64}"
+        return {
+            "mime": mime,
+            "b64": b64,
+            "data_uri": data_uri,
+            "detail": detail,
+            "name": name,
+        }
+    if data_uri.startswith(("https://", "http://")):
+        return {
+            "mime": mime or "image/png",
+            "b64": "",
+            "data_uri": data_uri,
+            "detail": detail,
+            "name": name,
+        }
+    return None
+
+
+def extract_message_text_and_images(msg: Dict[str, Any]) -> Tuple[str, List[Dict[str, Any]]]:
+    """从统一消息字典提取 (纯文本, 归一化图片块列表)，兼容 str/list content 及 _hydrated_images/images 字段。"""
+    if not isinstance(msg, dict):
+        return str(msg or ""), []
+    text_parts: List[str] = []
+    images: List[Dict[str, Any]] = []
+    seen_uris: set[str] = set()
+
+    def _add_img(raw_item: Any) -> None:
+        norm = _normalize_image_item(raw_item)
+        if norm is None:
+            return
+        key = norm["data_uri"][:160] + f":{len(norm['data_uri'])}"
+        if key not in seen_uris:
+            seen_uris.add(key)
+            images.append(norm)
+
+    raw_content = msg.get("content")
+    if isinstance(raw_content, str):
+        if raw_content:
+            text_parts.append(raw_content)
+    elif isinstance(raw_content, list):
+        for blk in raw_content:
+            if isinstance(blk, str):
+                if blk:
+                    text_parts.append(blk)
+                continue
+            if not isinstance(blk, dict):
+                continue
+            btype = str(blk.get("type") or "").strip().lower()
+            if btype in ("text", "input_text", "output_text"):
+                t = str(blk.get("text") or "")
+                if t:
+                    text_parts.append(t)
+            elif btype in ("image_url", "input_image", "image"):
+                _add_img(blk)
+    elif raw_content is not None:
+        text_parts.append(str(raw_content))
+
+    for img_key in ("_hydrated_images", "images"):
+        raw_imgs = msg.get(img_key)
+        if isinstance(raw_imgs, list):
+            for it in raw_imgs:
+                _add_img(it)
+
+    return "\n".join(p for p in text_parts if p), images
+
+
+def build_openai_chat_user_content(msg: Dict[str, Any]) -> Any:
+    """构造 OpenAI Chat Completions 用户消息 content（无图返回纯 str，有图返回 text + image_url 数组）。"""
+    text, images = extract_message_text_and_images(msg)
+    if not images:
+        return text
+    parts: List[Dict[str, Any]] = []
+    eff_text = text.strip() or "请查看并分析附带的图片。"
+    parts.append({"type": "text", "text": eff_text})
+    for img in images:
+        iu: Dict[str, Any] = {"url": img["data_uri"]}
+        if img.get("detail") in ("low", "high", "auto"):
+            iu["detail"] = img["detail"]
+        parts.append({"type": "image_url", "image_url": iu})
+    return parts
+
+
+def build_openai_responses_user_content(msg: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """构造 OpenAI Responses API 用户消息 content 数组（input_text + input_image，注意 image_url 为字符串）。"""
+    text, images = extract_message_text_and_images(msg)
+    parts: List[Dict[str, Any]] = []
+    eff_text = text.strip() or ("请查看并分析附带的图片。" if images else "")
+    if eff_text:
+        parts.append({"type": "input_text", "text": eff_text})
+    for img in images:
+        item: Dict[str, Any] = {
+            "type": "input_image",
+            "image_url": img["data_uri"],
+        }
+        if img.get("detail") in ("low", "high", "auto"):
+            item["detail"] = img["detail"]
+        parts.append(item)
+    return parts or [{"type": "input_text", "text": ""}]
+
+
+def build_anthropic_user_blocks(msg: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """构造 Anthropic /v1/messages 用户消息内容块数组（base64 image 块 + text 块）。"""
+    text, images = extract_message_text_and_images(msg)
+    blocks: List[Dict[str, Any]] = []
+    for img in images:
+        if img.get("b64"):
+            blocks.append({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": img["mime"],
+                    "data": img["b64"],
+                },
+            })
+        elif img.get("data_uri", "").startswith(("https://", "http://")):
+            blocks.append({
+                "type": "image",
+                "source": {
+                    "type": "url",
+                    "url": img["data_uri"],
+                },
+            })
+    if text.strip():
+        blocks.append({"type": "text", "text": text})
+    elif blocks:
+        blocks.append({"type": "text", "text": "请查看并分析附带的图片。"})
+    return blocks
+
+
+def messages_have_images(messages: List[Dict[str, Any]]) -> bool:
+    """快速判断消息列表是否包含可发送的多模态图片。"""
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        _, imgs = extract_message_text_and_images(m)
+        if imgs:
+            return True
+    return False
+
+
+def strip_images_from_messages(
+    messages: List[Dict[str, Any]],
+    *,
+    fallback_note: str = "当前模型不支持直接识图，已自动降级为纯文本",
+) -> List[Dict[str, Any]]:
+    """将消息列表中的全部多模态图片降级为清晰纯文本占位说明（供不支持识图的纯文本模型自动重试）。"""
+    out: List[Dict[str, Any]] = []
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        text, imgs = extract_message_text_and_images(m)
+        copied = {k: v for k, v in m.items() if k not in ("images", "_hydrated_images")}
+        if imgs:
+            names = [str(im.get("name") or f"image_{idx + 1}").strip() for idx, im in enumerate(imgs)]
+            tag = f"[附带 {len(imgs)} 张图片: {', '.join(names)} — {fallback_note}]"
+            copied["content"] = f"{text}\n\n{tag}".strip() if text.strip() else tag
+        elif isinstance(copied.get("content"), list):
+            copied["content"] = text
+        out.append(copied)
+    return out
+
+
+def is_vision_unsupported_error(status_code: int, error_text: str) -> bool:
+    """判定上游 HTTP 报错是否明确为「当前模型/渠道不支持多模态识图」。"""
+    if status_code not in (400, 415, 422):
+        return False
+    low = str(error_text or "").lower()
+    if not low:
+        return False
+    if any(marker in low for marker in _VISION_UNSUPPORTED_MARKERS):
+        return True
+    if "expected a string" in low or "must be a string" in low:
+        if any(k in low for k in ("tool_calls", "arguments", "function", "tools")):
+            return False
+        if any(k in low for k in ("content", "image", "array", "messages")):
+            return True
+    if "unsupported content type" in low or "invalid content type" in low:
+        if any(k in low for k in ("header", "application/json", "multipart")):
+            return False
+        if any(k in low for k in ("image", "block", "content[", "image_url", "input_image", "multimodal")):
+            return True
+    return False
+
+
+def redact_base64_images_for_log(obj: Any, *, max_depth: int = 12) -> Any:
+    """在记录 LLM 请求日志/trace 前折叠大块 base64 图片负载，避免撑爆 32KB 日志缓冲。"""
+    if max_depth <= 0:
+        return obj
+    if isinstance(obj, str):
+        if obj.startswith("data:image/") and ";base64," in obj[:64]:
+            head, b64 = obj.split(";base64,", 1)
+            return f"{head};base64,[IMAGE_BASE64_OMITTED:{len(b64)}chars]"
+        if "data:image/" in obj.lower() and ";base64," in obj.lower():
+            return _LOG_DATA_URI_RE.sub(
+                lambda m: f"{m.group(1)}[IMAGE_BASE64_OMITTED:{len(m.group(2))}chars]",
+                obj,
+            )
+        return obj
+    if isinstance(obj, list):
+        return [redact_base64_images_for_log(x, max_depth=max_depth - 1) for x in obj]
+    if isinstance(obj, dict):
+        if (
+            str(obj.get("type") or "").lower() == "base64"
+            and isinstance(obj.get("data"), str)
+            and len(obj["data"]) > 128
+            and str(obj.get("media_type") or "").lower().startswith("image/")
+        ):
+            return {
+                **obj,
+                "data": f"[IMAGE_BASE64_OMITTED:{len(obj['data'])}chars]",
+            }
+        if (
+            isinstance(obj.get("b64"), str)
+            and len(obj["b64"]) > 128
+            and (
+                str(obj.get("mime") or obj.get("media_type") or "").lower().startswith("image/")
+                or str(obj.get("data_uri") or "").lower().startswith("data:image/")
+            )
+        ):
+            return {
+                k: (
+                    f"[IMAGE_BASE64_OMITTED:{len(v)}chars]"
+                    if k == "b64"
+                    else redact_base64_images_for_log(v, max_depth=max_depth - 1)
+                )
+                for k, v in obj.items()
+            }
+        return {k: redact_base64_images_for_log(v, max_depth=max_depth - 1) for k, v in obj.items()}
+    return obj
+
 

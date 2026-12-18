@@ -200,7 +200,7 @@ def test_llm_profiles_crud_keys_models_and_session_override(tmp_path, monkeypatc
         assert st_u == 200
         u_res = json.loads(raw_u)
         assert u_res["ok"] is True and u_res["file"]["name"] == "sample.txt"
-        assert (res_dir / "agent_uploads" / sid / "sample.txt").read_bytes() == b"hello registerhub"
+        assert (sess_dir / sid / "uploads" / "sample.txt").read_bytes() == b"hello registerhub"
 
         # /btw side-question SSE emits item in done payload
         monkeypatch.setattr(

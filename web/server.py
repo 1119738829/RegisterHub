@@ -38,7 +38,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -1514,6 +1514,32 @@ class LiteRequestHandler(BaseHTTPRequestHandler):
             self._send_json(exp)
             return
 
+        m_ag_file = re.fullmatch(r"/api/agent/sessions/([A-Za-z0-9_-]+)/files/(.+)", path)
+        if m_ag_file:
+            sid = m_ag_file.group(1)
+            raw_sub = unquote(m_ag_file.group(2))
+            sess = agent_manager.get_session(sid)
+            if not sess:
+                self._send_json({"ok": False, "error": "Agent session not found"}, status=404)
+                return
+            try:
+                target, mime = agent_manager.resolve_session_file(sid, raw_sub)
+            except ValueError as ve:
+                self._send_json({"ok": False, "error": str(ve)}, status=400)
+                return
+            except FileNotFoundError as fnf:
+                self._send_json({"ok": False, "error": str(fnf)}, status=404)
+                return
+            data = target.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
         m_ag_get = re.fullmatch(r"/api/agent/sessions/([A-Za-z0-9_-]+)", path)
         if m_ag_get:
             sess = agent_manager.get_session(m_ag_get.group(1))
@@ -2182,6 +2208,7 @@ class LiteRequestHandler(BaseHTTPRequestHandler):
             llm_eff = body.get("llm_reasoning_effort") if "llm_reasoning_effort" in body else None
             mode = str(body.get("mode") or "steer").strip().lower()
             goal_mode = bool(body.get("goal_mode", False))
+            raw_images = body.get("images") if isinstance(body.get("images"), list) else None
             try:
                 res = agent_manager.send_message(
                     sid,
@@ -2192,13 +2219,14 @@ class LiteRequestHandler(BaseHTTPRequestHandler):
                     llm_reasoning_effort=str(llm_eff) if llm_eff is not None else None,
                     mode=mode,
                     goal_mode=goal_mode,
+                    images=raw_images,
                 )
                 if isinstance(res.get("session"), dict):
                     res["session"] = studio_bridge.enrich_agent_detail(res["session"])
                 self._send_json(res)
             except KeyError as ke:
                 self._send_json({"ok": False, "error": str(ke)}, status=404)
-            except ValueError as ve:
+            except (ValueError, FileNotFoundError) as ve:
                 self._send_json({"ok": False, "error": str(ve)}, status=400)
             except RuntimeError as re_err:
                 self._send_json({"ok": False, "error": str(re_err)}, status=409)

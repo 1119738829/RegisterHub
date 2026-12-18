@@ -31,12 +31,6 @@ _HEALTH_CACHE: Dict[str, Any] = {"ts": 0.0, "payload": None}
 _HEALTH_CACHE_TTL_S = 30.0
 _SIDE_QUESTION_HEARTBEAT_S = 10.0
 
-_SAFE_UPLOAD_EXTS = frozenset({
-    ".har", ".json", ".jsonl", ".txt", ".log", ".md", ".csv", ".tsv",
-    ".xml", ".yaml", ".yml", ".html", ".htm", ".css", ".js", ".ts", ".py",
-    ".ini", ".cfg", ".conf", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf",
-})
-
 _BUILTIN_STORE_LOCK = threading.Lock()
 _BUILTIN_MAIL_STORES: Dict[str, Any] = {}
 _BUILTIN_PROXY_STORES: Dict[str, Any] = {}
@@ -472,14 +466,17 @@ def enrich_agent_detail(detail: Dict[str, Any]) -> Dict[str, Any]:
         et = str(ev.get("type") or "")
         ts = str(ev.get("ts") or "")
         if et == "user_msg":
-            messages.append({
+            u_entry: Dict[str, Any] = {
                 "id": str(ev.get("id") or f"m_u_{idx}"),
                 "role": "user",
                 "content": str(ev.get("content") or ""),
                 "steered": bool(ev.get("steered")),
                 "goal": bool(ev.get("goal")),
                 "ts": ts,
-            })
+            }
+            if isinstance(ev.get("images"), list) and ev["images"]:
+                u_entry["images"] = [dict(im) for im in ev["images"] if isinstance(im, dict)]
+            messages.append(u_entry)
         elif et == "assistant_msg":
             msg_item: Dict[str, Any] = {
                 "id": str(ev.get("id") or f"m_a_{idx}"),
@@ -2630,7 +2627,18 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
             handler._send_json({"ok": False, "error": "Agent session not found"}, status=404)
             return True
         question = str(body.get("question") or "").strip()
-        if not question:
+        raw_images = body.get("images") if isinstance(body.get("images"), list) else None
+        if raw_images:
+            from core.ai_agent import _normalize_session_image_refs
+
+            try:
+                norm_imgs = _normalize_session_image_refs(sid, raw_images, question)
+            except (ValueError, FileNotFoundError) as ve:
+                handler._send_json({"ok": False, "error": str(ve)}, status=400)
+                return True
+        else:
+            norm_imgs = []
+        if not question and not norm_imgs:
             handler._send_json({"ok": False, "error": "提问内容不能为空"}, status=400)
             return True
 
@@ -2675,6 +2683,7 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
                     llm_model=mod_ov,
                     llm_reasoning_effort=effort_ov,
                     max_steps=max_steps_ov,
+                    images=raw_images,
                     on_event=_enqueue,
                     stop_event=stop_ev,
                 )
@@ -2726,6 +2735,7 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
                 max_steps_ov_sync = max(0, min(1000, int(raw_ms)))
             except (TypeError, ValueError):
                 max_steps_ov_sync = 24
+        raw_images_sync = body.get("images") if isinstance(body.get("images"), list) else None
         try:
             res = srv.agent_manager.ask_side_question(
                 sid,
@@ -2734,6 +2744,7 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
                 llm_model=str(body.get("llm_model") or ""),
                 llm_reasoning_effort=str(body.get("llm_reasoning_effort") or body.get("reasoning_effort") or ""),
                 max_steps=max_steps_ov_sync,
+                images=raw_images_sync,
             )
             handler._send_json(res)
         except KeyError as e:
@@ -2745,51 +2756,15 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
     m_ag_up = re.fullmatch(r"/api/agent/sessions/([A-Za-z0-9_-]+)/upload", path)
     if m_ag_up:
         sid = m_ag_up.group(1)
-        sess = srv.agent_manager.get_session(sid)
-        if not sess:
-            handler._send_json({"ok": False, "error": "Agent session not found"}, status=404)
-            return True
-        raw_name = Path(str(body.get("filename") or body.get("name") or "upload.txt")).name
-        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).strip("._") or "upload.txt"
-        ext = Path(safe_name).suffix.lower()
-        if not ext or ext not in _SAFE_UPLOAD_EXTS:
-            handler._send_json({"ok": False, "error": f"不支持的附件扩展名: {ext or '(无)'}"}, status=400)
-            return True
-        b64 = str(body.get("content_b64") or body.get("content_base64") or "").strip()
-        if b64.startswith("data:") and ";base64," in b64:
-            b64 = b64.split(";base64,", 1)[1]
-        b64 = re.sub(r"\s+", "", b64)
-        if not b64:
-            handler._send_json({"ok": False, "error": "附件内容不能为空"}, status=400)
-            return True
+        filename = str(body.get("filename") or body.get("name") or "")
+        content_b64 = str(body.get("content_b64") or body.get("content_base64") or "")
         try:
-            data = base64.b64decode(b64, validate=True)
-        except Exception as e:
-            handler._send_json({"ok": False, "error": f"附件编码非法: {e}"}, status=400)
-            return True
-        if len(data) > 5 * 1024 * 1024:
-            handler._send_json({"ok": False, "error": "附件超过 5MB 上限"}, status=400)
-            return True
-        up_dir = (srv.RESULTS_DIR / "agent_uploads" / sid).resolve()
-        up_dir.mkdir(parents=True, exist_ok=True)
-        dest = (up_dir / safe_name).resolve()
-        if dest.parent != up_dir:
-            handler._send_json({"ok": False, "error": "非法附件路径"}, status=400)
-            return True
-        dest.write_bytes(data)
-        rel_path = f"results/agent_uploads/{sid}/{safe_name}"
-        file_meta = {
-            "name": safe_name,
-            "path": rel_path,
-            "size_bytes": len(data),
-            "uploaded_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        }
-        with sess._lock:
-            sess.uploads = [u for u in sess.uploads if u.get("name") != safe_name]
-            sess.uploads.append(file_meta)
-        sess.emit("file_uploaded", file=dict(file_meta))
-        sess.persist()
-        handler._send_json({"ok": True, "file": file_meta})
+            res = srv.agent_manager.upload_session_file(sid, filename, content_b64)
+            handler._send_json(res)
+        except KeyError:
+            handler._send_json({"ok": False, "error": "Agent session not found"}, status=404)
+        except ValueError as ve:
+            handler._send_json({"ok": False, "error": str(ve)}, status=400)
         return True
 
     m_ag_compact = re.fullmatch(r"/api/agent/sessions/([A-Za-z0-9_-]+)/compact", path)

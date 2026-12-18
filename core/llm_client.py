@@ -26,6 +26,16 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse, urlsplit
 
+from core.llm_context import (
+    build_anthropic_user_blocks,
+    build_openai_chat_user_content,
+    build_openai_responses_user_content,
+    extract_message_text_and_images,
+    is_vision_unsupported_error,
+    messages_have_images,
+    redact_base64_images_for_log,
+    strip_images_from_messages,
+)
 from core.net_guard import (
     PrivateAddressBlockedError,
     validate_public_http_url,
@@ -256,7 +266,7 @@ def _extract_sse_error_code(err_obj: Any) -> Optional[int]:
 
 
 def _prepare_openai_chat_messages(messages: List[Dict[str, Any]], system_prompt: str) -> List[Dict[str, Any]]:
-    """构造 OpenAI Chat 请求消息：剥离跨轮历史 reasoning_content，仅保留并清洗当前用户轮次的同轮思考链。"""
+    """构造 OpenAI Chat 请求消息：剥离跨轮历史 reasoning_content，仅保留并清洗当前用户轮次的同轮思考链，并编码多模态图片。"""
     out: List[Dict[str, Any]] = []
     if system_prompt:
         out.append({"role": "system", "content": system_prompt})
@@ -272,7 +282,12 @@ def _prepare_openai_chat_messages(messages: List[Dict[str, Any]], system_prompt:
         raw_th = entry.pop("thinking", None)
         raw_r = entry.pop("reasoning", None)
         entry.pop("thinking_blocks", None)
-        if entry.get("role") == "assistant" and idx > last_user_idx:
+        entry.pop("_hydrated_images", None)
+        entry.pop("images", None)
+        entry.pop("_vision_synthetic", None)
+        if entry.get("role") == "user" and not entry.get("tool_calls"):
+            entry["content"] = build_openai_chat_user_content(m)
+        elif entry.get("role") == "assistant" and idx > last_user_idx:
             raw_reason = (
                 raw_rc
                 if str(raw_rc or "").strip()
@@ -836,8 +851,14 @@ def _openai_messages_to_anthropic(messages: List[Dict[str, Any]], system_prompt:
                 "tool_use_id": str(m.get("tool_call_id") or "call_1"),
                 "content": str(m.get("content") or ""),
             }
-            if out and out[-1]["role"] == "user" and isinstance(out[-1]["content"], list):
-                out[-1]["content"].append(block)
+            if out and out[-1]["role"] == "user":
+                if isinstance(out[-1]["content"], list):
+                    out[-1]["content"].append(block)
+                else:
+                    prev_txt = str(out[-1]["content"] or "")
+                    merged_t: List[Dict[str, Any]] = [{"type": "text", "text": prev_txt}] if prev_txt.strip() else []
+                    merged_t.append(block)
+                    out[-1]["content"] = merged_t
             else:
                 out.append({"role": "user", "content": [block]})
             continue
@@ -881,11 +902,25 @@ def _openai_messages_to_anthropic(messages: List[Dict[str, Any]], system_prompt:
                 })
             out.append({"role": "assistant", "content": blocks or [{"type": "text", "text": " "}]})
             continue
-        txt = _extract_content_text(m.get("content"))
-        if out and out[-1]["role"] == "user" and isinstance(out[-1]["content"], list):
-            out[-1]["content"].append({"type": "text", "text": txt or " "})
+        user_blocks = build_anthropic_user_blocks(m)
+        has_img_blk = any(isinstance(b, dict) and b.get("type") == "image" for b in user_blocks)
+        if not user_blocks:
+            user_blocks = [{"type": "text", "text": " "}]
+        if out and out[-1]["role"] == "user":
+            prev_c = out[-1]["content"]
+            if isinstance(prev_c, list):
+                prev_c.extend(user_blocks)
+            else:
+                prev_txt = str(prev_c or "")
+                merged_u: List[Dict[str, Any]] = []
+                if prev_txt:
+                    merged_u.append({"type": "text", "text": prev_txt})
+                merged_u.extend(user_blocks)
+                out[-1]["content"] = merged_u
+        elif has_img_blk:
+            out.append({"role": "user", "content": user_blocks})
         else:
-            out.append({"role": "user", "content": txt or " "})
+            out.append({"role": "user", "content": str(user_blocks[0].get("text") or " ")})
     return "\n\n".join(p for p in sys_parts if p), out
 
 
@@ -939,7 +974,11 @@ def _openai_messages_to_responses_input(messages: List[Dict[str, Any]]) -> List[
                     "arguments": args,
                 })
             continue
-        items.append({"role": "user", "content": _extract_content_text(m.get("content"))})
+        user_txt, user_imgs = extract_message_text_and_images(m)
+        if user_imgs:
+            items.append({"role": "user", "content": build_openai_responses_user_content(m)})
+        else:
+            items.append({"role": "user", "content": user_txt})
     return items
 
 
@@ -1124,27 +1163,31 @@ def _check_truncated_tool_calls(tool_calls: List[Dict[str, Any]], stop_reason: s
     return False
 
 
-def _sanitize_body_for_log(obj: Any, *, max_str: int = 2000, max_depth: int = 6) -> Any:
-    if max_depth <= 0:
-        return "... [depth limit]"
-    if isinstance(obj, str):
-        cleaned = _SECRET_VAL_RE.sub("[REDACTED]", obj)
-        return cleaned if len(cleaned) <= max_str else (cleaned[:max_str] + "... [truncated]")
-    if isinstance(obj, list):
-        return [_sanitize_body_for_log(x, max_str=max_str, max_depth=max_depth - 1) for x in obj[:40]]
-    if isinstance(obj, dict):
-        out: Dict[str, Any] = {}
-        for idx, (k, v) in enumerate(obj.items()):
-            if idx >= 50:
-                out["_truncated_keys"] = True
-                break
-            kl = str(k).lower()
-            if kl in ("api_key", "authorization", "x-api-key", "password", "secret"):
-                out[str(k)] = "[REDACTED]"
-            else:
-                out[str(k)] = _sanitize_body_for_log(v, max_str=max_str, max_depth=max_depth - 1)
-        return out
-    return obj
+def _sanitize_body_for_log(obj: Any, *, max_str: int = 2000, max_depth: int = 8) -> Any:
+    def _walk(cur: Any, depth: int) -> Any:
+        if depth <= 0:
+            return "... [depth limit]"
+        if isinstance(cur, str):
+            cleaned = _SECRET_VAL_RE.sub("[REDACTED]", cur)
+            return cleaned if len(cleaned) <= max_str else (cleaned[:max_str] + "... [truncated]")
+        if isinstance(cur, list):
+            return [_walk(x, depth - 1) for x in cur[:40]]
+        if isinstance(cur, dict):
+            out: Dict[str, Any] = {}
+            for idx, (k, v) in enumerate(cur.items()):
+                if idx >= 50:
+                    out["_truncated_keys"] = True
+                    break
+                kl = str(k).lower()
+                if kl in ("api_key", "authorization", "x-api-key", "password", "secret"):
+                    out[str(k)] = "[REDACTED]"
+                else:
+                    out[str(k)] = _walk(v, depth - 1)
+            return out
+        return cur
+
+    redacted = redact_base64_images_for_log(obj, max_depth=max(max_depth + 2, 10))
+    return _walk(redacted, max_depth)
 
 
 def _build_request_spec(
@@ -1202,7 +1245,7 @@ def _build_request_spec(
                     if not isinstance(blk, dict):
                         continue
                     btype = blk.get("type")
-                    if (btype == "text" and str(blk.get("text") or "").strip()) or btype == "tool_result":
+                    if (btype == "text" and str(blk.get("text") or "").strip()) or btype in ("tool_result", "image"):
                         copied_blocks[b_idx] = {**blk, "cache_control": {"type": "ephemeral"}}
                         last_msg["content"] = copied_blocks
                         anth_msgs[-1] = last_msg
@@ -1540,8 +1583,10 @@ def chat_completion(
     t_start = time.perf_counter()
     cfg = _merge_runtime_config(config_override, config_path=config_path)
     max_tok = max_tokens_override if max_tokens_override is not None else cfg["max_tokens"]
+    eff_messages = messages
+    vision_fallback_used = False
     fmt, endpoint, headers, payload = _build_request_spec(
-        messages, tools, system_prompt, cfg, int(max_tok), stream=False
+        eff_messages, tools, system_prompt, cfg, int(max_tok), stream=False
     )
 
     try:
@@ -1569,7 +1614,20 @@ def chat_completion(
                 raw_bytes = resp.read()
             break
         except urllib.error.HTTPError as he:
-            err_s = sanitize_error_text(f"HTTP {he.code}: {_parse_http_error(he)}")
+            err_detail = _parse_http_error(he)
+            if (
+                not vision_fallback_used
+                and is_vision_unsupported_error(he.code, err_detail)
+                and messages_have_images(eff_messages)
+            ):
+                vision_fallback_used = True
+                eff_messages = strip_images_from_messages(eff_messages)
+                fmt, endpoint, headers, payload = _build_request_spec(
+                    eff_messages, tools, system_prompt, cfg, int(max_tok), stream=False
+                )
+                req_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                continue
+            err_s = sanitize_error_text(f"HTTP {he.code}: {err_detail}")
             _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
             raise LLMClientError(err_s, status_code=he.code) from he
         except urllib.error.URLError as ue:
@@ -1638,6 +1696,8 @@ def chat_completion(
         req_body=payload,
         resp_body={"content": res["content"][:2000], "thinking": res["thinking"][:1000], "tool_calls": res["tool_calls"], "usage": res["usage"]},
     )
+    if vision_fallback_used:
+        res["vision_fallback"] = True
     return res
 
 
@@ -1724,15 +1784,27 @@ def stream_chat_completion(
             if stop_event is not None and stop_event.is_set():
                 return _make_aborted_res()
             raise
+        if res.get("vision_fallback"):
+            _fire({
+                "type": "llm_notice",
+                "kind": "vision_fallback",
+                "level": "warn",
+                "title": f"[{prof_name}] 当前模型不支持直接识图，已自动降级为纯文本重试",
+                "detail": "附带图片已转为纯文本占位说明，如需识图请切换多模态模型",
+                "profile_name": prof_name,
+                "model": str(res.get("model") or cfg["model"]),
+            })
         if res.get("thinking"):
             _fire({"type": "thinking_delta", "delta": str(res["thinking"])})
         if res.get("content"):
             _fire({"type": "text_delta", "delta": str(res["content"])})
         return res
 
+    eff_messages = messages
+    vision_fallback_used = False
     include_stream_opts = True
     fmt, endpoint, headers, payload = _build_request_spec(
-        messages, tools, system_prompt, cfg, int(max_tok), stream=True, include_stream_options=include_stream_opts
+        eff_messages, tools, system_prompt, cfg, int(max_tok), stream=True, include_stream_options=include_stream_opts
     )
     try:
         _guard_live_endpoint_dns(endpoint)
@@ -1767,10 +1839,31 @@ def stream_chat_completion(
             resp = _open_stream(payload)
         except urllib.error.HTTPError as he:
             err_detail = _parse_http_error(he)
+            if (
+                not vision_fallback_used
+                and is_vision_unsupported_error(he.code, err_detail)
+                and messages_have_images(eff_messages)
+            ):
+                vision_fallback_used = True
+                eff_messages = strip_images_from_messages(eff_messages)
+                fmt, endpoint, headers, payload = _build_request_spec(
+                    eff_messages, tools, system_prompt, cfg, int(max_tok), stream=True, include_stream_options=include_stream_opts
+                )
+                _fire({
+                    "type": "llm_notice",
+                    "kind": "vision_fallback",
+                    "level": "warn",
+                    "title": f"[{prof_name}] 当前模型不支持直接识图，已自动降级为纯文本重试",
+                    "detail": sanitize_error_text(f"HTTP {he.code}: {err_detail}"),
+                    "profile_name": prof_name,
+                    "model": cfg["model"],
+                    "status_code": he.code,
+                })
+                continue
             if fmt == "openai" and include_stream_opts and he.code == 400 and "stream_options" in err_detail.lower():
                 include_stream_opts = False
                 fmt, endpoint, headers, payload = _build_request_spec(
-                    messages, tools, system_prompt, cfg, int(max_tok), stream=True, include_stream_options=False
+                    eff_messages, tools, system_prompt, cfg, int(max_tok), stream=True, include_stream_options=False
                 )
                 continue
             err_s = f"HTTP {he.code}: {err_detail}"
@@ -1894,6 +1987,8 @@ def stream_chat_completion(
                         ttft_ms=res["ttft_ms"], tok_s=res["tok_s"], req_body=payload,
                         resp_body={"content": res["content"][:2000], "tool_calls": res["tool_calls"], "usage": res["usage"]},
                     )
+                    if vision_fallback_used:
+                        res["vision_fallback"] = True
                     return res
 
                 cur_event_name = ""
@@ -2396,6 +2491,33 @@ def stream_chat_completion(
 
         if retry_pre_first_token:
             continue
+        if (
+            sse_error
+            and first_token_at is None
+            and not content_parts
+            and not thinking_parts
+            and not tc_map
+            and not vision_fallback_used
+            and sse_error_code in (None, 400, 415, 422)
+            and is_vision_unsupported_error(sse_error_code or 400, sse_error)
+            and messages_have_images(eff_messages)
+        ):
+            vision_fallback_used = True
+            eff_messages = strip_images_from_messages(eff_messages)
+            fmt, endpoint, headers, payload = _build_request_spec(
+                eff_messages, tools, system_prompt, cfg, int(max_tok), stream=True, include_stream_options=include_stream_opts
+            )
+            _fire({
+                "type": "llm_notice",
+                "kind": "vision_fallback",
+                "level": "warn",
+                "title": f"[{prof_name}] 当前模型不支持直接识图，已自动降级为纯文本重试",
+                "detail": sanitize_error_text(sse_error),
+                "profile_name": prof_name,
+                "model": cfg["model"],
+                "status_code": sse_error_code or 400,
+            })
+            continue
         break
 
     from core.llm_context import split_inline_thinking_tags
@@ -2613,6 +2735,8 @@ def stream_chat_completion(
     }
     if stream_thinking_blocks:
         out_stream["thinking_blocks"] = stream_thinking_blocks
+    if vision_fallback_used:
+        out_stream["vision_fallback"] = True
     return out_stream
 
 

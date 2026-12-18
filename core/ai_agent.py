@@ -10,13 +10,14 @@ Strictly single-thread safe for Community Edition:
   - Step-level adapter checkpoints with one-click restore, persistent Guard Rules
     with human-in-the-loop approval gates, follow-up queue, `/goal` mode, and
     streaming `/btw` side questions.
-  - Exposes 23 pure-Community tools via Function Calling (zero private leaks).
+  - Exposes 24 pure-Community tools via Function Calling (zero private leaks).
 """
 
 from __future__ import annotations
 
 import ast
 import atexit
+import base64
 import collections
 import copy
 import difflib
@@ -44,6 +45,15 @@ from urllib.parse import urlparse
 
 from core import llm_client, llm_profiles
 from core.inspector import classify_captcha_visibility, classify_route_advice
+from core.llm_context import (
+    VISION_ALLOWED_MIMES,
+    VISION_DEFAULT_MAX_IMAGE_BYTES,
+    VISION_IMAGE_EXT_TO_MIME,
+    encode_image_file_to_part,
+    extract_message_text_and_images,
+    read_image_dimensions,
+    sniff_image_mime,
+)
 from core.session_handoff import (
     analyze_session_progress,
     build_handoff_llm_refine_prompt,
@@ -67,6 +77,18 @@ CONFIG_FILE = ROOT_DIR / "config.json"
 AGENT_SESSIONS_DIR = RESULTS_DIR / "agent_sessions"
 AGENT_SKILLS_DIR = ROOT_DIR / "skills"
 _SAFE_SKILL_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+_SAFE_UPLOAD_EXTS = frozenset({
+    ".har", ".json", ".txt", ".log", ".md", ".csv", ".py",
+    ".html", ".htm", ".xml", ".yaml", ".yml",
+    ".png", ".jpg", ".jpeg", ".webp", ".gif",
+})
+_MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+_MAX_HYDRATED_IMAGES_PER_REQUEST = 6
+_MAX_IMAGES_PER_MESSAGE = 6
+_IMAGE_TOKENS_ESTIMATE = 1200
+_SAFE_PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
+_UPLOAD_TAG_RE = re.compile(r"\[已上传附件[:：]\s*([^\]]+?)\]")
+_VISION_SYNTHETIC_PREFIX = "[view_image 视觉回传]"
 
 MAX_STEPS_PER_TURN = 0
 RUN_ADAPTER_TIMEOUT_S = 120
@@ -168,7 +190,7 @@ AGENT_SYSTEM_PROMPT = """你是 RegisterHub 开源社区版（单线程安全模
    - 严禁虚构成功或向 `account_data["api_key"]` 塞入 `"Active"`、`"OK"`、`"placeholder"` 等假占位符；发信不等于放行（必须验证真实进入工作区而非 Waitlist/激活码拦截）；短命一次性 Ticket 不等于持久凭据。
    - 对已有适配器做小改动优先用 `patch_adapter` 精准修补而非整文件重写。
 4. **双池与诊断工具协同**：排查网络/依赖与双池余量调 `check_infra`；管理本地邮箱/代理池、查收件箱提码调 `manage_builtin_mail` / `manage_builtin_proxies`；短时协议验证调 `run_scratch_python`。
-5. **实跑闭环与失败四象限归因**：写完或修完适配器后必须调用 `run_adapter_once` 单线程试跑 1 号并核对退出码、`accounts_delta` 与 `verify_accounts` 落盘结果；失败时立刻读 `read_failures` 精准归因（收不到码 ➔ 换 IP/邮箱域；已存在/域被拒 ➔ 换号/换域；人机盾 ➔ 查指纹/换 IP/接 CDP；提 Key 失败 ➔ 补提 Key 不废号）。
+5. **实跑闭环与失败四象限归因**：写完或修完适配器后必须调用 `run_adapter_once` 单线程试跑 1 号并核对退出码、`accounts_delta` 与 `verify_accounts` 落盘结果；失败时立刻读 `read_failures` 精准归因，必要时调用 `view_image` 查看报错截图或上传图片（收不到码 ➔ 换 IP/邮箱域；已存在/域被拒 ➔ 换号/换域；人机盾 ➔ 查指纹/换 IP/接 CDP；提 Key 失败 ➔ 补提 Key 不废号）。
 6. **高信号中文汇报格式**：严格单线程串行执行，不输出冗长排错碎碎念。在探测结束、遇硬阻塞或试跑收口时，按清晰结构直奔结论：
    - **【实现过程】**：单行链路，括号标明实际手段（如 `探测(协议) - 发码(内置邮箱池) - 注册与提Key(纯协议)`）。
    - **【这是个啥站？】**：一两句白话说明站点架构、鉴权与风控特征。
@@ -189,6 +211,7 @@ TOOL_META: Dict[str, Dict[str, str]] = {
     "read_core_file": {"label": "只读查看框架源码", "risk": "read", "category": "workspace"},
     "run_scratch_python": {"label": "运行临时 Python 诊断", "risk": "exec", "category": "debug"},
     "read_session_file": {"label": "读取会话上传附件", "risk": "read", "category": "session"},
+    "view_image": {"label": "查看本地截图/图片", "risk": "read", "category": "vision"},
     "analyze_har": {"label": "解析 HAR 抓包链路", "risk": "read", "category": "recon"},
     "check_infra": {"label": "诊断本地代理/环境", "risk": "read", "category": "infra"},
     "manage_builtin_mail": {"label": "管理内置邮箱池", "risk": "write", "category": "infra"},
@@ -350,7 +373,7 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_session_file",
-            "description": "安全读取当前会话上传的附件（如 .har、.json、.log、.txt）；省略 name 时列出当前会话全部已上传文件。",
+            "description": "安全读取当前会话上传的文本附件（如 .har、.json、.log、.txt）；省略 name 时列出当前会话全部已上传文件。图片附件请改用 view_image 查看。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -359,6 +382,36 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
                     "end_line": {"type": "integer", "description": "可选结束行号"},
                     "query": {"type": "string", "description": "可选关键词检索"},
                 },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "view_image",
+            "description": (
+                "读取并查看本地图片/截图内容（支持多模态识图）：仅允许读取当前会话 uploads/<文件名>、"
+                "captures/<文件名>，以及黑匣子报错截图 results/errors/<目录>/screenshot.png 或 results/snapshots/<文件名>.png。"
+                "调用后系统会在本轮工具结果之后自动附带图像供你观察分析。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "允许的相对图片路径（如 uploads/captcha.png、captures/page.png、results/errors/<case>/screenshot.png、results/snapshots/<name>.png）",
+                    },
+                    "detail": {
+                        "type": "string",
+                        "enum": ["auto", "low", "high"],
+                        "description": "视觉清晰度档位（默认 auto；看验证码或小字报错可传 high）",
+                    },
+                    "question": {
+                        "type": "string",
+                        "description": "可选：希望重点关注图片中的哪部分内容",
+                    },
+                },
+                "required": ["path"],
             },
         },
     },
@@ -1755,6 +1808,414 @@ def tool_run_scratch_python(
     }
 
 
+def _resolve_session_image_file(session_id: str, subpath: str) -> Tuple[Path, str]:
+    """严格沙盒校验并解析会话内安全图片路径（仅允许 uploads/ 与 captures/ 下的 PNG/JPEG/WebP/GIF）。"""
+    sid = str(session_id or "").strip()
+    if not _SAFE_SESSION_ID_RE.fullmatch(sid):
+        raise ValueError("非法会话 ID")
+    raw_sub = str(subpath or "").strip()
+    if not raw_sub or "\x00" in raw_sub or "\\" in raw_sub or ":" in raw_sub or raw_sub.startswith("/"):
+        raise ValueError(f"非法会话文件路径: {subpath!r}")
+    parts = raw_sub.split("/")
+    if len(parts) < 2 or any(not p for p in parts):
+        raise ValueError(f"非法会话文件路径: {subpath!r}")
+    if parts[0] not in ("uploads", "captures"):
+        raise ValueError("仅允许访问会话 uploads/ 或 captures/ 目录下的图片")
+    for seg in parts:
+        if seg in (".", "..") or ".." in seg or not _SAFE_PATH_SEGMENT_RE.fullmatch(seg):
+            raise ValueError(f"路径穿越或非法文件名被拦截: {subpath!r}")
+    ext = Path(parts[-1]).suffix.lower()
+    if ext not in VISION_IMAGE_EXT_TO_MIME:
+        raise ValueError(f"仅允许访问安全图片格式，拒绝扩展名: {ext or '(无)'}")
+
+    sessions_root = AGENT_SESSIONS_DIR.resolve()
+    sess_dir = (sessions_root / sid).resolve()
+    if sess_dir.parent != sessions_root:
+        raise ValueError("非法会话目录")
+    allowed_root = (sess_dir / parts[0]).resolve()
+    if allowed_root.parent != sess_dir:
+        raise ValueError("非法附件子目录")
+    target = sess_dir.joinpath(*parts).resolve()
+    if allowed_root not in target.parents:
+        raise ValueError("安全校验失败：路径越界被拦截")
+    if not target.is_file():
+        raise FileNotFoundError(f"会话图片不存在: {'/'.join(parts)}")
+    size = target.stat().st_size
+    if size <= 0:
+        raise ValueError("图片文件为空")
+    if size > VISION_DEFAULT_MAX_IMAGE_BYTES:
+        raise ValueError(f"图片超过大小限制 ({size} > {VISION_DEFAULT_MAX_IMAGE_BYTES} 字节)")
+    mime = sniff_image_mime(target.read_bytes()[:64], target.name)
+    if mime not in VISION_ALLOWED_MIMES:
+        raise ValueError(f"文件内容不是有效的 PNG/JPEG/WebP/GIF 图片: {target.name}")
+    return target, mime
+
+
+def _resolve_view_image_path(session_id: str, raw_path: str) -> Tuple[Path, str, str, str]:
+    """解析 view_image / 水合允许的本地图片路径，返回 (绝对路径, 真实MIME, 规范相对路径, 公开URL)。"""
+    sid = str(session_id or "").strip()
+    if not _SAFE_SESSION_ID_RE.fullmatch(sid):
+        raise ValueError("非法会话 ID")
+    raw = str(raw_path or "").strip()
+    if not raw or "\x00" in raw or ":" in raw or raw.startswith(("/", "\\")):
+        raise ValueError(f"非法图片路径: {raw_path!r}")
+    norm = raw.replace("\\", "/")
+    parts = norm.split("/")
+    if len(parts) < 2 or any(not p for p in parts):
+        raise ValueError(f"非法图片路径: {raw_path!r}")
+    for seg in parts:
+        if seg in (".", "..") or ".." in seg or not _SAFE_PATH_SEGMENT_RE.fullmatch(seg):
+            raise ValueError(f"路径穿越或非法路径段被拦截: {raw_path!r}")
+
+    # 1. 本会话 uploads/* 或 captures/*
+    if parts[0] in ("uploads", "captures"):
+        sub = "/".join(parts)
+        target, mime = _resolve_session_image_file(sid, sub)
+        return target, mime, sub, f"/api/agent/sessions/{sid}/files/{sub}"
+
+    # 2. 完整相对路径 results/agent_sessions/<current_sid>/(uploads|captures)/*
+    if len(parts) >= 5 and parts[0] == "results" and parts[1] == "agent_sessions":
+        if parts[2] != sid:
+            raise ValueError("安全拦截：禁止跨会话读取其他会话图片")
+        if parts[3] not in ("uploads", "captures"):
+            raise ValueError("仅允许访问本会话 uploads/ 或 captures/ 目录下的图片")
+        sub = "/".join(parts[3:])
+        target, mime = _resolve_session_image_file(sid, sub)
+        return target, mime, sub, f"/api/agent/sessions/{sid}/files/{sub}"
+
+    # 3. 黑匣子报错截图 results/errors/<case>/<image>
+    if len(parts) == 4 and parts[0] == "results" and parts[1] == "errors":
+        ext = Path(parts[3]).suffix.lower()
+        if ext not in VISION_IMAGE_EXT_TO_MIME:
+            raise ValueError(f"仅允许读取图片文件，拒绝扩展名: {ext or '(无)'}")
+        err_root = (RESULTS_DIR / "errors").resolve()
+        target = (err_root / parts[2] / parts[3]).resolve()
+        if err_root not in target.parents or target.parent.parent != err_root:
+            raise ValueError("安全校验失败：黑匣子截图路径越界")
+        if not target.is_file():
+            raise FileNotFoundError(f"黑匣子截图不存在: {norm}")
+        size = target.stat().st_size
+        if size <= 0 or size > VISION_DEFAULT_MAX_IMAGE_BYTES:
+            raise ValueError("图片文件为空或超过 5MB 大小限制")
+        mime = sniff_image_mime(target.read_bytes()[:64], target.name)
+        if mime not in VISION_ALLOWED_MIMES:
+            raise ValueError(f"文件内容不是有效的 PNG/JPEG/WebP/GIF 图片: {target.name}")
+        canon = f"results/errors/{parts[2]}/{parts[3]}"
+        return target, mime, canon, ""
+
+    # 4. 社区版失败快照 results/snapshots/<name>.png
+    if len(parts) == 3 and parts[0] == "results" and parts[1] == "snapshots":
+        ext = Path(parts[2]).suffix.lower()
+        if ext not in VISION_IMAGE_EXT_TO_MIME:
+            raise ValueError(f"仅允许读取图片文件，拒绝扩展名: {ext or '(无)'}")
+        snap_root = (RESULTS_DIR / "snapshots").resolve()
+        target = (snap_root / parts[2]).resolve()
+        if target.parent != snap_root:
+            raise ValueError("安全校验失败：快照路径越界")
+        if not target.is_file():
+            raise FileNotFoundError(f"失败快照不存在: {norm}")
+        size = target.stat().st_size
+        if size <= 0 or size > VISION_DEFAULT_MAX_IMAGE_BYTES:
+            raise ValueError("图片文件为空或超过 5MB 大小限制")
+        mime = sniff_image_mime(target.read_bytes()[:64], target.name)
+        if mime not in VISION_ALLOWED_MIMES:
+            raise ValueError(f"文件内容不是有效的 PNG/JPEG/WebP/GIF 图片: {target.name}")
+        canon = f"results/snapshots/{parts[2]}"
+        return target, mime, canon, f"/api/snapshots/{parts[2]}"
+
+    raise ValueError(
+        f"路径不在允许的识图沙盒内: {raw_path!r}"
+        "（仅允许 uploads/*、captures/*、results/errors/*/screenshot.png 或 results/snapshots/*.png）"
+    )
+
+
+def _extract_session_subpath_from_ref(session_id: str, raw_ref: Any, *, strict: bool = True) -> Tuple[str, str]:
+    """从显式 images 参数或 [已上传附件: ...] 文本提取 (subpath, detail)。"""
+    detail = "auto"
+    raw_cand = ""
+    if isinstance(raw_ref, dict):
+        d = str(raw_ref.get("detail") or "auto").strip().lower()
+        if d in ("auto", "low", "high"):
+            detail = d
+        for k in ("subpath", "path", "url", "name"):
+            v = str(raw_ref.get(k) or "").strip()
+            if v:
+                raw_cand = v
+                break
+    elif isinstance(raw_ref, str):
+        raw_cand = raw_ref.strip()
+    if not raw_cand:
+        if strict:
+            raise ValueError("图片引用缺少路径或文件名")
+        return "", detail
+
+    # Strip trailing parenthetical metadata such as "cap.png (12KB)" from [已上传附件: ...] tags
+    if not strict and " (" in raw_cand:
+        raw_cand = raw_cand.split(" (", 1)[0].strip()
+
+    # Check API file URL pattern: /api/agent/sessions/<sid>/files/<subpath>
+    m_url = re.fullmatch(r"/api/agent/sessions/([A-Za-z0-9_-]+)/files/(.+)", raw_cand)
+    if m_url:
+        if m_url.group(1) != session_id:
+            if strict:
+                raise ValueError("安全拦截：禁止引用其他会话的图片附件")
+            return "", detail
+        return m_url.group(2).strip(), detail
+
+    if "\\" in raw_cand or ":" in raw_cand or "\x00" in raw_cand or raw_cand.startswith("/"):
+        if strict:
+            raise ValueError(f"非法图片路径引用: {raw_cand!r}")
+        return "", detail
+
+    parts = raw_cand.split("/")
+    if any(p in (".", "..") or ".." in p for p in parts):
+        if strict:
+            raise ValueError(f"图片路径穿越被拦截: {raw_cand!r}")
+        return "", detail
+
+    if parts[0] in ("uploads", "captures") and len(parts) >= 2:
+        return raw_cand, detail
+
+    if len(parts) >= 5 and parts[0] == "results" and parts[1] == "agent_sessions":
+        if parts[2] != session_id:
+            if strict:
+                raise ValueError("安全拦截：禁止引用其他会话的图片附件")
+            return "", detail
+        if parts[3] in ("uploads", "captures"):
+            return "/".join(parts[3:]), detail
+        if strict:
+            raise ValueError(f"非法图片路径引用: {raw_cand!r}")
+        return "", detail
+
+    if len(parts) == 1:
+        ext = Path(parts[0]).suffix.lower()
+        if ext in VISION_IMAGE_EXT_TO_MIME:
+            return f"uploads/{parts[0]}", detail
+        if strict:
+            raise ValueError(f"不支持的图片附件格式: {parts[0]!r}")
+        return "", detail
+
+    if strict:
+        raise ValueError(f"非法图片路径引用: {raw_cand!r}")
+    return "", detail
+
+
+def _normalize_session_image_refs(
+    session_id: str,
+    raw_images: Any = None,
+    text: str = "",
+) -> List[Dict[str, Any]]:
+    """归一化并校验消息携带的图片引用，仅返回轻量元数据（严禁包含 base64）。"""
+    refs: List[Dict[str, Any]] = []
+    seen_subpaths: set[str] = set()
+
+    def _add_candidate(cand: Any, *, strict: bool) -> None:
+        if len(refs) >= _MAX_IMAGES_PER_MESSAGE:
+            return
+        sub, detail = _extract_session_subpath_from_ref(session_id, cand, strict=strict)
+        if not sub or sub in seen_subpaths:
+            return
+        try:
+            fpath, mime = _resolve_session_image_file(session_id, sub)
+        except (ValueError, FileNotFoundError):
+            if strict:
+                raise
+            return
+        raw_bytes = fpath.read_bytes()
+        w, h = read_image_dimensions(raw_bytes)
+        seen_subpaths.add(sub)
+        refs.append({
+            "name": fpath.name,
+            "subpath": sub,
+            "path": sub,
+            "url": f"/api/agent/sessions/{session_id}/files/{sub}",
+            "mime": mime,
+            "size_bytes": len(raw_bytes),
+            "width": w,
+            "height": h,
+            "detail": detail,
+        })
+
+    if isinstance(raw_images, list):
+        for item in raw_images[: _MAX_IMAGES_PER_MESSAGE * 2]:
+            _add_candidate(item, strict=True)
+
+    if text:
+        for tag in _UPLOAD_TAG_RE.findall(str(text)):
+            _add_candidate(tag.strip(), strict=False)
+
+    return refs
+
+
+def _strip_ephemeral_image_bytes(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """持久化前剥离一切临时水合的 base64/data_uri 图片字节，仅保留轻量路径引用。"""
+    out: List[Dict[str, Any]] = []
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        copied = {k: v for k, v in m.items() if k != "_hydrated_images"}
+        raw_imgs = copied.get("images")
+        if isinstance(raw_imgs, list):
+            clean_imgs: List[Dict[str, Any]] = []
+            for it in raw_imgs:
+                if isinstance(it, dict):
+                    clean_imgs.append({
+                        k: v
+                        for k, v in it.items()
+                        if k not in ("b64", "data_uri", "data", "source", "image_url")
+                    })
+            if clean_imgs:
+                copied["images"] = clean_imgs
+            else:
+                copied.pop("images", None)
+        out.append(copied)
+    return out
+
+
+def _hydrate_messages_for_llm(
+    session_id: str,
+    messages: List[Dict[str, Any]],
+    *,
+    max_images: int = _MAX_HYDRATED_IMAGES_PER_REQUEST,
+) -> List[Dict[str, Any]]:
+    """发往 LLM 前按需水合最近最多 `max_images` 张图片（纯拷贝，绝不污染内存持久化历史）。"""
+    has_any_imgs = any(
+        isinstance(m, dict)
+        and m.get("role") == "user"
+        and (
+            (isinstance(m.get("images"), list) and bool(m["images"]))
+            or (isinstance(m.get("_hydrated_images"), list) and bool(m["_hydrated_images"]))
+        )
+        for m in messages
+    )
+    if not has_any_imgs:
+        return messages
+
+    remaining = max(0, int(max_images))
+    selected_by_idx: Dict[int, List[Dict[str, Any]]] = {}
+    for idx in range(len(messages) - 1, -1, -1):
+        if remaining <= 0:
+            break
+        m = messages[idx]
+        if not isinstance(m, dict) or m.get("role") != "user":
+            continue
+        pre_hyd = m.get("_hydrated_images")
+        if isinstance(pre_hyd, list) and pre_hyd:
+            take = [dict(x) for x in pre_hyd[-remaining:] if isinstance(x, dict)]
+            if take:
+                selected_by_idx[idx] = take
+                remaining -= len(take)
+            continue
+        raw_imgs = m.get("images")
+        if not isinstance(raw_imgs, list) or not raw_imgs:
+            continue
+        picked_rev: List[Dict[str, Any]] = []
+        for ref in reversed(raw_imgs):
+            if remaining <= 0:
+                break
+            if not isinstance(ref, dict):
+                continue
+            cand_path = str(ref.get("subpath") or ref.get("path") or ref.get("name") or "").strip()
+            if not cand_path:
+                continue
+            try:
+                fpath, _mime, canon_path, pub_url = _resolve_view_image_path(session_id, cand_path)
+                part = encode_image_file_to_part(
+                    fpath,
+                    detail=str(ref.get("detail") or "auto"),
+                    name=str(ref.get("name") or fpath.name),
+                    subpath=canon_path,
+                    url=str(ref.get("url") or pub_url),
+                )
+                picked_rev.append(part)
+                remaining -= 1
+            except Exception:
+                continue
+        if picked_rev:
+            picked_rev.reverse()
+            selected_by_idx[idx] = picked_rev
+
+    out: List[Dict[str, Any]] = []
+    for idx, m in enumerate(messages):
+        if not isinstance(m, dict):
+            continue
+        if idx in selected_by_idx:
+            copied = {k: v for k, v in m.items() if k not in ("images", "_hydrated_images")}
+            copied["_hydrated_images"] = selected_by_idx[idx]
+            out.append(copied)
+        elif isinstance(m.get("images"), list) and m["images"]:
+            copied = {k: v for k, v in m.items() if k not in ("images", "_hydrated_images")}
+            if not str(copied.get("content") or "").strip():
+                names = [str(im.get("name") or "image") for im in m["images"] if isinstance(im, dict)]
+                copied["content"] = f"[早期附带图片已省略: {', '.join(names)}]"
+            out.append(copied)
+        else:
+            out.append(m)
+    return out
+
+
+def tool_view_image(
+    session_id: str,
+    path: str,
+    *,
+    detail: str = "auto",
+    question: str = "",
+) -> Dict[str, Any]:
+    """Tool: Inspect a local session image or blackbox error screenshot (strictly sandboxed)."""
+    try:
+        target, mime, canon_path, pub_url = _resolve_view_image_path(session_id, path)
+    except (ValueError, FileNotFoundError) as exc:
+        return {"ok": False, "path": str(path or ""), "error": str(exc)}
+    except Exception as exc:
+        return {"ok": False, "path": str(path or ""), "error": f"图片读取失败: {exc}"}
+
+    try:
+        raw = target.read_bytes()
+    except OSError as exc:
+        return {"ok": False, "path": canon_path, "error": f"读取图片文件失败: {exc}"}
+
+    w, h = read_image_dimensions(raw)
+    eff_detail = str(detail or "auto").strip().lower()
+    if eff_detail not in ("auto", "low", "high"):
+        eff_detail = "auto"
+    clean_q = str(question or "").strip()[:300]
+    attach_ref: Dict[str, Any] = {
+        "name": target.name,
+        "subpath": canon_path,
+        "path": canon_path,
+        "mime": mime,
+        "size_bytes": len(raw),
+        "width": w,
+        "height": h,
+        "detail": eff_detail,
+    }
+    if pub_url:
+        attach_ref["url"] = pub_url
+    return {
+        "ok": True,
+        "path": canon_path,
+        "name": target.name,
+        "mime": mime,
+        "size_bytes": len(raw),
+        "width": w,
+        "height": h,
+        "detail": eff_detail,
+        "url": pub_url,
+        "view_image_path": canon_path,
+        "question": clean_q,
+        "_vision_attach": attach_ref,
+        "message": f"已加载图片 {target.name}（{mime}, {w}x{h}, {len(raw)} 字节），图像将随合成视觉消息呈现。",
+    }
+
+
+def _session_upload_dirs(session_id: str) -> List[Path]:
+    """Return primary (`agent_sessions/<sid>/uploads`) and legacy (`agent_uploads/<sid>`) upload dirs."""
+    return [
+        (AGENT_SESSIONS_DIR / session_id / "uploads").resolve(),
+        (RESULTS_DIR / "agent_uploads" / session_id).resolve(),
+    ]
+
+
 def tool_read_session_file(
     session_id: str,
     *,
@@ -1763,31 +2224,70 @@ def tool_read_session_file(
     end_line: Optional[int] = None,
     query: str = "",
 ) -> Dict[str, Any]:
-    """Tool: List or read uploaded files for the current session under RESULTS_DIR/agent_uploads/<sid>/."""
+    """Tool: List or read uploaded text files for the current session (redirects images to view_image)."""
     if not _SAFE_SESSION_ID_RE.fullmatch(str(session_id or "")):
         return {"ok": False, "error": "非法会话 ID"}
-    up_dir = (RESULTS_DIR / "agent_uploads" / session_id).resolve()
+    cand_dirs = _session_upload_dirs(session_id)
     if not str(name or "").strip():
         files: List[Dict[str, Any]] = []
-        if up_dir.is_dir():
+        seen_names: set[str] = set()
+        for idx_d, up_dir in enumerate(cand_dirs):
+            if not up_dir.is_dir():
+                continue
             for fp in sorted(up_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
-                if fp.is_file():
-                    files.append({
-                        "name": fp.name,
-                        "size_bytes": fp.stat().st_size,
-                        "path": f"results/agent_uploads/{session_id}/{fp.name}",
-                    })
+                if not fp.is_file() or fp.name in seen_names:
+                    continue
+                seen_names.add(fp.name)
+                is_img = fp.suffix.lower() in VISION_IMAGE_EXT_TO_MIME
+                rel_p = (
+                    f"results/agent_sessions/{session_id}/uploads/{fp.name}"
+                    if idx_d == 0
+                    else f"results/agent_uploads/{session_id}/{fp.name}"
+                )
+                entry: Dict[str, Any] = {
+                    "name": fp.name,
+                    "size_bytes": fp.stat().st_size,
+                    "path": rel_p,
+                    "is_image": is_img,
+                }
+                if is_img:
+                    entry["subpath"] = f"uploads/{fp.name}"
+                    entry["view_image_path"] = f"uploads/{fp.name}"
+                    if idx_d == 0:
+                        entry["url"] = f"/api/agent/sessions/{session_id}/files/uploads/{fp.name}"
+                files.append(entry)
         return {"ok": True, "count": len(files), "files": files}
 
-    safe_name = Path(str(name).strip()).name
+    raw_name = str(name).strip().replace("\\", "/")
+    if raw_name.startswith("uploads/"):
+        raw_name = raw_name[len("uploads/"):]
+    if not raw_name or ".." in raw_name or "/" in raw_name or ":" in raw_name:
+        return {"ok": False, "error": f"非法附件文件名: {name!r}"}
+    safe_name = Path(raw_name).name
     if not safe_name or ".." in safe_name:
         return {"ok": False, "error": f"非法附件文件名: {name!r}"}
-    target = (up_dir / safe_name).resolve()
-    if target.parent != up_dir or not target.is_file():
+
+    ext = Path(safe_name).suffix.lower()
+    if ext in VISION_IMAGE_EXT_TO_MIME:
+        return {
+            "ok": False,
+            "is_image": True,
+            "name": safe_name,
+            "view_image_path": f"uploads/{safe_name}",
+            "error": f"附件 {safe_name} 为图片格式（{ext}），不能以纯文本读取；请改用 view_image 工具传入 path='uploads/{safe_name}' 查看图片。",
+        }
+
+    target: Optional[Path] = None
+    for up_dir in cand_dirs:
+        cand = (up_dir / safe_name).resolve()
+        if cand.parent == up_dir and cand.is_file():
+            target = cand
+            break
+    if target is None:
         return {"ok": False, "error": f"当前会话中未找到附件: {safe_name}"}
 
     raw = target.read_bytes()
-    if len(raw) > 5 * 1024 * 1024:
+    if len(raw) > _MAX_UPLOAD_BYTES:
         return {"ok": False, "error": "附件超过 5MB 读取限制"}
     text = raw.decode("utf-8", errors="replace")
     lines = text.splitlines()
@@ -1948,9 +2448,13 @@ def tool_analyze_har(
             return {"ok": False, "error": "请提供已上传的 filename（可先 read_session_file 查看）或直接传 har_text"}
         if not _SAFE_SESSION_ID_RE.fullmatch(str(session_id or "")):
             return {"ok": False, "error": "非法会话 ID"}
-        up_dir = (RESULTS_DIR / "agent_uploads" / session_id).resolve()
-        target = (up_dir / fname).resolve()
-        if target.parent != up_dir or not target.is_file():
+        target: Optional[Path] = None
+        for up_dir in _session_upload_dirs(session_id):
+            cand = (up_dir / fname).resolve()
+            if cand.parent == up_dir and cand.is_file():
+                target = cand
+                break
+        if target is None:
             return {"ok": False, "error": f"当前会话中未找到 HAR 文件: {fname}"}
         raw_text = target.read_text(encoding="utf-8", errors="replace")
         src_label = fname
@@ -2424,6 +2928,10 @@ def tool_run_adapter_once(
     }
     if unknown_adapter:
         res["error"] = f"未识别的适配器: {clean}"
+    if not ok:
+        latest_shot = _find_latest_failure_screenshot(since_ts=t0 - 1.0)
+        if latest_shot:
+            res["view_image_path"] = latest_shot
     return res
 
 
@@ -2459,8 +2967,42 @@ def _extract_html_error_clues(html_text: str) -> Dict[str, Any]:
     return out
 
 
+def _find_latest_failure_screenshot(*, since_ts: float = 0.0) -> str:
+    """查找 results/errors/*/*.png 与 results/snapshots/*.png 中最新的报错截图相对路径。"""
+    best_mtime = -1.0
+    best_rel = ""
+    err_dir = RESULTS_DIR / "errors"
+    if err_dir.is_dir():
+        try:
+            for sub in err_dir.iterdir():
+                if not sub.is_dir():
+                    continue
+                for p in sub.iterdir():
+                    if not p.is_file() or p.suffix.lower() not in VISION_IMAGE_EXT_TO_MIME:
+                        continue
+                    mt = p.stat().st_mtime
+                    if mt >= since_ts and mt > best_mtime:
+                        best_mtime = mt
+                        best_rel = f"results/errors/{sub.name}/{p.name}"
+        except Exception:
+            pass
+    snap_dir = RESULTS_DIR / "snapshots"
+    if snap_dir.is_dir():
+        try:
+            for p in snap_dir.iterdir():
+                if not p.is_file() or p.suffix.lower() not in VISION_IMAGE_EXT_TO_MIME:
+                    continue
+                mt = p.stat().st_mtime
+                if mt >= since_ts and mt > best_mtime:
+                    best_mtime = mt
+                    best_rel = f"results/snapshots/{p.name}"
+        except Exception:
+            pass
+    return best_rel
+
+
 def tool_read_failures(limit: int = 20) -> Dict[str, Any]:
-    """Tool 6: Read recent lines from results/failed.txt, snapshots, and HTML error clues."""
+    """Tool 6: Read recent lines from results/failed.txt, snapshots, blackbox screenshots, and HTML error clues."""
     try:
         lim = max(1, min(50, int(limit or 20)))
     except (TypeError, ValueError):
@@ -2482,9 +3024,31 @@ def tool_read_failures(limit: int = 20) -> Dict[str, Any]:
             ]
         except Exception:
             snapshots = []
+    error_screenshots: List[Dict[str, Any]] = []
+    err_dir = RESULTS_DIR / "errors"
+    if err_dir.is_dir():
+        try:
+            cand_imgs: List[Path] = []
+            for sub in err_dir.iterdir():
+                if not sub.is_dir():
+                    continue
+                for p in sub.iterdir():
+                    if p.is_file() and p.suffix.lower() in VISION_IMAGE_EXT_TO_MIME:
+                        cand_imgs.append(p)
+            cand_imgs.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+            for p in cand_imgs[:10]:
+                rel_p = f"results/errors/{p.parent.name}/{p.name}"
+                error_screenshots.append({
+                    "dir": p.parent.name,
+                    "name": p.name,
+                    "path": rel_p,
+                    "view_image_path": rel_p,
+                })
+        except Exception:
+            error_screenshots = []
     latest_html_clues: Dict[str, Any] = {}
     html_cands: List[Path] = []
-    for cand_dir in (RESULTS_DIR / "errors", snap_dir):
+    for cand_dir in (err_dir, snap_dir):
         if cand_dir.is_dir():
             try:
                 html_cands.extend(cand_dir.rglob("*.html"))
@@ -2497,6 +3061,14 @@ def tool_read_failures(limit: int = 20) -> Dict[str, Any]:
             clues = _extract_html_error_clues(raw_html)
             if clues:
                 latest_html_clues = {"file": newest.name, **clues}
+                if err_dir.is_dir():
+                    try:
+                        err_root = err_dir.resolve()
+                        sibling_shot = (newest.parent / "screenshot.png").resolve()
+                        if err_root in sibling_shot.parents and sibling_shot.parent.parent == err_root and sibling_shot.is_file():
+                            latest_html_clues["view_image_path"] = f"results/errors/{sibling_shot.parent.name}/{sibling_shot.name}"
+                    except Exception:
+                        pass
         except Exception:
             pass
     out: Dict[str, Any] = {
@@ -2505,6 +3077,13 @@ def tool_read_failures(limit: int = 20) -> Dict[str, Any]:
         "recent": lines[-lim:],
         "recent_snapshots": snapshots,
     }
+    if snapshots:
+        out["recent_snapshot_paths"] = [f"results/snapshots/{n}" for n in snapshots]
+    if error_screenshots:
+        out["error_screenshots"] = error_screenshots
+    latest_view_path = _find_latest_failure_screenshot()
+    if latest_view_path:
+        out["view_image_path"] = latest_view_path
     if latest_html_clues:
         out["latest_html_clues"] = latest_html_clues
     return out
@@ -2610,7 +3189,7 @@ def _slice_messages_safely(messages: List[Dict[str, Any]], max_count: int = 80) 
     has_ckpt = (
         bool(messages)
         and isinstance(messages[0], dict)
-        and _COMPACTION_TAG_OPEN in str(messages[0].get("content") or "")
+        and _COMPACTION_TAG_OPEN in extract_message_text_and_images(messages[0])[0]
     )
     if has_ckpt and max_count >= 2:
         rest = messages[1:]
@@ -2637,11 +3216,15 @@ def _estimate_message_tokens(msg: Dict[str, Any]) -> int:
     if not isinstance(msg, dict):
         return 0
     total = 8
-    content = msg.get("content")
-    if isinstance(content, str):
-        total += _estimate_text_tokens(content)
-    elif content is not None:
-        total += _estimate_text_tokens(json.dumps(content, ensure_ascii=False))
+    text, hydrated_imgs = extract_message_text_and_images(msg)
+    if text:
+        total += _estimate_text_tokens(text)
+    elif msg.get("content") is not None and not isinstance(msg.get("content"), (str, list)):
+        total += _estimate_text_tokens(json.dumps(msg["content"], ensure_ascii=False))
+    raw_refs = msg.get("images") if isinstance(msg.get("images"), list) else []
+    img_count = max(len(hydrated_imgs), len(raw_refs))
+    if img_count > 0:
+        total += img_count * _IMAGE_TOKENS_ESTIMATE
     for tc in msg.get("tool_calls") or []:
         if isinstance(tc, dict):
             fn = tc.get("function") or {}
@@ -2659,7 +3242,7 @@ def _estimate_history_tokens(messages: List[Dict[str, Any]], system_prompt: str 
 def _extract_previous_compaction_summary(messages: List[Dict[str, Any]]) -> Tuple[str, int]:
     if not messages or not isinstance(messages[0], dict):
         return "", 0
-    content = str(messages[0].get("content") or "")
+    content = extract_message_text_and_images(messages[0])[0]
     for open_tag, close_tag in (
         (_COMPACTION_TAG_OPEN, _COMPACTION_TAG_CLOSE),
         (_COMPACTION_SUMMARY_TAG_OPEN, _COMPACTION_SUMMARY_TAG_CLOSE),
@@ -2718,7 +3301,16 @@ def _serialize_history_for_compaction(messages: List[Dict[str, Any]]) -> str:
         if not isinstance(m, dict):
             continue
         role = str(m.get("role") or "user")
-        content = str(m.get("content") or "").strip()
+        text, hydrated_imgs = extract_message_text_and_images(m)
+        content = text.strip()
+        raw_refs = [x for x in (m.get("images") or []) if isinstance(x, dict)] if isinstance(m.get("images"), list) else []
+        img_names = [
+            str(im.get("name") or im.get("path") or im.get("subpath") or f"image_{idx + 1}").strip()
+            for idx, im in enumerate(raw_refs or hydrated_imgs)
+        ]
+        if img_names:
+            img_note = f"[附带图片: {', '.join(img_names[:6])}]"
+            content = f"{content}\n{img_note}".strip() if content else img_note
         if role == "user":
             parts.append(f"[USER]\n{content[:1800]}")
         elif role == "assistant":
@@ -2728,10 +3320,10 @@ def _serialize_history_for_compaction(messages: List[Dict[str, Any]]) -> str:
         elif role == "tool":
             tname = str(m.get("name") or "tool")
             parts.append(f"[TOOL:{tname}]\n{content[:1200]}")
-    text = "\n\n".join(parts)
-    if len(text) > 28_000:
-        text = text[:14_000] + "\n\n... [中间过长记录已省略] ...\n\n" + text[-12_000:]
-    return text
+    text_out = "\n\n".join(parts)
+    if len(text_out) > 28_000:
+        text_out = text_out[:14_000] + "\n\n... [中间过长记录已省略] ...\n\n" + text_out[-12_000:]
+    return text_out
 
 
 def _extract_compaction_artifacts(messages: List[Dict[str, Any]]) -> Tuple[List[str], List[str]]:
@@ -2740,7 +3332,7 @@ def _extract_compaction_artifacts(messages: List[Dict[str, Any]]) -> Tuple[List[
     for m in messages:
         if not isinstance(m, dict):
             continue
-        blob = str(m.get("content") or "")
+        blob = extract_message_text_and_images(m)[0]
         for tc in m.get("tool_calls") or []:
             if isinstance(tc, dict):
                 fn = tc.get("function") or {}
@@ -2942,7 +3534,7 @@ class AgentSession:
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
-        self._steer_queue: queue.Queue[str] = queue.Queue()
+        self._steer_queue: queue.Queue[Dict[str, Any]] = queue.Queue()
         self._subs: List[Tuple[queue.Queue[Optional[Dict[str, Any]]], bool]] = []
         self._active_proc: Optional[subprocess.Popen[str]] = None
         self._active_pid: Optional[int] = None
@@ -2960,22 +3552,30 @@ class AgentSession:
             ev = self._stop_event
         return ev.is_set()
 
-    def enqueue_steer(self, text: str) -> None:
+    def enqueue_steer(self, text: str, images: Optional[List[Dict[str, Any]]] = None) -> None:
         clean = str(text or "").strip()
-        if clean:
-            self._steer_queue.put_nowait(clean)
+        imgs = [dict(x) for x in (images or []) if isinstance(x, dict)]
+        if clean or imgs:
+            self._steer_queue.put_nowait({"content": clean, "images": imgs})
 
     def has_pending_steer(self) -> bool:
         return not self._steer_queue.empty()
 
-    def drain_steers(self) -> List[str]:
-        items: List[str] = []
+    def drain_steer_items(self) -> List[Dict[str, Any]]:
+        items: List[Dict[str, Any]] = []
         while True:
             try:
-                items.append(self._steer_queue.get_nowait())
+                it = self._steer_queue.get_nowait()
+                if isinstance(it, dict):
+                    items.append(it)
+                else:
+                    items.append({"content": str(it), "images": []})
             except queue.Empty:
                 break
         return items
+
+    def drain_steers(self) -> List[str]:
+        return [str(it.get("content") or "") for it in self.drain_steer_items() if str(it.get("content") or "")]
 
     def set_active_process(
         self,
@@ -3273,6 +3873,12 @@ class AgentSession:
                 lines.append(f"### 用户 ({ts}{tag})")
                 lines.append("")
                 lines.append(str(ev.get("content") or ""))
+                ev_imgs = ev.get("images") if isinstance(ev.get("images"), list) else []
+                if ev_imgs:
+                    img_labels = [str(im.get("name") or im.get("subpath") or "image") for im in ev_imgs if isinstance(im, dict)]
+                    if img_labels:
+                        lines.append("")
+                        lines.append(f"> 附带图片: {', '.join(img_labels)}")
                 if ev.get("target_url"):
                     lines.append("")
                     lines.append(f"> Target URL: {ev['target_url']}")
@@ -3344,10 +3950,15 @@ class AgentSession:
         if side_qs:
             lines.extend(["## 旁白提问 (/btw)", ""])
             for sq in side_qs:
+                sq_imgs = sq.get("images") if isinstance(sq.get("images"), list) else []
+                sq_img_labels = [str(im.get("name") or im.get("subpath") or "image") for im in sq_imgs if isinstance(im, dict)]
+                q_line = str(sq.get("question") or "")
+                if sq_img_labels:
+                    q_line = f"{q_line} [附带图片: {', '.join(sq_img_labels)}]".strip()
                 lines.extend([
                     f"### Q ({sq.get('ts', '')} · `{sq.get('model', '')}` · {sq.get('latency_ms', 0)}ms)",
                     "",
-                    f"**问**：{sq.get('question', '')}",
+                    f"**问**：{q_line}",
                     "",
                     f"**答**：{sq.get('answer', '')}",
                     "",
@@ -3362,7 +3973,7 @@ class AgentSession:
             with self._lock:
                 if self._deleted:
                     return
-                trimmed_msgs = _slice_messages_safely(self.messages, _PERSIST_MAX_MESSAGES)
+                trimmed_msgs = _strip_ephemeral_image_bytes(_slice_messages_safely(self.messages, _PERSIST_MAX_MESSAGES))
                 payload = {
                     "id": self.id,
                     "title": self.title,
@@ -3586,6 +4197,13 @@ def _execute_tool_call(
             start_line=args.get("start_line"),
             end_line=args.get("end_line"),
             query=str(args.get("query") or ""),
+        )
+    if name == "view_image":
+        return tool_view_image(
+            session.id,
+            str(args.get("path") or ""),
+            detail=str(args.get("detail") or "auto"),
+            question=str(args.get("question") or ""),
         )
     if name == "analyze_har":
         return tool_analyze_har(
@@ -4291,6 +4909,7 @@ class SingleAgentManager:
             "你上一轮未输出可见回复",
             "[用户运行中实时纠偏]",
             "【/goal 守门员督战",
+            _VISION_SYNTHETIC_PREFIX,
         )
         if kept_users <= 0:
             sliced = [
@@ -4305,7 +4924,9 @@ class SingleAgentManager:
         for i, m in enumerate(llm_messages):
             if not isinstance(m, dict) or str(m.get("role") or "") != "user":
                 continue
-            txt = str(m.get("content") or "")
+            if m.get("_vision_synthetic"):
+                continue
+            txt = extract_message_text_and_images(m)[0]
             if _COMPACTION_TAG_OPEN in txt or _COMPACTION_SUMMARY_TAG_OPEN in txt:
                 has_compaction = True
                 continue
@@ -4818,6 +5439,110 @@ class SingleAgentManager:
                 s.stop()
             s.close_streams(force_all=True)
 
+    # ---------------------- Session File Upload & Static Resolve ----------------------
+
+    def upload_session_file(
+        self,
+        session_id: str,
+        filename: str,
+        content_b64: str,
+    ) -> Dict[str, Any]:
+        """安全上传会话附件：白名单扩展名、5MB 上限、图片魔数校验、原子写入 uploads/ 并广播 file_uploaded。"""
+        sess = self.get_session(session_id)
+        if sess is None:
+            raise KeyError(f"会话不存在: {session_id}")
+
+        raw_input = str(filename or "").strip()
+        if not raw_input or "\x00" in raw_input:
+            raise ValueError("附件文件名不能为空")
+        raw_base = Path(raw_input.replace("\\", "/")).name.strip()
+        raw_ext = Path(raw_base).suffix.lower()
+        if not raw_ext or raw_ext not in _SAFE_UPLOAD_EXTS:
+            raise ValueError(f"不支持的附件扩展名: {raw_ext or '(无)'}")
+        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(raw_base).stem)
+        safe_stem = re.sub(r"\.{2,}", "_", safe_stem).strip("._-")[:80]
+        if not safe_stem:
+            safe_stem = f"file_{int(time.time())}_{secrets.token_hex(3)}"
+        safe_name = f"{safe_stem}{raw_ext}"
+
+        b64 = str(content_b64 or "").strip()
+        if b64.startswith("data:") and ";base64," in b64[:128]:
+            b64 = b64.split(";base64,", 1)[1]
+        b64 = re.sub(r"\s+", "", b64)
+        if not b64:
+            raise ValueError("附件内容不能为空")
+        if len(b64) > ((_MAX_UPLOAD_BYTES * 4) // 3) + 16:
+            raise ValueError("附件超过 5MB 上限")
+        try:
+            data = base64.b64decode(b64, validate=True)
+        except Exception as exc:
+            raise ValueError(f"附件 Base64 编码非法: {exc}") from exc
+        if not data:
+            raise ValueError("附件内容不能为空")
+        if len(data) > _MAX_UPLOAD_BYTES:
+            raise ValueError("附件超过 5MB 上限")
+
+        is_image = raw_ext in VISION_IMAGE_EXT_TO_MIME
+        mime = ""
+        width = 0
+        height = 0
+        if is_image:
+            mime = sniff_image_mime(data, safe_name)
+            if mime not in VISION_ALLOWED_MIMES:
+                raise ValueError(f"文件内容不是有效的 PNG/JPEG/WebP/GIF 图片: {safe_name}")
+            width, height = read_image_dimensions(data)
+
+        sessions_root = AGENT_SESSIONS_DIR.resolve()
+        sess_root = (sessions_root / session_id).resolve()
+        if sess_root.parent != sessions_root:
+            raise ValueError("非法会话目录")
+        up_dir = (sess_root / "uploads").resolve()
+        if up_dir.parent != sess_root:
+            raise ValueError("非法上传目录")
+        up_dir.mkdir(parents=True, exist_ok=True)
+        dest = (up_dir / safe_name).resolve()
+        if dest.parent != up_dir:
+            raise ValueError("非法附件路径")
+
+        tmp_path = up_dir / f".{safe_name}.{secrets.token_hex(4)}.tmp"
+        try:
+            tmp_path.write_bytes(data)
+            os.replace(tmp_path, dest)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+
+        subpath = f"uploads/{safe_name}"
+        rel_path = f"results/agent_sessions/{session_id}/uploads/{safe_name}"
+        file_meta: Dict[str, Any] = {
+            "name": safe_name,
+            "path": rel_path,
+            "subpath": subpath,
+            "size_bytes": len(data),
+            "is_image": is_image,
+            "uploaded_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        if is_image:
+            file_meta["mime"] = mime
+            file_meta["width"] = width
+            file_meta["height"] = height
+            file_meta["url"] = f"/api/agent/sessions/{session_id}/files/{subpath}"
+            file_meta["view_image_path"] = subpath
+
+        with sess._lock:
+            sess.uploads = [u for u in sess.uploads if u.get("name") != safe_name]
+            sess.uploads.append(file_meta)
+        sess.emit("file_uploaded", file=dict(file_meta))
+        sess.persist()
+        return {"ok": True, "file": file_meta}
+
+    def resolve_session_file(self, session_id: str, subpath: str) -> Tuple[Path, str]:
+        """严格沙盒解析会话静态图片（仅允许 uploads/ 与 captures/ 下的安全图片扩展名）。"""
+        return _resolve_session_image_file(session_id, subpath)
+
     # ---------------------- Step Checkpoints & Restore ----------------------
 
     def list_checkpoints(self, session_id: str) -> Dict[str, Any]:
@@ -4982,6 +5707,7 @@ class SingleAgentManager:
                 llm_model=str(item.get("llm_model") or "") or None,
                 mode="steer",
                 goal_mode=bool(item.get("goal_mode")),
+                images=item.get("images") if isinstance(item.get("images"), list) else None,
             )
             res["queued_messages"] = snap
             return res
@@ -5374,9 +6100,11 @@ class SingleAgentManager:
         llm_profile_id: str = "",
         llm_model: str = "",
         llm_reasoning_effort: str = "",
-    ) -> Tuple[str, str, List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        images: Optional[List[Any]] = None,
+    ) -> Tuple[str, str, List[Dict[str, Any]], Optional[Dict[str, Any]], List[Dict[str, Any]]]:
         q_text = str(question or "").strip()
-        if not q_text:
+        image_refs = _normalize_session_image_refs(sess.id, images, q_text)
+        if not q_text and not image_refs:
             raise ValueError("旁白提问内容不能为空")
         from core.llm_context import normalize_session_reasoning_effort
 
@@ -5432,9 +6160,13 @@ class SingleAgentManager:
         for sq in prev_sqs:
             pq = str(sq.get("question") or "").strip()
             pa = str(sq.get("answer") or "").strip()
+            prev_imgs = [dict(im) for im in (sq.get("images") or []) if isinstance(im, dict)] if isinstance(sq.get("images"), list) else []
             prev_tools = sq.get("tools") if isinstance(sq.get("tools"), list) else []
-            if pq and (pa or prev_tools):
-                side_messages.append({"role": "user", "content": pq})
+            if (pq or prev_imgs) and (pa or prev_tools):
+                prev_u: Dict[str, Any] = {"role": "user", "content": pq or "请查看并分析附带的图片。"}
+                if prev_imgs:
+                    prev_u["images"] = prev_imgs
+                side_messages.append(prev_u)
                 if prev_tools:
                     t_sum = ", ".join(
                         f"{t.get('name')}({'ok' if t.get('ok', True) else 'err'})"
@@ -5445,9 +6177,12 @@ class SingleAgentManager:
                 else:
                     asst_txt = pa
                 side_messages.append({"role": "assistant", "content": asst_txt})
-        side_messages.append({"role": "user", "content": q_text})
+        cur_u: Dict[str, Any] = {"role": "user", "content": q_text or "请查看并分析附带的图片。"}
+        if image_refs:
+            cur_u["images"] = [dict(r) for r in image_refs]
+        side_messages.append(cur_u)
         runtime_ov = self._resolve_runtime_override(prof_id, mod_ov, default_pid, effort_ov)
-        return q_text, side_sys, side_messages, runtime_ov
+        return q_text, side_sys, side_messages, runtime_ov, image_refs
 
     def _finalize_side_question_item(
         self,
@@ -5459,6 +6194,7 @@ class SingleAgentManager:
         *,
         tools: Optional[List[Dict[str, Any]]] = None,
         steps: int = 1,
+        images: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         u = res.get("usage") or {}
         in_tok = max(0, int(res.get("input_tokens") or u.get("prompt_tokens") or 0))
@@ -5487,6 +6223,12 @@ class SingleAgentManager:
             item["thinking"] = thinking_txt
         if tools:
             item["tools"] = [dict(t) for t in tools]
+        if images:
+            item["images"] = [
+                {k: v for k, v in im.items() if k not in ("b64", "data_uri", "data", "source", "image_url")}
+                for im in images
+                if isinstance(im, dict)
+            ]
         with sess._lock:
             sess.side_questions.append(item)
             if len(sess.side_questions) > 30:
@@ -5498,12 +6240,13 @@ class SingleAgentManager:
     def ask_side_question(
         self,
         session_id: str,
-        question: str,
+        question: str = "",
         *,
         llm_profile_id: str = "",
         llm_model: str = "",
         llm_reasoning_effort: str = "",
         max_steps: Optional[int] = None,
+        images: Optional[List[Any]] = None,
     ) -> Dict[str, Any]:
         res = self.stream_side_question(
             session_id,
@@ -5512,6 +6255,7 @@ class SingleAgentManager:
             llm_model=llm_model,
             llm_reasoning_effort=llm_reasoning_effort,
             max_steps=max_steps,
+            images=images,
             on_event=None,
             stop_event=None,
         )
@@ -5522,24 +6266,26 @@ class SingleAgentManager:
     def stream_side_question(
         self,
         session_id: str,
-        question: str,
+        question: str = "",
         *,
         llm_profile_id: str = "",
         llm_model: str = "",
         llm_reasoning_effort: str = "",
         max_steps: Optional[int] = None,
+        images: Optional[List[Any]] = None,
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         stop_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
         sess = self.get_session(session_id)
         if sess is None:
             raise KeyError(f"会话不存在: {session_id}")
-        q_text, side_sys, side_messages, runtime_ov = self._prepare_side_question_context(
+        q_text, side_sys, side_messages, runtime_ov, image_refs = self._prepare_side_question_context(
             sess,
             question,
             llm_profile_id=llm_profile_id,
             llm_model=llm_model,
             llm_reasoning_effort=llm_reasoning_effort,
+            images=images,
         )
         eff_cfg = load_agent_config()
         saved_cfg = _load_saved_agent_config_if_exists()
@@ -5581,7 +6327,10 @@ class SingleAgentManager:
                 except Exception:
                     pass
 
-        _push({"type": "start", "id": item_id, "question": q_text})
+        start_ev_init: Dict[str, Any] = {"type": "start", "id": item_id, "question": q_text}
+        if image_refs:
+            start_ev_init["images"] = [dict(r) for r in image_refs]
+        _push(start_ev_init)
         t0 = time.perf_counter()
 
         loop_messages: List[Dict[str, Any]] = list(side_messages)
@@ -5636,6 +6385,7 @@ class SingleAgentManager:
                     item_id=item_id,
                     tools=executed_tools or None,
                     steps=max(1, step_idx),
+                    images=image_refs or None,
                 )
                 _push({"type": "done", "ok": True, "aborted": True, "item": item})
                 return {"ok": True, "aborted": True, "item": item}
@@ -5768,9 +6518,10 @@ class SingleAgentManager:
                     if transient_nudge_msg is not None
                     else list(loop_messages)
                 )
+                call_msgs_hydrated = _hydrate_messages_for_llm(sess.id, call_msgs)
 
                 try:
-                    res = _invoke_side_llm(call_msgs, side_tools)
+                    res = _invoke_side_llm(call_msgs_hydrated, side_tools)
                 except Exception as exc:
                     if eff_stop_ev.is_set():
                         return _make_aborted_result()
@@ -5945,6 +6696,7 @@ class SingleAgentManager:
                 halted_by_loop_guard = False
                 step_had_guard_or_loop_block = False
                 step_had_ok_tool = False
+                pending_side_vision: List[Tuple[Dict[str, Any], str]] = []
 
                 for tc_idx, tc in enumerate(tool_calls):
                     if eff_stop_ev.is_set():
@@ -6053,6 +6805,10 @@ class SingleAgentManager:
                         return _make_aborted_result()
 
                     t_ok = bool(tool_res.get("ok", True))
+                    if isinstance(tool_res, dict) and "_vision_attach" in tool_res:
+                        vis_att = tool_res.pop("_vision_attach", None)
+                        if t_ok and isinstance(vis_att, dict):
+                            pending_side_vision.append((vis_att, str(tool_res.get("question") or "")))
                     if t_ok:
                         failed_call_streaks.pop(call_sig, None)
                         step_had_ok_tool = True
@@ -6105,6 +6861,20 @@ class SingleAgentManager:
                         "tool_call_id": call_id,
                         "name": fn_name,
                         "content": tool_text,
+                    })
+
+                if pending_side_vision and not eff_stop_ev.is_set():
+                    vis_imgs = [att for att, _ in pending_side_vision][:_MAX_IMAGES_PER_MESSAGE]
+                    vis_names = ", ".join(str(it.get("path") or it.get("name") or "image") for it in vis_imgs)
+                    vis_qs = [q for _, q in pending_side_vision if q]
+                    vis_prompt = f"{_VISION_SYNTHETIC_PREFIX} 以下是你刚请求查看的图片（{vis_names}），请直接观察图像内容继续分析。"
+                    if vis_qs:
+                        vis_prompt += "\n关注问题：" + "；".join(vis_qs)
+                    loop_messages.append({
+                        "role": "user",
+                        "content": vis_prompt,
+                        "images": vis_imgs,
+                        "_vision_synthetic": True,
                     })
 
                 if step_had_guard_or_loop_block:
@@ -6168,6 +6938,7 @@ class SingleAgentManager:
                 item_id=item_id,
                 tools=executed_tools or None,
                 steps=max(1, step_idx),
+                images=image_refs or None,
             )
             _push({
                 "type": "done",
@@ -6189,7 +6960,7 @@ class SingleAgentManager:
     def send_message(
         self,
         session_id: str,
-        message: str,
+        message: str = "",
         target_url: str = "",
         *,
         llm_profile_id: Optional[str] = None,
@@ -6197,26 +6968,28 @@ class SingleAgentManager:
         llm_reasoning_effort: Optional[str] = None,
         mode: str = "steer",
         goal_mode: bool = False,
+        images: Optional[List[Any]] = None,
     ) -> Dict[str, Any]:
         sess = self.get_session(session_id)
         if sess is None:
             raise KeyError(f"会话不存在: {session_id}")
 
         user_text = str(message or "").strip()
-        if not user_text:
+        image_refs = _normalize_session_image_refs(session_id, images, user_text)
+        if not user_text and not image_refs:
             raise ValueError("发送消息不能为空")
 
         is_goal = bool(goal_mode)
         if user_text.lower().startswith("/goal "):
             is_goal = True
             user_text = user_text[6:].strip()
-            if not user_text:
+            if not user_text and not image_refs:
                 raise ValueError("/goal 指令不能为空")
 
         clean_url = str(target_url or "").strip()
-        prompt_for_llm = user_text
-        if clean_url and clean_url not in user_text:
-            prompt_for_llm = f"目标 URL: {clean_url}\n指令: {user_text}"
+        prompt_for_llm = user_text or "请查看并分析附带的图片。"
+        if clean_url and clean_url not in prompt_for_llm:
+            prompt_for_llm = f"目标 URL: {clean_url}\n指令: {prompt_for_llm}"
         if is_goal:
             prompt_for_llm = (
                 f"【/goal 目标直通模式】请自主制定计划、探测站点、编写/修补适配器并调用 run_adapter_once 实测直到达成目标。\n"
@@ -6252,7 +7025,7 @@ class SingleAgentManager:
         with self._lock:
             if sess.status in ("running", "waiting_approval"):
                 if eff_mode == "queue":
-                    q_item = {
+                    q_item: Dict[str, Any] = {
                         "id": f"q_{secrets.token_hex(4)}",
                         "content": user_text,
                         "target_url": clean_url,
@@ -6261,13 +7034,15 @@ class SingleAgentManager:
                         "goal_mode": is_goal,
                         "ts": time.strftime("%H:%M:%S"),
                     }
+                    if image_refs:
+                        q_item["images"] = [dict(r) for r in image_refs]
                     with sess._lock:
                         sess.queued_messages.append(q_item)
                         queue_snap = [dict(x) for x in sess.queued_messages]
                     queued = True
                 else:
                     # Mid-run non-destructive steering for the currently active session
-                    sess.enqueue_steer(prompt_for_llm)
+                    sess.enqueue_steer(prompt_for_llm, images=image_refs or None)
                     steered = True
             else:
                 if session_id in self._compacting_sessions:
@@ -6289,7 +7064,7 @@ class SingleAgentManager:
                     if is_goal:
                         sess.goal_state = {
                             "active": True,
-                            "objective": user_text[:240],
+                            "objective": (user_text or "图片目标分析")[:240],
                             "nudges": 0,
                             "consecutive_nudges": 0,
                             "max_steps": _GOAL_DEFAULT_MAX_STEPS,
@@ -6311,16 +7086,23 @@ class SingleAgentManager:
             sess.persist()
             return {"ok": True, "steered": False, "queued": True, "queued_messages": queue_snap, "session": sess.to_detail()}
 
+        user_ev_extra: Dict[str, Any] = {}
+        if image_refs:
+            user_ev_extra["images"] = [dict(r) for r in image_refs]
+
         if steered:
-            sess.emit("user_msg", id=f"m_u_{secrets.token_hex(4)}", content=user_text, target_url=clean_url, steered=True)
+            sess.emit("user_msg", id=f"m_u_{secrets.token_hex(4)}", content=user_text, target_url=clean_url, steered=True, **user_ev_extra)
             sess.persist()
             return {"ok": True, "steered": True, "queued": False, "session": sess.to_detail()}
 
+        user_msg_rec: Dict[str, Any] = {"role": "user", "content": prompt_for_llm}
+        if image_refs:
+            user_msg_rec["images"] = [dict(r) for r in image_refs]
         with sess._lock:
             sess.messages = _repair_dangling_tool_calls(sess.messages)
-            sess.messages.append({"role": "user", "content": prompt_for_llm})
+            sess.messages.append(user_msg_rec)
             gs_snap = dict(sess.goal_state) if sess.goal_state else None
-        sess.emit("user_msg", id=f"m_u_{secrets.token_hex(4)}", content=user_text, target_url=clean_url, goal=is_goal)
+        sess.emit("user_msg", id=f"m_u_{secrets.token_hex(4)}", content=user_text, target_url=clean_url, goal=is_goal, **user_ev_extra)
         if gs_snap:
             sess.emit("goal_state", goal_state=gs_snap)
         sess.emit("status", status="running", error="")
@@ -6411,15 +7193,24 @@ class SingleAgentManager:
         }
 
     def _inject_steers(self, sess: AgentSession) -> int:
-        steers = sess.drain_steers()
+        steers = sess.drain_steer_items()
         if not steers:
             return 0
-        combined = "\n\n".join(steers)
+        texts = [str(it.get("content") or "").strip() for it in steers if str(it.get("content") or "").strip()]
+        imgs: List[Dict[str, Any]] = []
+        for it in steers:
+            for im in it.get("images") or []:
+                if isinstance(im, dict):
+                    imgs.append(dict(im))
+        combined = "\n\n".join(texts) or ("请查看并分析附带的图片。" if imgs else "")
+        steer_rec: Dict[str, Any] = {
+            "role": "user",
+            "content": f"[用户运行中实时纠偏]\n{combined}",
+        }
+        if imgs:
+            steer_rec["images"] = imgs[:_MAX_IMAGES_PER_MESSAGE]
         with sess._lock:
-            sess.messages.append({
-                "role": "user",
-                "content": f"[用户运行中实时纠偏]\n{combined}",
-            })
+            sess.messages.append(steer_rec)
         return len(steers)
 
     def _finalize_goal_state(self, sess: AgentSession, status: str, blocked_reason: str = "") -> None:
@@ -6480,6 +7271,7 @@ class SingleAgentManager:
                     llm_model=str(next_q.get("llm_model") or "") or None,
                     mode="steer",
                     goal_mode=bool(next_q.get("goal_mode")),
+                    images=next_q.get("images") if isinstance(next_q.get("images"), list) else None,
                 )
             except Exception:
                 sess.close_streams()
@@ -6669,20 +7461,38 @@ class SingleAgentManager:
                     if transient_nudge_msg is not None
                     else history_snapshot
                 )
+                call_messages_hydrated = _hydrate_messages_for_llm(sess.id, call_messages)
+                vision_noticed_in_step = False
+
+                def _step_llm_notice(ev: Dict[str, Any]) -> None:
+                    nonlocal vision_noticed_in_step
+                    if isinstance(ev, dict) and str(ev.get("kind") or "") == "vision_fallback":
+                        vision_noticed_in_step = True
+                    _record_llm_notice(ev)
+
                 resp = self._call_llm_for_turn(
                     sess,
-                    messages=call_messages,
+                    messages=call_messages_hydrated,
                     tools=eff_tools,
                     system_prompt=eff_system_prompt,
                     runtime_ov=runtime_ov,
                     stop_ev=stop_ev,
                     max_tokens_override=max_tokens_override,
-                    on_llm_notice=_record_llm_notice,
+                    on_llm_notice=_step_llm_notice,
                 )
 
                 if stop_ev.is_set() or resp.get("aborted"):
                     self._finalize_goal_state(sess, "stopped")
                     return
+
+                if resp.get("vision_fallback") and not vision_noticed_in_step:
+                    _record_llm_notice({
+                        "kind": "vision_fallback",
+                        "level": "warn",
+                        "title": "当前模型不支持直接识图，已自动降级为纯文本重试",
+                        "detail": "附带图片已转为纯文本占位说明，如需识图请切换多模态模型",
+                        "model": str(resp.get("model") or cur_model or ""),
+                    })
 
                 # 护航 A：流式退化循环熔断 -> 秒级非持久清屏、绝不污染历史，5 分钟最多 3 次纠偏重试并保活 /goal
                 if resp.get("ok") is False and resp.get("loop_aborted"):
@@ -6929,6 +7739,7 @@ class SingleAgentManager:
                         sess.goal_state["consecutive_nudges"] = 0
 
                 # Execute requested tool calls strictly sequentially (single-thread)
+                pending_vision_attachments: List[Tuple[Dict[str, Any], str]] = []
                 for tc_idx, tc in enumerate(tool_calls):
                     if stop_ev.is_set():
                         self._finalize_goal_state(sess, "stopped")
@@ -7063,6 +7874,11 @@ class SingleAgentManager:
                     if stop_ev.is_set():
                         return
 
+                    if isinstance(tool_res, dict) and "_vision_attach" in tool_res:
+                        vis_att = tool_res.pop("_vision_attach", None)
+                        if bool(tool_res.get("ok", True)) and isinstance(vis_att, dict):
+                            pending_vision_attachments.append((vis_att, str(tool_res.get("question") or "")))
+
                     if bool(tool_res.get("ok", True)):
                         failed_call_streaks.pop(call_sig, None)
                         consecutive_loop_guard_hits = 0
@@ -7096,7 +7912,7 @@ class SingleAgentManager:
                             for sk in (
                                 "ok", "adapter", "returncode", "exit_code", "accounts_delta",
                                 "new_accounts_added", "new_valid_credentials_added", "valid_count",
-                                "checkpoint_id", "written_path", "path", "error", "loop_blocked",
+                                "checkpoint_id", "written_path", "path", "view_image_path", "error", "loop_blocked",
                             ):
                                 if sk in tool_res:
                                     compact_keep[sk] = tool_res[sk]
@@ -7151,6 +7967,23 @@ class SingleAgentManager:
                                 })
                         sess.persist()
                         break
+
+                # Append one synthetic visual user turn AFTER all tool replies for this step are synced
+                if pending_vision_attachments and not stop_ev.is_set():
+                    vis_imgs = [att for att, _ in pending_vision_attachments][:_MAX_IMAGES_PER_MESSAGE]
+                    vis_names = ", ".join(str(it.get("path") or it.get("name") or "image") for it in vis_imgs)
+                    vis_qs = [q for _, q in pending_vision_attachments if q]
+                    vis_prompt = f"{_VISION_SYNTHETIC_PREFIX} 以下是你刚请求查看的图片（{vis_names}），请直接观察图像内容继续分析。"
+                    if vis_qs:
+                        vis_prompt += "\n关注问题：" + "；".join(vis_qs)
+                    with sess._lock:
+                        sess.messages.append({
+                            "role": "user",
+                            "content": vis_prompt,
+                            "images": vis_imgs,
+                            "_vision_synthetic": True,
+                        })
+                    sess.persist()
 
             # Resilience #2: Graceful Budget Settlement (1 final tool-less wrap-up completion)
             if stop_ev.is_set():
@@ -7447,3 +8280,13 @@ def rename_session(session_id: str, title: str) -> Optional[Dict[str, Any]]:
 def export_session_markdown(session_id: str) -> Optional[Dict[str, Any]]:
     """Export an agent session into a Markdown report (`{ok, filename, markdown}`)."""
     return agent_manager.export_session_markdown(session_id)
+
+
+def upload_session_file(session_id: str, filename: str, content_b64: str) -> Dict[str, Any]:
+    """Upload a whitelisted file (text or magic-verified image, <=5MB) atomically into session uploads/."""
+    return agent_manager.upload_session_file(session_id, filename, content_b64)
+
+
+def resolve_session_file(session_id: str, subpath: str) -> Tuple[Path, str]:
+    """Safely resolve a session image file under uploads/ or captures/ (returns (Path, mime))."""
+    return agent_manager.resolve_session_file(session_id, subpath)
