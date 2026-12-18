@@ -1061,3 +1061,372 @@ def test_token_estimation_and_compaction_safety_with_images(isolated_env) -> Non
     finally:
         llm_srv.shutdown()
         llm_srv.server_close()
+
+
+# =========================================================================
+# 9. fork_session copies media, rewrites refs, survives orig delete & rollback
+# =========================================================================
+
+def test_fork_session_copies_media_rewrites_refs_and_rolls_back_on_error(
+    isolated_env,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base_url = isolated_env["base_url"]
+    mgr = isolated_env["mgr"]
+    sessions_dir = isolated_env["sessions_dir"]
+
+    def _ok_llm(path: str, body: Dict[str, Any], idx: int) -> Tuple[int, Any, bool]:
+        return (
+            200,
+            [
+                'data: {"model":"gpt-4o","choices":[{"delta":{"content":"收到图片"},"finish_reason":null}]}',
+                "",
+                'data: {"model":"gpt-4o","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":15,"completion_tokens":4,"total_tokens":19}}',
+                "",
+                "data: [DONE]",
+                "",
+            ],
+            True,
+        )
+
+    llm_srv, llm_url, _rec = _start_mock_llm_server(_ok_llm)
+    try:
+        llm_client.save_llm_config({
+            "base_url": f"{llm_url}/v1",
+            "api_key": "sk-fork-test",
+            "model": "gpt-4o",
+            "format": "openai",
+        })
+
+        st, created = _http_json(base_url, "POST", "/api/agent/sessions", {"title": "分叉媒体测试"})
+        assert st == 200
+        old_sid = created["session"]["id"]
+
+        up_png = _make_png(18, 14)
+        st_u, up = _http_json(
+            base_url,
+            "POST",
+            f"/api/agent/sessions/{old_sid}/upload",
+            {"filename": "shot.png", "content_b64": base64.b64encode(up_png).decode("ascii")},
+        )
+        assert st_u == 200
+
+        cap_png = _make_png(26, 20)
+        cap_path = sessions_dir / old_sid / "captures" / "cap_step.png"
+        cap_path.parent.mkdir(parents=True, exist_ok=True)
+        cap_path.write_bytes(cap_png)
+
+        st_m, _ = _http_json(
+            base_url,
+            "POST",
+            f"/api/agent/sessions/{old_sid}/message",
+            {"message": "分析这张图", "images": ["uploads/shot.png"]},
+        )
+        assert st_m == 200
+        orig = _wait_session_done(mgr, old_sid)
+        assert orig.status == "done"
+
+        # Inject relative & absolute path refs into messages/events/ui_events to verify deep rewriting
+        abs_cap_str = str(cap_path)
+        old_cap_url = f"/api/agent/sessions/{old_sid}/files/captures/cap_step.png"
+        old_rel_up = f"results/agent_sessions/{old_sid}/uploads/shot.png"
+        with orig._lock:
+            orig.messages.append({
+                "role": "assistant",
+                "content": f"已检查 {old_cap_url} 与 {old_rel_up} 以及 {abs_cap_str}",
+            })
+        orig.emit(
+            "assistant_msg",
+            content=f"引用 {old_cap_url} / {old_rel_up} / {abs_cap_str}",
+            images=[{"url": old_cap_url, "path": old_rel_up, "subpath": "captures/cap_step.png"}],
+        )
+        orig.persist()
+
+        fork_res = mgr.fork_session(old_sid, title="分叉副本")
+        assert fork_res["ok"] is True
+        new_sid = fork_res["session"]["id"]
+        assert new_sid != old_sid
+
+        # Copied media directories match byte-for-byte
+        assert (sessions_dir / new_sid / "uploads" / "shot.png").read_bytes() == up_png
+        assert (sessions_dir / new_sid / "captures" / "cap_step.png").read_bytes() == cap_png
+
+        forked = mgr.get_session(new_sid)
+        assert forked is not None
+        for bucket in (forked.messages, forked.events, forked.ui_events, forked.uploads):
+            dumped = json.dumps(bucket, ensure_ascii=False)
+            assert f"/api/agent/sessions/{old_sid}/files/" not in dumped
+            assert f"agent_sessions/{old_sid}/uploads" not in dumped
+            assert f"agent_sessions/{old_sid}/captures" not in dumped
+            assert abs_cap_str not in dumped
+            assert new_sid in dumped
+
+        # Delete original session and confirm forked media remains readable via HTTP & hydration
+        assert mgr.delete_session(old_sid) is True
+        assert not (sessions_dir / old_sid).exists()
+
+        st_up_f, hdrs_u, body_u = _http_request(base_url, "GET", f"/api/agent/sessions/{new_sid}/files/uploads/shot.png")
+        assert st_up_f == 200 and hdrs_u.get("content-type") == "image/png" and body_u == up_png
+
+        st_cap_f, hdrs_c, body_c = _http_request(base_url, "GET", f"/api/agent/sessions/{new_sid}/files/captures/cap_step.png")
+        assert st_cap_f == 200 and hdrs_c.get("content-type") == "image/png" and body_c == cap_png
+
+        hydrated = ai_agent._hydrate_messages_for_llm(new_sid, forked.messages)
+        assert any(m.get("_hydrated_images") for m in hydrated if isinstance(m, dict))
+
+        # Rollback verification: if copytree fails mid-way, no orphan dir or session remains
+        orig_copytree = ai_agent.shutil.copytree
+        call_n = {"n": 0}
+
+        def _failing_copytree(src, dst, *args, **kwargs):
+            call_n["n"] += 1
+            if call_n["n"] == 1:
+                return orig_copytree(src, dst, *args, **kwargs)
+            raise OSError("simulated copy failure")
+
+        monkeypatch.setattr(ai_agent.shutil, "copytree", _failing_copytree)
+        dirs_before = {p.name for p in sessions_dir.iterdir() if p.is_dir()}
+        sids_before = set(mgr._sessions.keys())
+        with pytest.raises(OSError, match="simulated copy failure"):
+            mgr.fork_session(new_sid, title="失败回滚测试")
+        dirs_after = {p.name for p in sessions_dir.iterdir() if p.is_dir()}
+        assert dirs_after == dirs_before
+        assert set(mgr._sessions.keys()) == sids_before
+    finally:
+        llm_srv.shutdown()
+        llm_srv.server_close()
+
+
+# =========================================================================
+# 10. upload_session_file same-name deduplication preserves history
+# =========================================================================
+
+def test_upload_session_file_same_name_deduplication(isolated_env) -> None:
+    base_url = isolated_env["base_url"]
+    mgr = isolated_env["mgr"]
+
+    st, created = _http_json(base_url, "POST", "/api/agent/sessions", {"title": "同名上传去重"})
+    assert st == 200
+    sid = created["session"]["id"]
+
+    png1 = _make_png(12, 10)
+    png2 = _make_png(24, 16)
+    png3 = _make_png(36, 22)
+
+    st1, r1 = _http_json(
+        base_url,
+        "POST",
+        f"/api/agent/sessions/{sid}/upload",
+        {"filename": "image.png", "content_b64": base64.b64encode(png1).decode("ascii")},
+    )
+    st2, r2 = _http_json(
+        base_url,
+        "POST",
+        f"/api/agent/sessions/{sid}/upload",
+        {"filename": "image.png", "content_b64": base64.b64encode(png2).decode("ascii")},
+    )
+    st3, r3 = _http_json(
+        base_url,
+        "POST",
+        f"/api/agent/sessions/{sid}/upload",
+        {"filename": "image.png", "content_b64": base64.b64encode(png3).decode("ascii")},
+    )
+    assert st1 == 200 and r1["file"]["name"] == "image.png"
+    assert st2 == 200 and r2["file"]["name"] == "image-1.png"
+    assert st3 == 200 and r3["file"]["name"] == "image-2.png"
+
+    # Session uploads list retains all historical records without overwriting or dropping prior names
+    sess = mgr.get_session(sid)
+    assert sess is not None
+    assert [u["name"] for u in sess.uploads] == ["image.png", "image-1.png", "image-2.png"]
+
+    # Each file preserves its exact distinct bytes over HTTP
+    for fname, expected in (("image.png", png1), ("image-1.png", png2), ("image-2.png", png3)):
+        st_g, _, body = _http_request(base_url, "GET", f"/api/agent/sessions/{sid}/files/uploads/{fname}")
+        assert st_g == 200 and body == expected
+
+
+# =========================================================================
+# 11. view_image accepts API URL, bare filename & email-named error dirs
+# =========================================================================
+
+def test_view_image_accepts_api_url_bare_filename_and_email_error_dir(isolated_env) -> None:
+    mgr = isolated_env["mgr"]
+    results_dir = isolated_env["results_dir"]
+    sessions_dir = isolated_env["sessions_dir"]
+
+    s1 = mgr.create_session(title="主会话")
+    s2 = mgr.create_session(title="其他会话")
+
+    shot_png = _make_png(16, 12)
+    mgr.upload_session_file(s1.id, "shot.png", base64.b64encode(shot_png).decode("ascii"))
+    mgr.upload_session_file(s2.id, "secret.png", base64.b64encode(_make_png(10, 10)).decode("ascii"))
+
+    cap_file = sessions_dir / s1.id / "captures" / "frame.png"
+    cap_file.parent.mkdir(parents=True, exist_ok=True)
+    cap_file.write_bytes(_make_png(20, 12))
+
+    email_err = results_dir / "errors" / "20261218_user+1@example.com" / "screenshot.png"
+    email_err.parent.mkdir(parents=True, exist_ok=True)
+    email_err.write_bytes(_make_png(48, 32))
+
+    # 1) Same-session API URL (uploads & captures)
+    r_api_up = ai_agent.tool_view_image(s1.id, f"/api/agent/sessions/{s1.id}/files/uploads/shot.png")
+    assert r_api_up["ok"] is True, r_api_up
+    assert r_api_up["view_image_path"] == "uploads/shot.png"
+    assert r_api_up["url"] == f"/api/agent/sessions/{s1.id}/files/uploads/shot.png"
+
+    r_api_cap = ai_agent.tool_view_image(s1.id, f"/api/agent/sessions/{s1.id}/files/captures/frame.png")
+    assert r_api_cap["ok"] is True, r_api_cap
+    assert r_api_cap["view_image_path"] == "captures/frame.png"
+
+    # 2) Bare filename maps to uploads/<name>
+    r_bare = ai_agent.tool_view_image(s1.id, "shot.png")
+    assert r_bare["ok"] is True, r_bare
+    assert r_bare["view_image_path"] == "uploads/shot.png"
+
+    # 3) Blackbox error case dir containing '+' and '@'
+    err_rel = "results/errors/20261218_user+1@example.com/screenshot.png"
+    r_email_err = ai_agent.tool_view_image(s1.id, err_rel)
+    assert r_email_err["ok"] is True, r_email_err
+    assert r_email_err["view_image_path"] == err_rel
+    assert r_email_err["width"] == 48 and r_email_err["height"] == 32
+
+    # 4) Cross-session API URL and path-traversal attempts remain strictly blocked
+    for blocked in (
+        f"/api/agent/sessions/{s2.id}/files/uploads/secret.png",
+        f"/api/agent/sessions/{s1.id}/files/uploads/../../secret.png",
+        "results/errors/..@example.com/screenshot.png",
+        "results/errors/user..1@example.com/screenshot.png",
+        "results/errors/20261218_user+1@example.com/../../outside.png",
+        "results/errors/20261218_user+1@example.com\x00/screenshot.png",
+        "results/errors/20261218_user+1@example.com/bad@file.png",
+        "uploads/bad+name@example.png",
+    ):
+        rb = ai_agent.tool_view_image(s1.id, blocked)
+        assert rb["ok"] is False, f"Expected blocked path to fail: {blocked!r}"
+
+
+# =========================================================================
+# 12. max_steps wrap-up hydrates images in both main loop and /btw
+# =========================================================================
+
+def test_max_steps_wrapup_hydrates_images_main_and_btw(
+    isolated_env,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mgr = isolated_env["mgr"]
+    sessions_dir = isolated_env["sessions_dir"]
+
+    sess = mgr.create_session(title="max_steps 水合测试")
+    sid = sess.id
+    up = mgr.upload_session_file(sid, "diag.png", base64.b64encode(_make_png(20, 14)).decode("ascii"))
+    assert up["ok"] is True
+
+    # Force finite max_steps=1 in agent config so step 1 triggers view_image and hits wrap-up
+    orig_load_cfg = ai_agent.load_agent_config
+    monkeypatch.setattr(ai_agent, "load_agent_config", lambda: {**orig_load_cfg(), "max_steps": 1})
+
+    def _has_hydrated_png(body: Dict[str, Any]) -> bool:
+        for m in body.get("messages") or []:
+            content = m.get("content")
+            if isinstance(content, list):
+                for part in content:
+                    if (
+                        isinstance(part, dict)
+                        and part.get("type") == "image_url"
+                        and str((part.get("image_url") or {}).get("url") or "").startswith("data:image/png;base64,")
+                    ):
+                        return True
+        return False
+
+    # --- A) Main loop max_steps=1 wrap-up carries hydrated image from step-1 view_image ---
+    def _main_wrap_llm(path: str, body: Dict[str, Any], idx: int) -> Tuple[int, Any, bool]:
+        if idx == 1:
+            return (
+                200,
+                [
+                    'data: {"model":"gpt-4o","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_wrap_1","function":{"name":"view_image","arguments":"{\\"path\\":\\"uploads/diag.png\\",\\"question\\":\\"检查诊断图\\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":30,"completion_tokens":12,"total_tokens":42}}',
+                    "",
+                    "data: [DONE]",
+                    "",
+                ],
+                True,
+            )
+        return (
+            200,
+            [
+                'data: {"model":"gpt-4o","choices":[{"delta":{"content":"主循环收尾总结：已看到 diag.png"},"finish_reason":null}]}',
+                "",
+                'data: {"model":"gpt-4o","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":60,"completion_tokens":10,"total_tokens":70}}',
+                "",
+                "data: [DONE]",
+                "",
+            ],
+            True,
+        )
+
+    llm_srv1, llm_url1, rec1 = _start_mock_llm_server(_main_wrap_llm)
+    try:
+        llm_client.save_llm_config({
+            "base_url": f"{llm_url1}/v1",
+            "api_key": "sk-wrap-main",
+            "model": "gpt-4o",
+            "format": "openai",
+        })
+        mgr.send_message(sid, "请调用 view_image 看图后汇报")
+        done_sess = _wait_session_done(mgr, sid)
+        assert done_sess.status == "done", done_sess.last_error
+        assert len(rec1) == 2
+        assert not rec1[1]["body"].get("tools")
+        assert _has_hydrated_png(rec1[1]["body"]), "Main max_steps wrap-up must carry hydrated image"
+        assert "已看到 diag.png" in str(done_sess.messages[-1].get("content") or "")
+        assert "data:image/" not in (sessions_dir / f"{sid}.json").read_text(encoding="utf-8")
+    finally:
+        llm_srv1.shutdown()
+        llm_srv1.server_close()
+
+    # --- B) /btw max_steps=1 wrap-up carries hydrated image from step-1 view_image ---
+    def _btw_wrap_llm(path: str, body: Dict[str, Any], idx: int) -> Tuple[int, Any, bool]:
+        if idx == 1:
+            return (
+                200,
+                [
+                    'data: {"model":"gpt-4o","choices":[{"delta":{"tool_calls":[{"index":0,"id":"btw_wrap_1","function":{"name":"view_image","arguments":"{\\"path\\":\\"uploads/diag.png\\",\\"question\\":\\"旁路看图\\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":28,"completion_tokens":12,"total_tokens":40}}',
+                    "",
+                    "data: [DONE]",
+                    "",
+                ],
+                True,
+            )
+        return (
+            200,
+            [
+                'data: {"model":"gpt-4o","choices":[{"delta":{"content":"旁路收尾总结：已观察到 diag.png"},"finish_reason":null}]}',
+                "",
+                'data: {"model":"gpt-4o","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":58,"completion_tokens":10,"total_tokens":68}}',
+                "",
+                "data: [DONE]",
+                "",
+            ],
+            True,
+        )
+
+    llm_srv2, llm_url2, rec2 = _start_mock_llm_server(_btw_wrap_llm)
+    try:
+        llm_client.save_llm_config({
+            "base_url": f"{llm_url2}/v1",
+            "api_key": "sk-wrap-btw",
+            "model": "gpt-4o",
+            "format": "openai",
+        })
+        btw_res = mgr.ask_side_question(sid, "旁路排查这张图", max_steps=1)
+        assert btw_res["ok"] is True
+        assert len(rec2) == 2
+        assert not rec2[1]["body"].get("tools")
+        assert _has_hydrated_png(rec2[1]["body"]), "/btw max_steps wrap-up must carry hydrated image"
+        assert "已观察到 diag.png" in str(btw_res["item"].get("answer") or "")
+    finally:
+        llm_srv2.shutdown()
+        llm_srv2.server_close()
+

@@ -87,6 +87,7 @@ _MAX_HYDRATED_IMAGES_PER_REQUEST = 6
 _MAX_IMAGES_PER_MESSAGE = 6
 _IMAGE_TOKENS_ESTIMATE = 1200
 _SAFE_PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
+_SAFE_ERROR_CASE_DIR_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._@+-]{0,127}$")
 _UPLOAD_TAG_RE = re.compile(r"\[已上传附件[:：]\s*([^\]]+?)\]")
 _VISION_SYNTHETIC_PREFIX = "[view_image 视觉回传]"
 
@@ -1857,14 +1858,40 @@ def _resolve_view_image_path(session_id: str, raw_path: str) -> Tuple[Path, str,
     if not _SAFE_SESSION_ID_RE.fullmatch(sid):
         raise ValueError("非法会话 ID")
     raw = str(raw_path or "").strip()
-    if not raw or "\x00" in raw or ":" in raw or raw.startswith(("/", "\\")):
+    if not raw or "\x00" in raw or ":" in raw:
+        raise ValueError(f"非法图片路径: {raw_path!r}")
+
+    # 0. 同会话标准 API URL: /api/agent/sessions/<sid>/files/<subpath>
+    if raw.startswith("/api/agent/sessions/"):
+        m_api = re.fullmatch(r"/api/agent/sessions/([A-Za-z0-9_-]+)/files/(.+)", raw)
+        if not m_api:
+            raise ValueError(f"非法会话图片 URL: {raw_path!r}")
+        if m_api.group(1) != sid:
+            raise ValueError("安全拦截：禁止跨会话读取其他会话图片")
+        sub = m_api.group(2).strip()
+        target, mime = _resolve_session_image_file(sid, sub)
+        return target, mime, sub, f"/api/agent/sessions/{sid}/files/{sub}"
+
+    if raw.startswith(("/", "\\")):
         raise ValueError(f"非法图片路径: {raw_path!r}")
     norm = raw.replace("\\", "/")
     parts = norm.split("/")
-    if len(parts) < 2 or any(not p for p in parts):
+    if any(not p for p in parts):
         raise ValueError(f"非法图片路径: {raw_path!r}")
-    for seg in parts:
-        if seg in (".", "..") or ".." in seg or not _SAFE_PATH_SEGMENT_RE.fullmatch(seg):
+
+    # 0.5 无斜杠裸文件名（如 shot.png）-> 映射为 uploads/shot.png
+    if len(parts) == 1:
+        fname = parts[0]
+        if fname in (".", "..") or ".." in fname or not _SAFE_PATH_SEGMENT_RE.fullmatch(fname):
+            raise ValueError(f"路径穿越或非法路径段被拦截: {raw_path!r}")
+        sub = f"uploads/{fname}"
+        target, mime = _resolve_session_image_file(sid, sub)
+        return target, mime, sub, f"/api/agent/sessions/{sid}/files/{sub}"
+
+    is_error_case_path = len(parts) == 4 and parts[0] == "results" and parts[1] == "errors"
+    for idx, seg in enumerate(parts):
+        seg_re = _SAFE_ERROR_CASE_DIR_RE if (is_error_case_path and idx == 2) else _SAFE_PATH_SEGMENT_RE
+        if seg in (".", "..") or ".." in seg or not seg_re.fullmatch(seg):
             raise ValueError(f"路径穿越或非法路径段被拦截: {raw_path!r}")
 
     # 1. 本会话 uploads/* 或 captures/*
@@ -4995,6 +5022,76 @@ class SingleAgentManager:
             cut_idx = len(llm_messages)
         return _repair_dangling_tool_calls(copy.deepcopy(llm_messages[:cut_idx]))
 
+    @staticmethod
+    def _rewrite_session_media_refs(obj: Any, old_sid: str, new_sid: str) -> Any:
+        """递归重写分叉会话结构中的旧会话媒体 URL 与相对/绝对路径引用（old_sid -> new_sid）。"""
+        if not old_sid or not new_sid or old_sid == new_sid:
+            return obj
+
+        raw_old_dir = AGENT_SESSIONS_DIR / old_sid
+        raw_new_dir = AGENT_SESSIONS_DIR / new_sid
+        res_old_dir = raw_old_dir.resolve()
+        res_new_dir = raw_new_dir.resolve()
+        dir_pairs: List[Tuple[Path, Path]] = [(raw_old_dir, raw_new_dir)]
+        if str(res_old_dir) != str(raw_old_dir):
+            dir_pairs.append((res_old_dir, res_new_dir))
+
+        replacements: List[Tuple[str, str]] = [
+            (f"/api/agent/sessions/{old_sid}/files/", f"/api/agent/sessions/{new_sid}/files/"),
+        ]
+        for o_dir, n_dir in dir_pairs:
+            o_native = str(o_dir)
+            n_native = str(n_dir)
+            o_posix = o_dir.as_posix()
+            n_posix = n_dir.as_posix()
+            for sub in ("uploads", "captures"):
+                replacements.append((f"{o_posix}/{sub}", f"{n_posix}/{sub}"))
+                replacements.append((f"{o_native}{os.sep}{sub}", f"{n_native}{os.sep}{sub}"))
+                if os.sep != "/":
+                    replacements.append((f"{o_native}/{sub}", f"{n_native}/{sub}"))
+                if "\\" in o_native:
+                    o_esc = o_native.replace("\\", "\\\\")
+                    n_esc = n_native.replace("\\", "\\\\")
+                    replacements.append((f"{o_esc}\\\\{sub}", f"{n_esc}\\\\{sub}"))
+        for sub in ("uploads", "captures"):
+            replacements.extend([
+                (f"results/agent_sessions/{old_sid}/{sub}", f"results/agent_sessions/{new_sid}/{sub}"),
+                (f"results\\agent_sessions\\{old_sid}\\{sub}", f"results\\agent_sessions\\{new_sid}\\{sub}"),
+                (f"results\\\\agent_sessions\\\\{old_sid}\\\\{sub}", f"results\\\\agent_sessions\\\\{new_sid}\\\\{sub}"),
+                (f"agent_sessions/{old_sid}/{sub}", f"agent_sessions/{new_sid}/{sub}"),
+                (f"agent_sessions\\{old_sid}\\{sub}", f"agent_sessions\\{new_sid}\\{sub}"),
+                (f"agent_sessions\\\\{old_sid}\\\\{sub}", f"agent_sessions\\\\{new_sid}\\\\{sub}"),
+            ])
+
+        seen_pairs: set[Tuple[str, str]] = set()
+        uniq_pairs: List[Tuple[str, str]] = []
+        for pair in replacements:
+            if pair[0] != pair[1] and pair not in seen_pairs:
+                seen_pairs.add(pair)
+                uniq_pairs.append(pair)
+
+        def _rewrite_str(s: str) -> str:
+            if old_sid not in s:
+                return s
+            out = s
+            for src, dst in uniq_pairs:
+                if src in out:
+                    out = out.replace(src, dst)
+            return out
+
+        def _walk(val: Any) -> Any:
+            if isinstance(val, str):
+                return _rewrite_str(val)
+            if isinstance(val, list):
+                return [_walk(x) for x in val]
+            if isinstance(val, tuple):
+                return tuple(_walk(x) for x in val)
+            if isinstance(val, dict):
+                return {k: _walk(v) for k, v in val.items()}
+            return val
+
+        return _walk(obj)
+
     def fork_session(
         self,
         session_id: str,
@@ -5042,6 +5139,31 @@ class SingleAgentManager:
         new_steps = sum(1 for m in new_msgs if isinstance(m, dict) and m.get("role") == "tool")
         kept_ui = [dict(e) for e in kept_events if isinstance(e, dict) and str(e.get("type") or "") in _UI_MESSAGE_EVENT_TYPES]
 
+        sessions_root = AGENT_SESSIONS_DIR.resolve()
+        src_sess_dir = (sessions_root / session_id).resolve()
+        dst_sess_dir = (sessions_root / new_sid).resolve()
+        if src_sess_dir.parent != sessions_root or dst_sess_dir.parent != sessions_root:
+            raise ValueError("非法会话目录")
+
+        copied_media = False
+        try:
+            for media_sub in ("uploads", "captures"):
+                src_media = src_sess_dir / media_sub
+                if src_media.is_dir():
+                    dst_media = dst_sess_dir / media_sub
+                    dst_media.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(src_media, dst_media, dirs_exist_ok=True)
+                    copied_media = True
+        except Exception:
+            if dst_sess_dir.exists() and dst_sess_dir.parent == sessions_root:
+                shutil.rmtree(dst_sess_dir, ignore_errors=True)
+            raise
+
+        new_msgs = self._rewrite_session_media_refs(new_msgs, session_id, new_sid)
+        kept_events = self._rewrite_session_media_refs(kept_events, session_id, new_sid)
+        kept_ui = self._rewrite_session_media_refs(kept_ui, session_id, new_sid)
+        orig_uploads = self._rewrite_session_media_refs(orig_uploads, session_id, new_sid)
+
         forked = AgentSession(
             new_sid,
             title=new_title[:80],
@@ -5062,9 +5184,14 @@ class SingleAgentManager:
             archived=False,
             tags=orig_tags,
         )
+        try:
+            forked.persist()
+        except Exception:
+            if copied_media and dst_sess_dir.exists() and dst_sess_dir.parent == sessions_root:
+                shutil.rmtree(dst_sess_dir, ignore_errors=True)
+            raise
         with self._lock:
             self._sessions[new_sid] = forked
-        forked.persist()
         return {"ok": True, "session": forked.to_detail()}
 
     def rewind_session(
@@ -5500,40 +5627,45 @@ class SingleAgentManager:
         if up_dir.parent != sess_root:
             raise ValueError("非法上传目录")
         up_dir.mkdir(parents=True, exist_ok=True)
-        dest = (up_dir / safe_name).resolve()
-        if dest.parent != up_dir:
-            raise ValueError("非法附件路径")
-
-        tmp_path = up_dir / f".{safe_name}.{secrets.token_hex(4)}.tmp"
-        try:
-            tmp_path.write_bytes(data)
-            os.replace(tmp_path, dest)
-        finally:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
-
-        subpath = f"uploads/{safe_name}"
-        rel_path = f"results/agent_sessions/{session_id}/uploads/{safe_name}"
-        file_meta: Dict[str, Any] = {
-            "name": safe_name,
-            "path": rel_path,
-            "subpath": subpath,
-            "size_bytes": len(data),
-            "is_image": is_image,
-            "uploaded_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        }
-        if is_image:
-            file_meta["mime"] = mime
-            file_meta["width"] = width
-            file_meta["height"] = height
-            file_meta["url"] = f"/api/agent/sessions/{session_id}/files/{subpath}"
-            file_meta["view_image_path"] = subpath
-
         with sess._lock:
-            sess.uploads = [u for u in sess.uploads if u.get("name") != safe_name]
+            cand = up_dir / safe_name
+            idx = 1
+            while cand.exists():
+                cand = up_dir / f"{safe_stem}-{idx}{raw_ext}"
+                idx += 1
+            safe_name = cand.name
+            dest = cand.resolve()
+            if dest.parent != up_dir:
+                raise ValueError("非法附件路径")
+
+            tmp_path = up_dir / f".{safe_name}.{secrets.token_hex(4)}.tmp"
+            try:
+                tmp_path.write_bytes(data)
+                os.replace(tmp_path, dest)
+            finally:
+                if tmp_path.exists():
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
+
+            subpath = f"uploads/{safe_name}"
+            rel_path = f"results/agent_sessions/{session_id}/uploads/{safe_name}"
+            file_meta: Dict[str, Any] = {
+                "name": safe_name,
+                "path": rel_path,
+                "subpath": subpath,
+                "size_bytes": len(data),
+                "is_image": is_image,
+                "uploaded_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            if is_image:
+                file_meta["mime"] = mime
+                file_meta["width"] = width
+                file_meta["height"] = height
+                file_meta["url"] = f"/api/agent/sessions/{session_id}/files/{subpath}"
+                file_meta["view_image_path"] = subpath
+
             sess.uploads.append(file_meta)
         sess.emit("file_uploaded", file=dict(file_meta))
         sess.persist()
@@ -6898,8 +7030,9 @@ class SingleAgentManager:
                     "role": "user",
                     "content": f"已达到旁路单轮最大步数上限（{eff_max_steps} 步），当前已关闭工具调用。请基于已有查证结果直接用简洁中文回答用户问题。",
                 }]
+                wrap_msgs_hydrated = _hydrate_messages_for_llm(sess.id, wrap_msgs)
                 try:
-                    wrap_res = _invoke_side_llm(wrap_msgs, [])
+                    wrap_res = _invoke_side_llm(wrap_msgs_hydrated, [])
                     if eff_stop_ev.is_set() or wrap_res.get("aborted"):
                         return _make_aborted_result()
                     if wrap_res.get("ok") is not False:
@@ -7998,12 +8131,16 @@ class SingleAgentManager:
                 "请立即用简洁中文做收尾总结：1) 本轮已完成的探测/改动进展；"
                 "2) 已创建或修改的适配器文件与试跑产出账号情况；3) 剩余未完成事项与下一步建议。"
             )
+            wrapup_msgs = _hydrate_messages_for_llm(
+                sess.id,
+                wrapup_history + [{"role": "user", "content": wrapup_prompt}],
+            )
             wrap_text = ""
             wrap_metrics: Dict[str, Any] = {}
             try:
                 wrap_resp = self._call_llm_for_turn(
                     sess,
-                    messages=wrapup_history + [{"role": "user", "content": wrapup_prompt}],
+                    messages=wrapup_msgs,
                     tools=[],
                     system_prompt=eff_system_prompt,
                     runtime_ov=self._resolve_runtime_override(prof_id, mod_ov, default_cfg_pid),

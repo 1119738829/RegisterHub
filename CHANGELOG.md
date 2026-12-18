@@ -4,6 +4,38 @@
 
 ---
 
+## [v1.5.9] - 2026-12-18（端到端多模态识图 / `view_image` 看图工具 / 三协议视觉编码与自动纯文本降级 / 会话上传与分叉媒体隔离）
+
+### 新增与升级
+- **三协议端到端多模态识图引擎（`core/llm_context.py`、`core/llm_client.py`）**：
+  - 零第三方依赖新增纯标准库 PNG / JPEG / WebP / GIF 魔数嗅探与真实宽高解析，全面阻断伪装扩展名上传；
+  - 打通 **OpenAI Chat**（`image_url`）、**OpenAI Responses**（`input_image`）与 **Anthropic Messages**（`image` Base64 块 + 连续 `user`/`tool_result` 合并 + Prompt Cache 断点兼容）三协议多模态载荷编码；
+  - 请求日志与 Trace 脱敏自动折叠大段 Base64 图片载荷（含内嵌 data URI 与内部图像字段），绝不撑爆日志缓冲；
+  - 针对不支持识图的纯文本模型返回明确 HTTP 400 / 415 / 422 报错（排除工具参数 Schema 与 HTTP Header 误判），同步与流式链路均自动剥离图片重试一次并推送 `vision_fallback` 提醒。
+- **会话图片安全上传、按需水合与只读 `view_image` 工具（`core/ai_agent.py`、`web/server.py`、`web/studio_bridge.py`）**：
+  - 新增会话图片上传与沙盒读取接口（支持 PNG/JPEG/WebP/GIF、5MB 上限、同名递增去重不覆盖历史图、严格防路径穿越与符号链接越界、`Cache-Control: no-store` 与 `X-Content-Type-Options: nosniff`，保持 `REGISTERHUB_API_TOKEN` 鉴权一致）；
+  - 主对话（含空闲发送、`steer`、`queue`、纯图直发）与 `/btw` 旁路全面支持附带图片，会话 JSON 仅持久化轻量图片引用（零 Base64 落盘），发往模型前按需水合最近最多 6 张图（主循环与 `/btw` 达步数上限收尾总结同步水合），Token 估算与上下文压缩对图片安全定额不虚膨；
+  - 新增第 24 项内置只读工具 `view_image`，支持查阅会话 `uploads/`、`captures/`、标准会话文件 URL、裸文件名、失败快照 `results/snapshots/*.png` 与含 `@`/`+` 邮箱命名的 `results/errors/*/screenshot.png`，并在当步全部 `tool` 回复之后注入单条合成视觉 `user` 轮（对 UI / 导出 / 回溯严格隐藏），保障三协议零 400。
+- **Studio 前端图文交互与演示站同步（`web/dist`）**：
+  - 主对话与 `/btw` 侧边栏均支持粘贴、拖拽、按钮选图、纯图直发、缩略图点击放大灯箱预览以及无副作用 Blob URL 回收；
+  - 全站会话图片与黑匣子修站横幅缩略图统一经 `<SessionImage>` 鉴权加载，开启 Web Token 后无 401 裂图，静态演示站同步走 `fetch -> Blob URL` 离线预览。
+
+### 稳定性修复
+- **分叉会话完整继承媒体文件（`core/ai_agent.py::fork_session`）**：分叉时自动复制原会话 `uploads/` 与 `captures/` 目录并递归重写 `messages`/`events`/`ui_events`/`uploads` 中的会话图片 URL 与路径，删除原会话后分叉副本依然可读可水合，失败自动回滚清理。
+- **上传同名防覆写与路径归一化**：同名上传自动递增 `-1`/`-2` 后缀并保留全部历史上传记录；文件名连续双点（如 `a..b.png`）安全归一化不再被沙盒二次拦截。
+
+### 质量
+- 新增 `tests/test_multimodal_vision.py`（12 项端到端回归用例，覆盖纯标准库 AST 门禁、零私有残留扫描、三协议编码、同步/流式降级、上传去重与安全沙盒、分叉继承、`/btw` 与 `max_steps` 收尾水合、上下文压缩安全）；
+- 全量 `pytest tests/ -q`：**263 passed, 0 failed**，跨仓脱敏扫描 **0 残留**。
+
+### English Summary
+- **End-to-End 3-Protocol Multimodal Vision (`core/llm_context.py`, `core/llm_client.py`)**: Added zero-dependency pure-stdlib PNG/JPEG/WebP/GIF magic-byte sniffing and dimension parsing; implemented multimodal encoding across OpenAI Chat (`image_url`), OpenAI Responses (`input_image`), and Anthropic Messages (`image` base64 with consecutive `user`/`tool_result` merging and Prompt Cache safety); folded base64 payloads in audit logs; and added automatic single-retry plain-text fallback (`vision_fallback`) on vision-unsupported HTTP 400/415/422 errors for both sync and streaming calls.
+- **Session Image Uploads, On-Demand Hydration & Read-Only `view_image` Tool (`core/ai_agent.py`, `web/server.py`, `web/studio_bridge.py`)**: Added sandboxed image uploads (5MB cap, magic-byte validation, incremental `-1`/`-2` deduplication, `a..b.png` normalization, `no-store`/`nosniff` headers, and API token parity); enabled images and pure-image sends across main chat (`send_message`, `steer`, `queue`) and `/btw` with zero base64 persisted to JSON and on-demand hydration of the latest 6 images (including `max_steps` wrap-ups); added read-only tool #24 `view_image` supporting `uploads/*`, `captures/*`, session file URLs, bare filenames, `results/snapshots/*.png`, and email-named `results/errors/*/screenshot.png`, injecting one synthetic visual `user` turn strictly after all `tool` replies.
+- **Session Fork Media Isolation & Studio UI (`core/ai_agent.py`, `web/dist`)**: `fork_session` now copies `uploads/` & `captures/` with transactional rollback and rewrites session media URLs/paths so forked sessions remain self-contained after deleting the parent; synced updated Community Studio UI (`web/dist`) with paste/drag/upload, pure-image send, lightbox previews, and authenticated `<SessionImage>` thumbnails across chat, `/btw`, and blackbox autofix banners.
+- **Verification**: Full regression suite passes (`263 passed, 0 failed`), pure-stdlib AST import gate passes, and cross-edition leak scan reports `0` residuals.
+
+---
+
 ## [v1.5.8] - 2026-12-17（旁路无限步 ReAct / 思考块全链路收进工具包 / 流式与隔离修复 / 全站前端焕新）
 
 ### 新增与升级

@@ -10,8 +10,8 @@
   <a href="DISCLAIMER.zh.md"><img src="https://img.shields.io/badge/Disclaimer-Legal%20Terms-red.svg?style=flat-square" alt="Disclaimer"></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776ab.svg?style=flat-square&logo=python&logoColor=white" alt="Python Version"></a>
   <a href="https://playwright.dev/"><img src="https://img.shields.io/badge/Playwright-Engine-2EAD33.svg?style=flat-square&logo=playwright&logoColor=white" alt="Playwright"></a>
-  <a href="tests/"><img src="https://img.shields.io/badge/Tests-251%20Passing-brightgreen.svg?style=flat-square" alt="Tests"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v1.5.8-0969da.svg?style=flat-square" alt="Release"></a>
+  <a href="tests/"><img src="https://img.shields.io/badge/Tests-263%20Passing-brightgreen.svg?style=flat-square" alt="Tests"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v1.5.9-0969da.svg?style=flat-square" alt="Release"></a>
   <a href="https://waw666waw666.github.io/registerhub-demo/"><img src="https://img.shields.io/badge/Live%20Demo-在线交互演示-10b981.svg?style=flat-square" alt="Live Demo"></a>
   <a href="#开发者社区与交流"><img src="https://img.shields.io/badge/QQ%20交流群-1130324020-12B7F5.svg?style=flat-square&logo=tencentqq&logoColor=white" alt="QQ Group"></a>
   <a href="https://discord.gg/USnVJ9YQX"><img src="https://img.shields.io/badge/Discord-加入社区-5865F2.svg?style=flat-square&logo=discord&logoColor=white" alt="Discord"></a>
@@ -59,8 +59,8 @@
   - 内置缓存读 / 直算入 / 缓存写 / 模型输出分层堆叠趋势图、缓存省流测算、**近 12 周 GitHub 风格日历热力图**、模型/渠道/会话多维排行、一键跳转调用日志与 CSV / JSON 导出；
   - 底层由跨进程原子写的永久小时账本（`results/llm_usage_hourly.json`）驱动，并支持按游标自动增量回填历史 `llm_calls.jsonl`，重启或日志滚动均不丢账；仪表盘同步呈现「近 7 日 LLM Token 消耗」KPI 卡片。
 - **真能自主跑通新站的内置流式 AI Agent**：
-  - 支持 **OpenAI Chat / Anthropic Messages / OpenAI Responses** 三协议真 SSE 流式输出，内置 **Prompt Cache 前缀锁**、**按厂商原生能力自适应的思考强度条与渠道一键实测**（GPT-5 / Claude / Gemini / DeepSeek / Qwen / GLM）、实时 `缓存命中率 / 首字延迟 TTFT / 吞吐 tok/s` 遥测与 85% 自动上下文压缩；
-  - 内置 **23 项实战工具**（URL 协议探测、HAR 抓包提炼、人机盾探测与混合取票、AST 校验写/改适配器、单线程试跑、黑匣子读错、内置双池管理、台账验活与受控开发工具等）、**5 套可在线编辑工程技能**（`skills/*.md`）、步级代码检查点一键回滚、**脱敏接力单（Handoff）一键分享与导入续跑**、单渠道凭据导出、安全审批护栏、`/goal` 目标直通长跑闭环与不打断主任务的流式 `/btw` 旁路提问；
+  - 支持 **OpenAI Chat / Anthropic Messages / OpenAI Responses** 三协议真 SSE 流式输出与**端到端多模态识图**（主对话与 `/btw` 旁路均支持粘贴/拖拽/选图及纯图直发，纯文本模型自动降级提醒），内置 **Prompt Cache 前缀锁**、**按厂商原生能力自适应的思考强度条与渠道一键实测**（GPT-5 / Claude / Gemini / DeepSeek / Qwen / GLM）、实时 `缓存命中率 / 首字延迟 TTFT / 吞吐 tok/s` 遥测与 85% 自动上下文压缩；
+  - 内置 **24 项实战工具**（含只读 `view_image` 看图工具直读上传图与报错黑匣子截图、URL 协议探测、HAR 抓包提炼、人机盾探测与混合取票、AST 校验写/改适配器、单线程试跑、黑匣子读错、内置双池管理、台账验活与受控开发工具等）、**5 套可在线编辑工程技能**（`skills/*.md`）、步级代码检查点一键回滚、**脱敏接力单（Handoff）一键分享与导入续跑**、单渠道凭据导出、安全审批护栏、`/goal` 目标直通长跑闭环与不打断主任务的流式 `/btw` 旁路提问；
   - 默认严格遵循 **`AGENTS.md` 三级选型铁律（协议优先 ➔ 无头优先 ➔ 混合取票）** 与五段式高信号交付。
 - **开箱内置加密邮箱池 & 代理池（零 Docker）**：
   - **内置邮箱池**：本地 SQLite WAL + Windows DPAPI 加密保护，支持混合粘贴导入 **Outlook OAuth2（Graph API / IMAP-XOAUTH2 自动切换）**、**iCloud 接码链接** 与通用 IMAP，内置**工业级自包含验证码提取引擎**（多候选置信度打分 + 过滤邮编/地址/页脚误报），支持收件箱全文实时预览与事务租约；
@@ -265,7 +265,7 @@ RegisterHub/
 
 | 能力维度 | RegisterHub 开源社区版（永久免费） | AutoRegister Pro 商业旗舰版 |
 | :--- | :--- | :--- |
-| **Web 工作台、Token 看板 & AI Agent** | ✅ 完整开放（含 `/usage` 单屏看板 / 三协议流式 / 23 工具 / 5 Skills / 自适应思考条 / 脱敏接力单） | ✅ 完整开放 + 多站调度 + 多协议熔断池 |
+| **Web 工作台、Token 看板 & AI Agent** | ✅ 完整开放（含 `/usage` 单屏看板 / 三协议多模态识图与流式 / 24 工具 / 5 Skills / 自适应思考条 / 脱敏接力单） | ✅ 完整开放 + 多站调度 + 多协议熔断池 |
 | **内置加密邮箱池 & 代理池** | ✅ 零 Docker 完整开放（Outlook / iCloud / IMAP + 静态 / 住宅 / API 提取） | ✅ 完整开放 + **Cloudflare 通配企业域 Catch-all** + **受控机场订阅内核托管** |
 | **多通道并发调度池 (`-c 2 / 4 / 8`)** | ❌ 仅确定性单线程串行执行 | ✅ **多通道并发调度池 + 共享待跑队列** |
 | **无人值守定时 & 水位补货** | ❌ 仅手动单次触发 | ✅ **后台定时轮询 & Key 水位线自动补货调度器** |
@@ -324,7 +324,7 @@ python main.py --auto-layout                        # 自动生成 6 套跨分�
 python main.py --demo-layouts --demo-sec 8          # 真机轮播巡演 6 套视窗布局
 python main.py --calibrate -c 2                     # 交互式手工微调视窗几何与缩放
 python main.py export --export bitwarden            # 导出资产 (bitwarden / csv / json)
-pytest tests/ -q                                    # 运行全量 251 项单元与回归测试
+pytest tests/ -q                                    # 运行全量 263 项单元与回归测试
 ```
 
 </details>

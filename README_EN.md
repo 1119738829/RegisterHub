@@ -2,7 +2,7 @@
 
 <p align="center">
   <b>Zero-Dependency Studio Workbench · Autonomous Streaming AI Agent · Universal Account Automation Framework</b><br>
-  <i>Built with pure Python stdlib HTTP/SSE, Playwright/Patchright runtime parity, encrypted built-in Mail & Proxy pools, and an autonomous 23-tool AI Agent.</i>
+  <i>Built with pure Python stdlib HTTP/SSE, Playwright/Patchright runtime parity, encrypted built-in Mail & Proxy pools, and an autonomous 24-tool multimodal AI Agent.</i>
 </p>
 
 <p align="center">
@@ -10,8 +10,8 @@
   <a href="DISCLAIMER.md"><img src="https://img.shields.io/badge/Disclaimer-Legal%20Terms-red.svg?style=flat-square" alt="Disclaimer"></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776ab.svg?style=flat-square&logo=python&logoColor=white" alt="Python Version"></a>
   <a href="https://playwright.dev/"><img src="https://img.shields.io/badge/Playwright-Engine-2EAD33.svg?style=flat-square&logo=playwright&logoColor=white" alt="Playwright"></a>
-  <a href="tests/"><img src="https://img.shields.io/badge/Tests-251%20Passing-brightgreen.svg?style=flat-square" alt="Tests"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v1.5.8-0969da.svg?style=flat-square" alt="Release"></a>
+  <a href="tests/"><img src="https://img.shields.io/badge/Tests-263%20Passing-brightgreen.svg?style=flat-square" alt="Tests"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v1.5.9-0969da.svg?style=flat-square" alt="Release"></a>
   <a href="https://waw666waw666.github.io/registerhub-demo/"><img src="https://img.shields.io/badge/Live%20Demo-Interactive%20Workbench-10b981.svg?style=flat-square" alt="Live Demo"></a>
   <a href="#community--support"><img src="https://img.shields.io/badge/QQ%20Group-1130324020-12B7F5.svg?style=flat-square&logo=tencentqq&logoColor=white" alt="QQ Group"></a>
   <a href="https://discord.gg/USnVJ9YQX"><img src="https://img.shields.io/badge/Discord-Join%20Community-5865F2.svg?style=flat-square&logo=discord&logoColor=white" alt="Discord"></a>
@@ -59,8 +59,8 @@ Most automation scripts stop at fragile headless snippets tied to a single websi
   - Stacked bar trends (cache read / uncached input / cache write / output), cache savings breakdown, **12-week GitHub-style activity heatmap**, model/provider/session leaderboards, 1-click jump to filtered call logs, and CSV / JSON export;
   - Backed by an atomic cross-process permanent hourly ledger (`results/llm_usage_hourly.json`) with incremental JSONL cursor backfill, plus a live 7-day LLM Token KPI card on the Dashboard.
 - **Autonomous 3-Protocol Streaming AI Agent**:
-  - Real SSE streaming across **OpenAI Chat / Anthropic Messages / OpenAI Responses** with append-only **Prompt Cache prefix stability**, **vendor-adaptive thinking effort controls & 1-click capability probing** (GPT-5 / Claude / Gemini / DeepSeek / Qwen / GLM), live `Cache Hit % / TTFT / tok/s` telemetry, and automatic 85% context compaction;
-  - Equipped with **23 engineering tools** (`probe_url`, `analyze_har`, `detect_captcha_widget`, `grab_captcha_ticket`, AST-validated `write_adapter` / `patch_adapter`, `run_adapter_once`, `read_failures`, built-in mail/proxy pool control, `verify_accounts`, and guarded dev tools), **5 editable Markdown skills** (`skills/*.md`), step-level code checkpoints with 1-click rollback, **redacted Handoff share & import**, per-channel credential export, persistent guard approvals, `/goal` autonomous loops, and non-blocking streaming `/btw` side questions;
+  - Real SSE streaming & **end-to-end multimodal vision** across **OpenAI Chat / Anthropic Messages / OpenAI Responses** (paste/drag/upload & pure-image send in both main chat and `/btw`, plus automatic plain-text fallback for non-vision models), with append-only **Prompt Cache prefix stability**, **vendor-adaptive thinking effort controls & 1-click capability probing** (GPT-5 / Claude / Gemini / DeepSeek / Qwen / GLM), live `Cache Hit % / TTFT / tok/s` telemetry, and automatic 85% context compaction;
+  - Equipped with **24 engineering tools** (including read-only `view_image` for uploaded images & blackbox error screenshots, `probe_url`, `analyze_har`, `detect_captcha_widget`, `grab_captcha_ticket`, AST-validated `write_adapter` / `patch_adapter`, `run_adapter_once`, `read_failures`, built-in mail/proxy pool control, `verify_accounts`, and guarded dev tools), **5 editable Markdown skills** (`skills/*.md`), step-level code checkpoints with 1-click rollback, **redacted Handoff share & import**, per-channel credential export, persistent guard approvals, `/goal` autonomous loops, and non-blocking streaming `/btw` side questions;
   - Strictly enforces **`AGENTS.md` Protocol-First Escalation (Pure Protocol ➔ Headless ➔ Hybrid Captcha Bridge)** and concise structured reporting.
 - **Built-in Encrypted Mail Pool & Proxy Pool (Zero Docker)**:
   - **Built-in Mail Pool**: Local SQLite WAL + Windows DPAPI encryption supporting bulk mixed import of **Outlook OAuth2 (Graph API / IMAP-XOAUTH2)**, **iCloud verification links**, and standard IMAP, paired with an **industrial-grade self-contained OTP extractor** (confidence scoring + street/zip/footer noise rejection) and live inbox inspection;
@@ -245,7 +245,7 @@ The open-source Community Edition includes the full zero-dependency Studio UI, a
 
 | Capability | RegisterHub Community (Apache 2.0 Free) | AutoRegister Pro Edition |
 | :--- | :--- | :--- |
-| **Studio Workbench, Token Usage & AI Agent** | ✅ Full access (`/usage` dashboard / 3 protocols / 23 tools / 5 skills / adaptive thinking / handoff) | ✅ Full access + multi-site orchestration + failover LLM pool |
+| **Studio Workbench, Token Usage & AI Agent** | ✅ Full access (`/usage` dashboard / 3-protocol vision & streaming / 24 tools / 5 skills / adaptive thinking / handoff) | ✅ Full access + multi-site orchestration + failover LLM pool |
 | **Built-in Mail & Proxy Pools (Zero Docker)** | ✅ Full access (Outlook / iCloud / IMAP + Static / Residential / API) | ✅ Full access + **Cloudflare Wildcard Catch-all** + **Managed Subscription Kernel** |
 | **Multi-Worker Concurrency (`-c 2 / 4 / 8`)** | ❌ Deterministic single-thread execution only | ✅ **Multi-worker concurrent pool + shared queue** |
 | **Unattended Scheduling & Watermark Refill** | ❌ Manual trigger only | ✅ **Background cron & Key-watermark auto-replenishment scheduler** |
@@ -275,7 +275,7 @@ python main.py --auto-layout                        # Auto-generate 6 symmetric 
 python main.py --demo-layouts --demo-sec 8          # Preview all 6 presets sequentially
 python main.py --calibrate -c 2                     # Interactive window geometry & zoom calibrator
 python main.py export --export bitwarden            # Export vault (bitwarden / csv / json)
-pytest tests/ -q                                    # Run 251 automated tests
+pytest tests/ -q                                    # Run 263 automated tests
 ```
 
 </details>
