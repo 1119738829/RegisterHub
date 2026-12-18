@@ -902,6 +902,7 @@ _ALLOWED_WIRE_STYLES = frozenset({
     "reasoning_effort",
     "anthropic_thinking",
     "openai_responses",
+    "gemini_thinking",
     "thinking_toggle",
     "enable_thinking",
     "none",
@@ -1352,6 +1353,8 @@ _VISION_UNSUPPORTED_MARKERS: Tuple[str, ...] = (
     "multimodal is not supported",
     "image_url is not supported",
     "input_image is not supported",
+    "inlinedata is not supported",
+    "inline_data is not supported",
     "unknown variant `image_url`",
     "unknown variant 'image_url'",
     "unknown variant `input_image`",
@@ -1662,6 +1665,54 @@ def build_anthropic_user_blocks(msg: Dict[str, Any]) -> List[Dict[str, Any]]:
     return blocks
 
 
+_GEMINI_UNSUPPORTED_SCHEMA_KEYS = frozenset({"additionalProperties", "$schema", "default"})
+
+
+def strip_schema_for_gemini(schema: Any) -> Any:
+    """递归剔除 Gemini REST 严格模式不支持的 JSON Schema 键（保留 type/description/properties/required/items/enum 等）。"""
+    if isinstance(schema, dict):
+        cleaned: Dict[str, Any] = {}
+        for k, v in schema.items():
+            if k in _GEMINI_UNSUPPORTED_SCHEMA_KEYS:
+                continue
+            if k == "properties" and isinstance(v, dict):
+                cleaned[k] = {pk: strip_schema_for_gemini(pv) for pk, pv in v.items()}
+            else:
+                cleaned[k] = strip_schema_for_gemini(v)
+        return cleaned
+    if isinstance(schema, list):
+        return [strip_schema_for_gemini(x) for x in schema]
+    return schema
+
+
+def build_gemini_user_parts(msg: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """构造 Google Gemini REST 用户消息 parts 数组（text + inlineData；纯图无文字时自动补默认提示）。"""
+    text, images = extract_message_text_and_images(msg)
+    parts: List[Dict[str, Any]] = []
+    if text.strip():
+        parts.append({"text": text})
+    elif images:
+        parts.append({"text": "请查看并分析附带的图片。"})
+    for img in images:
+        b64 = str(img.get("b64") or "").strip()
+        mime = str(img.get("mime") or "").strip().lower()
+        if b64 and mime:
+            parts.append({
+                "inlineData": {
+                    "mimeType": mime,
+                    "data": b64,
+                }
+            })
+        elif img.get("data_uri", "").startswith(("https://", "http://")):
+            parts.append({
+                "fileData": {
+                    "mimeType": mime or "image/png",
+                    "fileUri": img["data_uri"],
+                }
+            })
+    return parts or [{"text": ""}]
+
+
 def messages_have_images(messages: List[Dict[str, Any]]) -> bool:
     """快速判断消息列表是否包含可发送的多模态图片。"""
     for m in messages or []:
@@ -1743,6 +1794,19 @@ def redact_base64_images_for_log(obj: Any, *, max_depth: int = 12) -> Any:
             return {
                 **obj,
                 "data": f"[IMAGE_BASE64_OMITTED:{len(obj['data'])}chars]",
+            }
+        if (
+            isinstance(obj.get("data"), str)
+            and len(obj["data"]) > 128
+            and str(obj.get("mimeType") or obj.get("mime_type") or "").lower().startswith("image/")
+        ):
+            return {
+                k: (
+                    f"[IMAGE_BASE64_OMITTED:{len(v)}chars]"
+                    if k == "data"
+                    else redact_base64_images_for_log(v, max_depth=max_depth - 1)
+                )
+                for k, v in obj.items()
             }
         if (
             isinstance(obj.get("b64"), str)

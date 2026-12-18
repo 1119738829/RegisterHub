@@ -21,9 +21,10 @@ import web.server as web_server
 
 
 def test_version_is_150() -> None:
-    # 版本号随发布推进（v1.5.x 系列）；这里锁「1.5 线」而不是某个补丁号，
-    # 避免每次发补丁版都要改测试（行为契约由其余用例保证）。
-    assert core.__version__.startswith("1.5.")
+    # 版本号随发布推进（v1.5.0 及以上主线，当前为 v1.6.x）；校验语义版本下界，
+    # 避免每次发布 minor/patch 新版都要修改历史契约测试。
+    parts = tuple(int(p) for p in core.__version__.split(".")[:3])
+    assert parts >= (1, 5, 0)
 
 
 def test_community_agent_session_archive_tags_fork_and_rewind(monkeypatch, tmp_path: Path) -> None:

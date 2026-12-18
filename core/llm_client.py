@@ -1,8 +1,9 @@
-"""Zero-dependency OpenAI-compatible LLM Client (Python stdlib only).
+"""Zero-dependency multi-protocol LLM Client (Python stdlib only).
 
 Persists a single LLM profile atomically at `results/llm_config.json`, masks
 the API key on public reads, preserves existing keys when saving blank input,
-discovers `/models`, and calls OpenAI-compatible `/chat/completions` endpoints
+discovers `/models` (and Gemini `/v1beta/models`), and calls OpenAI Chat,
+OpenAI Responses, Anthropic Messages, and native Google Gemini REST endpoints
 (with Function Calling tool definitions and optional HTTP/HTTPS proxy) using
 `urllib.request`.
 """
@@ -24,10 +25,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from urllib.parse import urljoin, urlparse, urlsplit
+from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlparse, urlsplit
 
 from core.llm_context import (
     build_anthropic_user_blocks,
+    build_gemini_user_parts,
     build_openai_chat_user_content,
     build_openai_responses_user_content,
     extract_message_text_and_images,
@@ -35,6 +37,7 @@ from core.llm_context import (
     messages_have_images,
     redact_base64_images_for_log,
     strip_images_from_messages,
+    strip_schema_for_gemini,
 )
 from core.net_guard import (
     PrivateAddressBlockedError,
@@ -53,9 +56,15 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 LLM_CONFIG_FILE = ROOT_DIR / "results" / "llm_config.json"
 
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
+DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_MODEL = "gpt-4o-mini"
 DEFAULT_FORMAT = "openai"
-VALID_FORMATS = ("openai", "anthropic", "openai-responses")
+VALID_FORMATS = ("openai", "anthropic", "openai-responses", "gemini")
+_FORMAT_ALIASES: Dict[str, str] = {
+    "google": "gemini",
+    "google-gemini": "gemini",
+    "gemini-native": "gemini",
+}
 DEFAULT_MAX_TOKENS = 4096
 DEFAULT_MAX_TOKENS_FIELD = "max_tokens"
 DEFAULT_TEMPERATURE = 0.2
@@ -287,16 +296,26 @@ def _prepare_openai_chat_messages(messages: List[Dict[str, Any]], system_prompt:
         entry.pop("_vision_synthetic", None)
         if entry.get("role") == "user" and not entry.get("tool_calls"):
             entry["content"] = build_openai_chat_user_content(m)
-        elif entry.get("role") == "assistant" and idx > last_user_idx:
-            raw_reason = (
-                raw_rc
-                if str(raw_rc or "").strip()
-                else (raw_th if str(raw_th or "").strip() else raw_r)
-            )
-            if raw_reason and (entry.get("tool_calls") or raw_rc is not None):
-                cleaned_rc = strip_degenerate_thinking_tags(str(raw_reason)).strip()
-                if cleaned_rc:
-                    entry["reasoning_content"] = cleaned_rc
+        elif entry.get("role") == "assistant":
+            if isinstance(entry.get("tool_calls"), list):
+                cleaned_tcs: List[Any] = []
+                for tc in entry["tool_calls"]:
+                    if isinstance(tc, dict):
+                        tc_c = {k: v for k, v in tc.items() if k not in ("thought_signature", "thoughtSignature")}
+                        cleaned_tcs.append(tc_c)
+                    else:
+                        cleaned_tcs.append(tc)
+                entry["tool_calls"] = cleaned_tcs
+            if idx > last_user_idx:
+                raw_reason = (
+                    raw_rc
+                    if str(raw_rc or "").strip()
+                    else (raw_th if str(raw_th or "").strip() else raw_r)
+                )
+                if raw_reason and (entry.get("tool_calls") or raw_rc is not None):
+                    cleaned_rc = strip_degenerate_thinking_tags(str(raw_reason)).strip()
+                    if cleaned_rc:
+                        entry["reasoning_content"] = cleaned_rc
         out.append(entry)
     return out
 
@@ -353,6 +372,7 @@ def _clamp_float(val: Any, default: float, lo: float, hi: float) -> float:
 
 def _normalize_format(fmt: Any) -> str:
     val = str(fmt or DEFAULT_FORMAT).strip().lower()
+    val = _FORMAT_ALIASES.get(val, val)
     return val if val in VALID_FORMATS else DEFAULT_FORMAT
 
 
@@ -596,8 +616,17 @@ def _merge_runtime_config(
                 merged["api_key"] = k
                 explicit_key_supplied = True
 
+    if (
+        merged["format"] == "gemini"
+        and not base_url_overridden
+        and _normalize_base_url(merged.get("base_url") or "") == _normalize_base_url(DEFAULT_BASE_URL)
+    ):
+        merged["base_url"] = DEFAULT_GEMINI_BASE_URL
+        base_url_overridden = True
+
     try:
-        merged["base_url"] = _validate_base_url(merged.get("base_url") or DEFAULT_BASE_URL) or DEFAULT_BASE_URL
+        default_url = DEFAULT_GEMINI_BASE_URL if merged["format"] == "gemini" else DEFAULT_BASE_URL
+        merged["base_url"] = _validate_base_url(merged.get("base_url") or default_url) or default_url
         merged["proxy_url"] = _validate_proxy_url(merged.get("proxy_url") or "")
     except ValueError as exc:
         raise LLMClientError(str(exc)) from exc
@@ -606,6 +635,128 @@ def _merge_runtime_config(
     if base_url_overridden and not explicit_key_supplied and _origin_tuple(merged["base_url"]) != orig_origin:
         merged["api_key"] = ""
     return merged
+
+
+def _clean_gemini_base_and_query(base_url: str) -> Tuple[str, List[Tuple[str, str]]]:
+    """Strip Gemini action/model suffixes and forbid `?key=` / `?alt=` query params."""
+    raw = str(base_url or DEFAULT_GEMINI_BASE_URL).strip()
+    parsed = urlsplit(raw)
+    kept_q = [
+        (k, v)
+        for (k, v) in parse_qsl(parsed.query, keep_blank_values=False)
+        if k.lower() not in ("key", "alt")
+    ]
+    path = (parsed.path or "").rstrip("/")
+    path = re.sub(r":(?:streamGenerateContent|generateContent)$", "", path, flags=re.IGNORECASE).rstrip("/")
+    path = re.sub(r"/models(?:/[^/]+)?$", "", path, flags=re.IGNORECASE).rstrip("/")
+    for suffix in ("/chat/completions", "/responses", "/messages"):
+        if path.lower().endswith(suffix):
+            path = path[: -len(suffix)].rstrip("/")
+    clean_base = f"{parsed.scheme}://{parsed.netloc}{path}".rstrip("/")
+    return clean_base, kept_q
+
+
+def _normalize_gemini_model_id(model: str) -> str:
+    clean = str(model or "").strip()
+    if clean.lower().startswith("models/"):
+        clean = clean[len("models/"):].strip()
+    clean = re.sub(r":(?:streamGenerateContent|generateContent)$", "", clean, flags=re.IGNORECASE).strip()
+    return clean
+
+
+def _build_gemini_url(base_url: str, model: str, *, stream: bool = False) -> str:
+    """Build native Gemini REST endpoint without ever placing API keys in URL query params."""
+    clean_base, kept_q = _clean_gemini_base_and_query(base_url)
+    path = (urlsplit(clean_base).path or "").rstrip("/")
+    if not re.search(r"/v\d+(?:alpha|beta)?(?:/|$)", path, re.IGNORECASE):
+        clean_base = f"{clean_base}/v1beta"
+    model_id = _normalize_gemini_model_id(model) or "gemini-2.5-flash"
+    encoded_model = quote(model_id, safe="-._~")
+    action = "streamGenerateContent" if stream else "generateContent"
+    endpoint = f"{clean_base}/models/{encoded_model}:{action}"
+    query_pairs = list(kept_q)
+    if stream:
+        query_pairs.append(("alt", "sse"))
+    if query_pairs:
+        endpoint = f"{endpoint}?{urlencode(query_pairs)}"
+    return endpoint
+
+
+def _build_gemini_models_urls(base_url: str) -> List[str]:
+    clean_base, kept_q = _clean_gemini_base_and_query(base_url)
+    parsed = urlsplit(clean_base)
+    root = f"{parsed.scheme}://{parsed.netloc}"
+    path = (parsed.path or "").rstrip("/")
+    has_ver = bool(re.search(r"/v\d+(?:alpha|beta)?(?:/|$)", path, re.IGNORECASE))
+    qs = f"?{urlencode(kept_q)}" if kept_q else ""
+
+    candidates: List[str] = []
+    if has_ver:
+        candidates.append(f"{clean_base}/models{qs}")
+        candidates.append(f"{root}/v1beta/models{qs}")
+    else:
+        candidates.append(f"{clean_base}/v1beta/models{qs}")
+        candidates.append(f"{clean_base}/models{qs}")
+        candidates.append(f"{root}/v1beta/models{qs}")
+
+    seen = set()
+    ordered: List[str] = []
+    for url in candidates:
+        if url not in seen:
+            seen.add(url)
+            ordered.append(url)
+    return ordered
+
+
+def _build_gemini_thinking_config(
+    model: str,
+    thinking_mode: str,
+    reasoning_effort: str,
+    max_tokens: int,
+) -> Optional[Dict[str, Any]]:
+    """Map unified thinking_mode / reasoning_effort to Gemini generationConfig.thinkingConfig."""
+    low_m = _normalize_gemini_model_id(model).lower().rsplit("/", 1)[-1]
+    is_g3 = bool(re.search(r"gemini[-_ ]?3", low_m))
+    is_g25 = bool(re.search(r"gemini[-_ ]?2\.5", low_m))
+    is_thinking = is_g3 or is_g25 or ("thinking" in low_m)
+    if not is_thinking:
+        return None
+    tm = str(thinking_mode or "none").strip().lower()
+    eff = str(reasoning_effort or "none").strip().lower()
+
+    if tm == "none" and eff == "none":
+        return None
+    if tm == "disabled" or eff in ("off", "disabled"):
+        if is_g3:
+            return {"includeThoughts": False, "thinkingLevel": "LOW" if "pro" in low_m else "MINIMAL"}
+        return {"includeThoughts": False, "thinkingBudget": 0 if "flash" in low_m else 128}
+
+    if is_g3:
+        lvl_map = {
+            "minimal": "MINIMAL",
+            "low": "LOW",
+            "medium": "MEDIUM",
+            "high": "HIGH",
+            "xhigh": "HIGH",
+            "max": "HIGH",
+        }
+        lvl = lvl_map.get(eff, "HIGH")
+        if lvl == "MINIMAL" and "pro" in low_m:
+            lvl = "LOW"
+        return {"includeThoughts": True, "thinkingLevel": lvl}
+
+    budget_map = {
+        "minimal": 512,
+        "low": 1024,
+        "medium": 4096,
+        "high": 8192,
+        "xhigh": 16384,
+        "max": 16384,
+    }
+    budget = budget_map.get(eff, min(max(1024, int(max_tokens or 4096) // 2), 8192))
+    if max_tokens and max_tokens > 512:
+        budget = min(budget, max(256, int(max_tokens) - 256))
+    return {"includeThoughts": True, "thinkingBudget": int(budget)}
 
 
 def _build_chat_url(base_url: str) -> str:
@@ -1000,6 +1151,123 @@ def _openai_tools_to_responses(tools: Optional[List[Dict[str, Any]]]) -> List[Di
     return out
 
 
+def _openai_messages_to_gemini(
+    messages: List[Dict[str, Any]],
+    system_prompt: str,
+) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Convert OpenAI-style chat messages to native Google Gemini REST `(systemInstruction, contents)`."""
+    sys_parts: List[str] = [system_prompt.strip()] if str(system_prompt or "").strip() else []
+    contents: List[Dict[str, Any]] = []
+    id_to_name: Dict[str, str] = {}
+
+    def _append_content(role: str, parts: List[Dict[str, Any]]) -> None:
+        valid = [p for p in parts if isinstance(p, dict) and p]
+        if not valid:
+            return
+        if contents and contents[-1]["role"] == role:
+            contents[-1]["parts"].extend(valid)
+        else:
+            contents.append({"role": role, "parts": valid})
+
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "user").strip().lower()
+        if role == "system":
+            txt = _extract_content_text(m.get("content"))
+            if txt.strip():
+                sys_parts.append(txt.strip())
+            continue
+
+        if role == "assistant":
+            parts: List[Dict[str, Any]] = []
+            txt = _extract_content_text(m.get("content"))
+            if txt:
+                parts.append({"text": txt})
+            for tc in m.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                fn_name = str(fn.get("name") or tc.get("name") or "").strip()
+                if not fn_name:
+                    continue
+                tc_id = str(tc.get("id") or "").strip()
+                if tc_id:
+                    id_to_name[tc_id] = fn_name
+                raw_args = fn.get("arguments") if fn else (tc.get("args") if tc.get("args") is not None else tc.get("arguments"))
+                if isinstance(raw_args, dict):
+                    args_dict: Dict[str, Any] = raw_args
+                elif isinstance(raw_args, str):
+                    try:
+                        parsed = json.loads(raw_args) if raw_args.strip() else {}
+                        args_dict = parsed if isinstance(parsed, dict) else {"value": parsed}
+                    except Exception:
+                        args_dict = {}
+                else:
+                    args_dict = {}
+                fc_part: Dict[str, Any] = {"functionCall": {"name": fn_name, "args": args_dict}}
+                tsig = tc.get("thought_signature") or tc.get("thoughtSignature")
+                if isinstance(tsig, str) and tsig.strip():
+                    fc_part["thoughtSignature"] = tsig.strip()
+                parts.append(fc_part)
+            if not parts:
+                parts.append({"text": " "})
+            _append_content("model", parts)
+            continue
+
+        if role == "tool":
+            tc_id = str(m.get("tool_call_id") or "").strip()
+            fn_name = str(m.get("name") or id_to_name.get(tc_id) or "tool").strip() or "tool"
+            raw_content = m.get("content")
+            if isinstance(raw_content, dict):
+                resp_obj: Dict[str, Any] = raw_content
+            elif isinstance(raw_content, str):
+                s_val = raw_content.strip()
+                if s_val:
+                    try:
+                        parsed_c = json.loads(s_val)
+                        resp_obj = parsed_c if isinstance(parsed_c, dict) else {"result": parsed_c}
+                    except Exception:
+                        resp_obj = {"result": raw_content}
+                else:
+                    resp_obj = {"result": ""}
+            else:
+                resp_obj = {"result": str(raw_content or "")}
+            _append_content("user", [{"functionResponse": {"name": fn_name, "response": resp_obj}}])
+            continue
+
+        user_parts = build_gemini_user_parts(m)
+        if not user_parts:
+            user_parts = [{"text": " "}]
+        _append_content("user", user_parts)
+
+    if not contents:
+        contents = [{"role": "user", "parts": [{"text": "Hello"}]}]
+    system_instruction = {"parts": [{"text": "\n\n".join(sys_parts)}]} if sys_parts else None
+    return system_instruction, contents
+
+
+def _openai_tools_to_gemini(tools: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    decls: List[Dict[str, Any]] = []
+    for t in tools or []:
+        if not isinstance(t, dict):
+            continue
+        fn = t.get("function") if isinstance(t.get("function"), dict) else t
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        raw_params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {"type": "object", "properties": {}}
+        cleaned_params = strip_schema_for_gemini(raw_params)
+        if not isinstance(cleaned_params, dict):
+            cleaned_params = {"type": "object", "properties": {}}
+        decls.append({
+            "name": name,
+            "description": str(fn.get("description") or ""),
+            "parameters": cleaned_params,
+        })
+    return [{"functionDeclarations": decls}] if decls else []
+
+
 def _parse_http_error(err: urllib.error.HTTPError) -> str:
     detail = ""
     try:
@@ -1029,6 +1297,9 @@ def _parse_http_error(err: urllib.error.HTTPError) -> str:
 _ORIG_BUILD_OPENER = urllib.request.build_opener
 
 
+_SENSITIVE_LLM_REDIRECT_HEADERS = _SENSITIVE_CROSS_ORIGIN_HEADERS | frozenset({"x-goog-api-key"})
+
+
 class _SafeLLMRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Block 30x redirects to private/loopback/metadata hosts and strip auth headers across origins (W-01 / N-2)."""
 
@@ -1044,7 +1315,7 @@ class _SafeLLMRedirectHandler(urllib.request.HTTPRedirectHandler):
         if redirected is not None and orig_origin != new_origin:
             for hdr_map in (redirected.headers, redirected.unredirected_hdrs):
                 for k in list(hdr_map.keys()):
-                    if str(k).lower() in _SENSITIVE_CROSS_ORIGIN_HEADERS:
+                    if str(k).lower() in _SENSITIVE_LLM_REDIRECT_HEADERS:
                         hdr_map.pop(k, None)
         return redirected
 
@@ -1068,7 +1339,37 @@ def _build_opener(proxy: str) -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(*handlers)
 
 
-_SECRET_VAL_RE = re.compile(r"\b(sk-[A-Za-z0-9_-]{12,}|Bearer\s+[A-Za-z0-9._-]{12,})")
+_SECRET_VAL_RE = re.compile(
+    r"(?:\b(?:sk-[A-Za-z0-9_-]{12,}|Bearer\s+[A-Za-z0-9._-]{12,})|(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{10,})"
+)
+_REDACTED_HEADER_KEYS = frozenset({
+    "api_key",
+    "authorization",
+    "x-api-key",
+    "x-goog-api-key",
+    "proxy-authorization",
+    "password",
+    "secret",
+})
+
+
+def _redact_secret_text(text: str, api_key: str = "") -> str:
+    cleaned = _SECRET_VAL_RE.sub("[REDACTED]", str(text or ""))
+    raw_k = str(api_key or "").strip()
+    if raw_k and len(raw_k) >= 6 and raw_k in cleaned:
+        cleaned = cleaned.replace(raw_k, "[REDACTED]")
+    return cleaned
+
+
+def _sanitize_headers_for_log(headers: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for k, v in (headers or {}).items():
+        ks = str(k)
+        if ks.lower() in _REDACTED_HEADER_KEYS:
+            out[ks] = "[REDACTED]"
+        else:
+            out[ks] = _SECRET_VAL_RE.sub("[REDACTED]", str(v or ""))
+    return out
 
 
 def _safe_nonneg_int(val: Any) -> int:
@@ -1099,6 +1400,20 @@ def _extract_usage_metrics(usage_raw: Any, fmt: str) -> Tuple[int, int, int, int
         cw = _safe_nonneg_int(usage_raw.get("cache_creation_input_tokens"))
         comp_t = _safe_nonneg_int(usage_raw.get("output_tokens"))
         return raw_in + cr + cw, comp_t, cr, cw
+
+    if fmt == "gemini":
+        prompt_t = _safe_nonneg_int(usage_raw.get("promptTokenCount"))
+        cand_t = _safe_nonneg_int(usage_raw.get("candidatesTokenCount"))
+        thoughts_t = _safe_nonneg_int(usage_raw.get("thoughtsTokenCount"))
+        comp_t = cand_t + thoughts_t
+        if comp_t == 0:
+            total_t = _safe_nonneg_int(usage_raw.get("totalTokenCount"))
+            if total_t > prompt_t:
+                comp_t = total_t - prompt_t
+        cr = _safe_nonneg_int(usage_raw.get("cachedContentTokenCount"))
+        if prompt_t > 0 and cr > prompt_t:
+            cr = prompt_t
+        return prompt_t, comp_t, cr, 0
 
     if fmt == "openai-responses":
         prompt_t = _safe_nonneg_int(usage_raw.get("input_tokens") if usage_raw.get("input_tokens") is not None else usage_raw.get("prompt_tokens"))
@@ -1179,7 +1494,7 @@ def _sanitize_body_for_log(obj: Any, *, max_str: int = 2000, max_depth: int = 8)
                     out["_truncated_keys"] = True
                     break
                 kl = str(k).lower()
-                if kl in ("api_key", "authorization", "x-api-key", "password", "secret"):
+                if kl in _REDACTED_HEADER_KEYS:
                     out[str(k)] = "[REDACTED]"
                 else:
                     out[str(k)] = _walk(v, depth - 1)
@@ -1206,6 +1521,8 @@ def _build_request_spec(
         endpoint = _build_anthropic_messages_url(cfg["base_url"])
     elif fmt == "openai-responses":
         endpoint = _build_responses_url(cfg["base_url"])
+    elif fmt == "gemini":
+        endpoint = _build_gemini_url(cfg["base_url"], cfg["model"], stream=stream)
     else:
         endpoint = _build_chat_url(cfg["base_url"])
 
@@ -1308,6 +1625,26 @@ def _build_request_spec(
             payload["stream"] = True
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
+    elif fmt == "gemini":
+        sys_inst, gem_contents = _openai_messages_to_gemini(messages, system_prompt)
+        gen_cfg: Dict[str, Any] = {
+            "maxOutputTokens": int(max_tok),
+            "temperature": cfg["temperature"],
+        }
+        t_cfg = _build_gemini_thinking_config(cfg["model"], thinking_mode, reasoning_effort, int(max_tok))
+        if t_cfg:
+            gen_cfg["thinkingConfig"] = t_cfg
+        payload = {
+            "contents": gem_contents,
+            "generationConfig": gen_cfg,
+        }
+        if sys_inst:
+            payload["systemInstruction"] = sys_inst
+        gem_tools = _openai_tools_to_gemini(tools)
+        if gem_tools:
+            payload["tools"] = gem_tools
+        if api_key:
+            headers["x-goog-api-key"] = api_key
     else:
         full_messages = _prepare_openai_chat_messages(messages, system_prompt)
         payload = {
@@ -1342,7 +1679,7 @@ def _build_request_spec(
 
 
 def _parse_non_stream_json_response(
-    data: Dict[str, Any],
+    data: Any,
     fmt: str,
     cfg: Dict[str, Any],
     max_tok: int,
@@ -1351,8 +1688,87 @@ def _parse_non_stream_json_response(
     lat_ms = round((time.perf_counter() - t_start) * 1000, 1)
 
     thinking_blocks: List[Dict[str, Any]] = []
+    gemini_reason_tok = 0
 
-    if fmt == "anthropic":
+    if fmt == "gemini":
+        chunks = [c for c in (data if isinstance(data, list) else [data]) if isinstance(c, dict)]
+        if not chunks:
+            raise LLMClientError("Gemini 响应为空")
+        text_parts: List[str] = []
+        think_parts: List[str] = []
+        norm_tool_calls: List[Dict[str, Any]] = []
+        last_usage: Dict[str, Any] = {}
+        model_used = str(cfg["model"])
+        raw_fr = ""
+        pending_tsig = ""
+        block_reason = ""
+        for chunk in chunks:
+            if chunk.get("error") and not chunk.get("candidates"):
+                err_obj = chunk["error"]
+                err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                raise LLMClientError(f"接口报错: {err_msg}")
+            if chunk.get("modelVersion"):
+                model_used = str(chunk["modelVersion"])
+            if isinstance(chunk.get("usageMetadata"), dict):
+                last_usage = chunk["usageMetadata"]
+            pf = chunk.get("promptFeedback")
+            if isinstance(pf, dict) and pf.get("blockReason"):
+                block_reason = str(pf["blockReason"])
+            candidates = chunk.get("candidates") or []
+            if not candidates or not isinstance(candidates[0], dict):
+                continue
+            c0 = candidates[0]
+            if c0.get("finishReason"):
+                raw_fr = str(c0["finishReason"])
+            c_content = c0.get("content") or {}
+            parts = c_content.get("parts") or [] if isinstance(c_content, dict) else []
+            for part in parts:
+                if not isinstance(part, dict):
+                    continue
+                part_tsig = str(part.get("thoughtSignature") or part.get("thought_signature") or "").strip()
+                if part.get("thought") is True:
+                    if part_tsig:
+                        pending_tsig = part_tsig
+                    th_val = str(part.get("text") or "")
+                    if th_val:
+                        think_parts.append(th_val)
+                    continue
+                fc = part.get("functionCall")
+                if isinstance(fc, dict):
+                    fn_name = str(fc.get("name") or "").strip()
+                    if fn_name:
+                        fn_args_raw = fc.get("args")
+                        fn_args = (
+                            fn_args_raw
+                            if isinstance(fn_args_raw, str)
+                            else json.dumps(fn_args_raw if isinstance(fn_args_raw, dict) else {}, ensure_ascii=False)
+                        )
+                        tc_item: Dict[str, Any] = {
+                            "id": str(fc.get("id") or f"call_gem_{len(norm_tool_calls) + 1}_{secrets.token_hex(3)}"),
+                            "type": "function",
+                            "function": {"name": fn_name, "arguments": fn_args},
+                        }
+                        tsig = part_tsig or pending_tsig
+                        if tsig:
+                            tc_item["thought_signature"] = tsig
+                            pending_tsig = ""
+                        norm_tool_calls.append(tc_item)
+                    continue
+                if part_tsig:
+                    pending_tsig = part_tsig
+                txt_val = part.get("text")
+                if isinstance(txt_val, str) and txt_val:
+                    text_parts.append(txt_val)
+        if not text_parts and not think_parts and not norm_tool_calls and block_reason:
+            raise LLMClientError(f"Gemini 请求被安全策略拦截: {block_reason}")
+        prompt_t, comp_t, cache_r, cache_w = _extract_usage_metrics(last_usage, fmt)
+        gemini_reason_tok = _safe_nonneg_int(last_usage.get("thoughtsTokenCount"))
+        stop_reason = _normalize_stop_reason(raw_fr)
+        if norm_tool_calls and stop_reason in ("", "stop"):
+            stop_reason = "tool_calls"
+        content = "".join(text_parts)
+        thinking = "".join(think_parts)
+    elif fmt == "anthropic":
         if data.get("type") == "error" or (data.get("error") and not data.get("content")):
             err_obj = data.get("error") or {}
             err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
@@ -1470,13 +1886,13 @@ def _parse_non_stream_json_response(
     tok_s = round(comp_t / max(0.05, lat_ms / 1000.0), 1) if comp_t > 0 else 0.0
     truncated_tc = _check_truncated_tool_calls(norm_tool_calls, stop_reason)
 
-    raw_usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    raw_usage = data.get("usage") if isinstance(data, dict) and isinstance(data.get("usage"), dict) else {}
     r_det = (
         raw_usage.get("completion_tokens_details")
         if isinstance(raw_usage.get("completion_tokens_details"), dict)
         else (raw_usage.get("output_tokens_details") if isinstance(raw_usage.get("output_tokens_details"), dict) else {})
     )
-    reason_tok = _safe_nonneg_int(
+    reason_tok = gemini_reason_tok if fmt == "gemini" else _safe_nonneg_int(
         r_det.get("reasoning_tokens") if r_det.get("reasoning_tokens") is not None else raw_usage.get("reasoning_tokens")
     )
 
@@ -1556,7 +1972,7 @@ def _emit_call_log(
         "cache_write_tokens": cache_w,
         "cache_hit_pct": hit_pct,
         "context_tokens": in_t,
-        "error": sanitize_error_text(err_msg, max_len=240) if err_msg else "",
+        "error": _redact_secret_text(sanitize_error_text(err_msg, max_len=240), cfg.get("api_key", "")) if err_msg else "",
     }
     if req_body is not None or resp_body is not None:
         entry["has_bodies"] = True
@@ -1579,7 +1995,7 @@ def chat_completion(
     stop_event: Optional[threading.Event] = None,
     session_id: str = "",
 ) -> Dict[str, Any]:
-    """Invoke OpenAI Chat, OpenAI Responses, or Anthropic Messages with pure stdlib `urllib.request`."""
+    """Invoke OpenAI Chat, OpenAI Responses, Anthropic Messages, or native Google Gemini REST with stdlib `urllib.request`."""
     t_start = time.perf_counter()
     cfg = _merge_runtime_config(config_override, config_path=config_path)
     max_tok = max_tokens_override if max_tokens_override is not None else cfg["max_tokens"]
@@ -1627,7 +2043,18 @@ def chat_completion(
                 )
                 req_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 continue
-            err_s = sanitize_error_text(f"HTTP {he.code}: {err_detail}")
+            err_s = _redact_secret_text(sanitize_error_text(f"HTTP {he.code}: {err_detail}"), cfg.get("api_key", ""))
+            if (
+                he.code in _RETRYABLE_PRE_STREAM_HTTP_CODES
+                and is_retryable_stream_error(he.code, err_detail)
+                and conn_attempt < len(_SINGLE_PROFILE_TRANSIENT_BACKOFF_S)
+            ):
+                base_delay = _SINGLE_PROFILE_TRANSIENT_BACKOFF_S[conn_attempt]
+                delay_s = _parse_retry_after_seconds(getattr(he, "headers", None), base_delay)
+                conn_attempt += 1
+                if _sleep_cancellable(delay_s, stop_event):
+                    raise LLMClientError("已手动停止") from he
+                continue
             _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
             raise LLMClientError(err_s, status_code=he.code) from he
         except urllib.error.URLError as ue:
@@ -1666,7 +2093,7 @@ def chat_completion(
         _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg=err_s, req_body=payload)
         raise LLMClientError(err_s) from exc
 
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) and not (fmt == "gemini" and isinstance(data, list)):
         _emit_call_log(cfg, fmt, t_start, ok=False, session_id=session_id, err_msg="LLM 响应根节点非 JSON 对象", req_body=payload)
         raise LLMClientError("LLM 响应根节点非 JSON 对象")
 
@@ -1714,7 +2141,7 @@ def stream_chat_completion(
     stop_event: Optional[threading.Event] = None,
     session_id: str = "",
 ) -> Dict[str, Any]:
-    """True SSE streaming completion (OpenAI Chat / Anthropic Messages / OpenAI Responses) using stdlib only."""
+    """True SSE streaming completion (OpenAI Chat / Anthropic Messages / OpenAI Responses / Google Gemini REST) using stdlib only."""
     t_start = time.perf_counter()
     cfg = _merge_runtime_config(config_override, config_path=config_path)
     max_tok = max_tokens_override if max_tokens_override is not None else cfg["max_tokens"]
@@ -1854,7 +2281,7 @@ def stream_chat_completion(
                     "kind": "vision_fallback",
                     "level": "warn",
                     "title": f"[{prof_name}] 当前模型不支持直接识图，已自动降级为纯文本重试",
-                    "detail": sanitize_error_text(f"HTTP {he.code}: {err_detail}"),
+                    "detail": _redact_secret_text(sanitize_error_text(f"HTTP {he.code}: {err_detail}"), cfg.get("api_key", "")),
                     "profile_name": prof_name,
                     "model": cfg["model"],
                     "status_code": he.code,
@@ -1866,7 +2293,7 @@ def stream_chat_completion(
                     eff_messages, tools, system_prompt, cfg, int(max_tok), stream=True, include_stream_options=False
                 )
                 continue
-            err_s = f"HTTP {he.code}: {err_detail}"
+            err_s = _redact_secret_text(sanitize_error_text(f"HTTP {he.code}: {err_detail}"), cfg.get("api_key", ""))
             if (
                 he.code in _RETRYABLE_PRE_STREAM_HTTP_CODES
                 and is_retryable_stream_error(he.code, err_detail)
@@ -1950,8 +2377,11 @@ def stream_chat_completion(
         raw_fr = ""
         prompt_t = 0
         comp_t = 0
+        reason_tok = 0
         cache_r = 0
         cache_w = 0
+        gemini_pending_tsig = ""
+        gemini_block_reason = ""
         first_token_at: Optional[float] = None
         aborted = False
         sse_error = ""
@@ -1973,7 +2403,7 @@ def stream_chat_completion(
                 if "application/json" in ctype and "text/event-stream" not in ctype:
                     raw_bytes = resp.read()
                     data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
-                    if not isinstance(data, dict):
+                    if not isinstance(data, dict) and not (fmt == "gemini" and isinstance(data, list)):
                         raise LLMClientError("LLM 响应根节点非 JSON 对象")
                     res = _parse_non_stream_json_response(data, fmt, cfg, int(max_tok), t_start)
                     if res.get("thinking"):
@@ -2375,6 +2805,95 @@ def stream_chat_completion(
                                         tc_order.append(key)
                                         _mark_first_token()
 
+                    elif fmt == "gemini":
+                        if ev.get("error") and not ev.get("candidates"):
+                            eo = ev["error"]
+                            sse_error = eo.get("message") if isinstance(eo, dict) else str(eo)
+                            sse_error_code = _extract_sse_error_code(eo)
+                            break
+                        if ev.get("modelVersion"):
+                            model_used = str(ev["modelVersion"])
+                        um = ev.get("usageMetadata")
+                        if isinstance(um, dict):
+                            p1, c1, cr1, cw1 = _extract_usage_metrics(um, fmt)
+                            if p1:
+                                prompt_t = max(prompt_t, p1)
+                            if c1:
+                                comp_t = max(comp_t, c1)
+                            if cr1:
+                                cache_r = max(cache_r, cr1)
+                            rt1 = _safe_nonneg_int(um.get("thoughtsTokenCount"))
+                            if rt1:
+                                reason_tok = max(reason_tok, rt1)
+                        pf = ev.get("promptFeedback")
+                        if isinstance(pf, dict) and pf.get("blockReason"):
+                            gemini_block_reason = str(pf["blockReason"]).strip()
+                        candidates = ev.get("candidates") or []
+                        if not candidates or not isinstance(candidates[0], dict):
+                            continue
+                        c0 = candidates[0]
+                        if c0.get("finishReason"):
+                            raw_fr = str(c0["finishReason"])
+                        c_content = c0.get("content") or {}
+                        parts = c_content.get("parts") or [] if isinstance(c_content, dict) else []
+                        for part in parts:
+                            if not isinstance(part, dict):
+                                continue
+                            part_tsig = str(part.get("thoughtSignature") or part.get("thought_signature") or "").strip()
+                            if part.get("thought") is True:
+                                if part_tsig:
+                                    gemini_pending_tsig = part_tsig
+                                th = str(part.get("text") or "")
+                                if th:
+                                    hit = loop_mon.feed("thinking", th)
+                                    if hit is not None:
+                                        loop_hit = hit
+                                        _safe_close_resp(resp)
+                                        break
+                                    thinking_parts.append(th)
+                                    _mark_first_token()
+                                    _fire({"type": "thinking_delta", "delta": th})
+                                continue
+                            fc = part.get("functionCall")
+                            if isinstance(fc, dict):
+                                fn_name = str(fc.get("name") or "").strip()
+                                if fn_name:
+                                    fn_args_raw = fc.get("args")
+                                    arg_s = (
+                                        fn_args_raw
+                                        if isinstance(fn_args_raw, str)
+                                        else json.dumps(fn_args_raw if isinstance(fn_args_raw, dict) else {}, ensure_ascii=False)
+                                    )
+                                    fc_key = f"gem_fc_{len(tc_order)}"
+                                    tc_id = str(fc.get("id") or f"call_gem_{len(tc_order) + 1}_{secrets.token_hex(3)}")
+                                    tsig = part_tsig or gemini_pending_tsig
+                                    if tsig:
+                                        gemini_pending_tsig = ""
+                                    tc_map[fc_key] = {
+                                        "id": tc_id,
+                                        "name": fn_name,
+                                        "args_parts": [arg_s] if arg_s else [],
+                                        "thought_signature": tsig,
+                                    }
+                                    tc_order.append(fc_key)
+                                    _mark_first_token()
+                                    _fire({"type": "tool_call_delta", "name": fn_name, "delta": arg_s})
+                                continue
+                            if part_tsig:
+                                gemini_pending_tsig = part_tsig
+                            txt = part.get("text")
+                            if isinstance(txt, str) and txt:
+                                hit = loop_mon.feed("text", txt)
+                                if hit is not None:
+                                    loop_hit = hit
+                                    _safe_close_resp(resp)
+                                    break
+                                content_parts.append(txt)
+                                _mark_first_token()
+                                _fire({"type": "text_delta", "delta": txt})
+                        if loop_hit is not None:
+                            break
+
                     else:
                         # OpenAI Chat Completions SSE
                         if ev.get("error") and not ev.get("choices"):
@@ -2512,7 +3031,7 @@ def stream_chat_completion(
                 "kind": "vision_fallback",
                 "level": "warn",
                 "title": f"[{prof_name}] 当前模型不支持直接识图，已自动降级为纯文本重试",
-                "detail": sanitize_error_text(sse_error),
+                "detail": _redact_secret_text(sanitize_error_text(sse_error), cfg.get("api_key", "")),
                 "profile_name": prof_name,
                 "model": cfg["model"],
                 "status_code": sse_error_code or 400,
@@ -2593,7 +3112,10 @@ def stream_chat_completion(
     if mid_read_error or sse_error:
         lat_ms = round((time.perf_counter() - t_start) * 1000, 1)
         ttft_ms = round((first_token_at - t_start) * 1000, 1) if first_token_at is not None else lat_ms
-        err_s = mid_read_error if mid_read_error else sanitize_error_text(f"接口报错: {sse_error}")
+        err_s = _redact_secret_text(
+            mid_read_error if mid_read_error else sanitize_error_text(f"接口报错: {sse_error}"),
+            cfg.get("api_key", ""),
+        )
         mid_status_code = 200 if mid_read_error else sse_error_code
         retryable_mid = is_retryable_stream_error(mid_status_code, err_s)
         _emit_call_log(
@@ -2640,6 +3162,25 @@ def stream_chat_completion(
             "retryable_mid_error": retryable_mid,
         }
 
+    if fmt == "gemini" and gemini_block_reason and not content_parts and not tc_order:
+        err_s = f"Gemini 请求被安全策略拦截: {gemini_block_reason}"
+        _emit_call_log(
+            cfg,
+            fmt,
+            t_start,
+            ok=False,
+            session_id=session_id,
+            model_used=model_used,
+            in_t=prompt_t,
+            out_t=comp_t,
+            cache_r=cache_r,
+            cache_w=cache_w,
+            err_msg=err_s,
+            req_body=payload,
+            resp_body={"promptFeedback": {"blockReason": gemini_block_reason}},
+        )
+        raise LLMClientError(err_s)
+
     norm_tool_calls: List[Dict[str, Any]] = []
     for k in tc_order:
         ent = tc_map[k]
@@ -2649,11 +3190,15 @@ def stream_chat_completion(
         raw_args = "".join(ent.get("args_parts") or [])
         if not raw_args.strip():
             raw_args = "{}"
-        norm_tool_calls.append({
+        tc_out: Dict[str, Any] = {
             "id": str(ent.get("id") or f"call_{len(norm_tool_calls) + 1}"),
             "type": "function",
             "function": {"name": fn_name, "arguments": raw_args},
-        })
+        }
+        tsig = str(ent.get("thought_signature") or "").strip()
+        if tsig:
+            tc_out["thought_signature"] = tsig
+        norm_tool_calls.append(tc_out)
 
     t_end = time.perf_counter()
     lat_ms = round((t_end - t_start) * 1000, 1)
@@ -2667,6 +3212,8 @@ def stream_chat_completion(
     total_t = prompt_t + comp_t
     hit_pct = min(100, max(0, round(cache_r / prompt_t * 100))) if prompt_t > 0 else 0
     stop_reason = _normalize_stop_reason(raw_fr)
+    if fmt == "gemini" and norm_tool_calls and stop_reason in ("", "stop"):
+        stop_reason = "tool_calls"
     truncated_tc = _check_truncated_tool_calls(norm_tool_calls, stop_reason)
 
     _emit_call_log(
@@ -2714,11 +3261,13 @@ def stream_chat_completion(
             "prompt_tokens": prompt_t,
             "completion_tokens": comp_t,
             "total_tokens": total_t,
+            "reasoning_tokens": reason_tok,
             "cache_read_tokens": cache_r,
             "cache_write_tokens": cache_w,
         },
         "input_tokens": prompt_t,
         "output_tokens": comp_t,
+        "reasoning_tokens": reason_tok,
         "cache_read_tokens": cache_r,
         "cache_write_tokens": cache_w,
         "cache_hit_pct": hit_pct,
@@ -2749,7 +3298,7 @@ def discover_models(
     config_path: Optional[Path] = None,
     timeout: float = 15.0,
 ) -> Dict[str, Any]:
-    """Probe `<base>/models` and `<root>/v1/models` with stdlib `urllib.request` (OpenAI & Anthropic)."""
+    """Probe `<base>/models` / `<root>/v1/models` (or Gemini `/v1beta/models`) with stdlib `urllib.request`."""
     try:
         cfg = _merge_runtime_config(overrides, config_path=config_path)
     except Exception as exc:
@@ -2765,17 +3314,20 @@ def discover_models(
     fmt = _normalize_format(cfg.get("format"))
     headers: Dict[str, str] = {
         "Accept": "application/json",
-        "User-Agent": "RegisterHub-Lite/2.1",
+        "User-Agent": "RegisterHub-Lite/2.2",
     }
     if fmt == "anthropic":
         headers["anthropic-version"] = "2023-06-01"
         if cfg.get("api_key"):
             headers["x-api-key"] = cfg["api_key"]
+    elif fmt == "gemini":
+        if cfg.get("api_key"):
+            headers["x-goog-api-key"] = cfg["api_key"]
     elif cfg.get("api_key"):
         headers["Authorization"] = f"Bearer {cfg['api_key']}"
 
     opener = _build_opener(cfg.get("proxy_url", ""))
-    candidates = _build_models_urls(cfg["base_url"])
+    candidates = _build_gemini_models_urls(cfg["base_url"]) if fmt == "gemini" else _build_models_urls(cfg["base_url"])
     last_error = ""
     last_url = candidates[0] if candidates else ""
 
@@ -2792,7 +3344,7 @@ def discover_models(
                 raw_bytes = resp.read(2_000_000)
         except urllib.error.HTTPError as he:
             err_body = _parse_http_error(he)
-            last_error = sanitize_error_text(f"HTTP {he.code}: {err_body}")
+            last_error = _redact_secret_text(sanitize_error_text(f"HTTP {he.code}: {err_body}"), cfg.get("api_key", ""))
             if he.code == 401:
                 break
             if he.code == 403 and not any(
@@ -2844,6 +3396,9 @@ def discover_models(
     }
 
 
+fetch_models = discover_models
+
+
 def test_connection(
     overrides: Optional[Dict[str, Any]] = None,
     config_path: Optional[Path] = None,
@@ -2856,6 +3411,7 @@ def test_connection(
         cfg_preview = _merge_runtime_config(overrides, config_path=config_path)
         is_reasoning_mode = (
             cfg_preview.get("max_tokens_field") == "max_completion_tokens"
+            or _normalize_format(cfg_preview.get("format")) == "gemini"
             or _is_reasoning_model(cfg_preview.get("model", ""), cfg_preview.get("max_tokens_field", ""))
         )
         probe_max_tokens = 1024 if is_reasoning_mode else 512

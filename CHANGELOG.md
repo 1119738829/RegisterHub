@@ -4,6 +4,32 @@
 
 ---
 
+## [v1.6.0] - 2026-12-18（原生 Google Gemini REST 四协议 / 单轮工具 DAG 只读并发 / 标准 HAR 1.2 录制直通解析）
+
+### 新增与升级
+- **原生 Google Gemini REST 协议接入（`core/llm_client.py`、`core/llm_profiles.py`、`core/llm_context.py`）**：
+  - 100% 纯 Python 标准库（`urllib.request`）新增 `format="gemini"`（自动归一 `google`、`google-gemini`、`gemini-native` 别名，默认端点 `https://generativelanguage.googleapis.com/v1beta`），升级为 OpenAI Chat / OpenAI Responses / Anthropic Messages / Google Gemini 原生 REST 四协议引擎；
+  - URL 自动规整为 `:generateContent` 与 `:streamGenerateContent?alt=sse`（剥离 `models/` 前缀与意外后缀，绝不拼接 `?key=`），全程仅通过 `x-goog-api-key` 请求头鉴权，跨域重定向自动剥离并在请求日志、响应头与报错脱敏中全面遮蔽 `x-goog-api-key` 与 `AIza...` 密钥；
+  - 完整支持 `systemInstruction`、连续 `tool`/`functionResponse` 与合成视觉 `user` 合并、`inlineData` 多模态图片、工具参数 Schema 递归剥离 `additionalProperties`/`$schema`/`default`、`thought: true` 实时透传 `thinking_delta`、`functionCall` + `thoughtSignature` 跨轮回传、`usageMetadata`（含 `cachedContentTokenCount` 与 `thoughtsTokenCount`）、不支持识图 400/415/422 自动 `vision_fallback` 纯文本重试、429/5xx/Cloudflare 52x 指数退避重试，以及 `/v1beta/models` 模型与 `inputTokenLimit` 自动探测。
+- **单轮工具 DAG 安全只读并发调度（`core/tool_dag.py`、`core/ai_agent.py`）**：
+  - 在 `SingleAgentManager` 单轮多工具循环（`len(tool_calls) > 1`）接入 `build_tool_dag` 与 `ToolDagExecutor(max_workers=4)`，仅对无副作用只读白名单工具并发加速，全部写/执行/试跑适配器/浏览器/人工审批（`ask`）工具强制串行，严守社区版单线程跑号边界；
+  - 工具执行结果严格按原始 `tool_calls` 下标顺序回填 `sess.messages`，并在 `assistant` 消息中持久透传 `thought_signature`，串行加锁更新 SSE 事件、连败计次与 `pending_vision_attachments`，支持 `stop_ev` 即时取消与环依赖自动回退串行。
+- **标准 HAR 1.2 录制器与 `analyze_har` 闭环直通（`core/har_recorder.py`、`core/ai_agent.py`）**：
+  - 集成纯标准库 `HarBundleRecorder`（自动脱敏敏感头与请求/响应体，原子写出标准 HAR 1.2 `network.har` 与 `manifest.json`）；
+  - `probe_url` 新增可选参数 `export_har` / `capture_id`，可一键录制并导出至当前会话 `captures/<id>/network.har`（保持内置工具总数 24 不变）；`analyze_har` 同步支持安全沙盒直读 `captures/<id>/network.har`（严格拦截路径穿越与符号链接越界）并产出 `BaseSiteAdapter` 与 `ProtocolAdapter` 双骨架。
+
+### 质量
+- 新增 `tests/test_t1_t3_t5_community.py`（13 项离线端到端回归测试，覆盖纯标准库 AST 门禁、零私有残留扫描、本地 `ThreadingHTTPServer` 实测 Gemini 非流式/SSE/`thoughtSignature`/`inlineData`/Schema 剥离/思考配置防误发/安全拦截 `promptFeedback.blockReason`/400 `vision_fallback`/429+522 重试/`/v1beta/models`/日志零明文密钥、DAG 真并发加速与写/审批串行及原序回填/环回退/停止取消/`RepeatFailureGuard` 并发单例与有序结算、`HarBundleRecorder` 请求头与查询串脱敏及 `captures/` -> `analyze_har` 闭环与防路径穿越）；
+- 全量 `pytest tests/ -q`：**276 passed, 0 failed**，跨仓脱敏扫描 **0 残留**。
+
+### English Summary
+- **Native Google Gemini REST 4-Protocol Engine (`core/llm_client.py`, `core/llm_profiles.py`, `core/llm_context.py`)**: Added pure-stdlib `format="gemini"` support (normalizing `google`, `google-gemini`, and `gemini-native` aliases with default `https://generativelanguage.googleapis.com/v1beta`), normalizing `:generateContent` / `:streamGenerateContent?alt=sse` endpoints without `?key=` query parameters, authenticating exclusively via `x-goog-api-key` with full header/log/error redaction (`x-goog-api-key` & `AIza...`), supporting `systemInstruction`, merged `functionResponse` + synthetic vision `user` turns, `inlineData` images, recursive `additionalProperties`/`$schema`/`default` schema stripping, `thought: true` -> `thinking_delta`, `thoughtSignature` round-trip, `usageMetadata` (`cachedContentTokenCount` & `thoughtsTokenCount`), automatic 400/415/422 `vision_fallback`, 429/5xx/Cloudflare 52x exponential backoff retry, and `/v1beta/models` discovery with `inputTokenLimit`.
+- **Single-Turn Tool DAG Read-Only Concurrency (`core/tool_dag.py`, `core/ai_agent.py`)**: Wired `build_tool_dag` + `ToolDagExecutor(max_workers=4)` into `SingleAgentManager` for multi-tool turns, parallelizing safe read-only tools while strictly serializing all write, exec, adapter-run, browser, and approval (`ask`) tools; backfills `sess.messages` in exact original `tool_calls` index order, preserves `thought_signature`, supports `stop_ev` cancellation, and falls back to serial execution on cyclic dependencies.
+- **Standard HAR 1.2 Recorder & `analyze_har` Closed-Loop (`core/har_recorder.py`, `core/ai_agent.py`)**: Added stdlib `HarBundleRecorder` with automatic secret redaction, optional `export_har` / `capture_id` parameters on `probe_url` (keeping total tool count at 24) to save `captures/<id>/network.har`, and sandboxed `captures/` path resolution in `analyze_har` (blocking path traversal and symlink escapes) outputting both `BaseSiteAdapter` and `ProtocolAdapter` skeletons.
+- **Verification**: Added `tests/test_t1_t3_t5_community.py`; full regression suite passes (`276 passed, 0 failed`), pure-stdlib AST gate passes, and cross-edition leak scan reports `0` residuals.
+
+---
+
 ## [v1.5.9] - 2026-12-18（端到端多模态识图 / `view_image` 看图工具 / 三协议视觉编码与自动纯文本降级 / 会话上传与分叉媒体隔离）
 
 ### 新增与升级

@@ -87,11 +87,16 @@ def _normalize_key_entry(raw: Any) -> Optional[Dict[str, Any]]:
 
 def _normalize_profile(raw: Dict[str, Any], default_id: str = "") -> Dict[str, Any]:
     pid = str(raw.get("id") or default_id or f"prof_{secrets.token_hex(4)}").strip()
-    fmt_raw = str(raw.get("format") or "openai").strip().lower()
-    fmt = fmt_raw if fmt_raw in ("openai", "anthropic", "openai-responses") else "openai"
+    fmt = llm_client._normalize_format(raw.get("format") or "openai")
 
     raw_base = str(raw.get("base_url") or "").strip()
-    base_url = llm_client._normalize_base_url(raw_base) if raw_base else llm_client.DEFAULT_BASE_URL
+    if raw_base:
+        if fmt == "gemini":
+            base_url, _ = llm_client._clean_gemini_base_and_query(raw_base)
+        else:
+            base_url = llm_client._normalize_base_url(raw_base)
+    else:
+        base_url = llm_client.DEFAULT_GEMINI_BASE_URL if fmt == "gemini" else llm_client.DEFAULT_BASE_URL
 
     model = str(raw.get("model") or "").strip() or llm_client.DEFAULT_MODEL
     name = str(raw.get("name") or "").strip() or model
@@ -360,9 +365,13 @@ def upsert_profile(payload: Dict[str, Any]) -> Dict[str, Any]:
             existing_keys = list(merged.get("keys") or [])
         else:
             new_id = req_id or f"prof_{secrets.token_hex(4)}"
-            merged = _normalize_profile({"id": new_id}, default_id=new_id)
+            merged = _normalize_profile(
+                {"id": new_id, "format": payload.get("format") or "openai"},
+                default_id=new_id,
+            )
             existing_keys = []
 
+        prev_fmt = llm_client._normalize_format(merged.get("format") or "openai")
         for field in (
             "name",
             "format",
@@ -395,6 +404,14 @@ def upsert_profile(payload: Dict[str, Any]) -> Dict[str, Any]:
                 if field == "proxy_url" and "***@" in str(payload[field] or "") and merged.get("proxy_url"):
                     continue
                 merged[field] = payload[field]
+
+        new_fmt = llm_client._normalize_format(merged.get("format") or "openai")
+        if new_fmt != prev_fmt and not str(payload.get("base_url") or "").strip():
+            cur_base = str(merged.get("base_url") or "").strip()
+            if new_fmt == "gemini" and cur_base == llm_client.DEFAULT_BASE_URL:
+                merged["base_url"] = llm_client.DEFAULT_GEMINI_BASE_URL
+            elif new_fmt != "gemini" and cur_base == llm_client.DEFAULT_GEMINI_BASE_URL:
+                merged["base_url"] = llm_client.DEFAULT_BASE_URL
 
         # Key handling: preserve existing keys unless explicitly adding/replacing
         incoming_keys: List[str] = []
@@ -696,7 +713,7 @@ def resolve_runtime_override(
         out = {
             "profile_id": prof["id"],
             "profile_name": prof["name"],
-            "format": prof.get("format") or "openai",
+            "format": llm_client._normalize_format(prof.get("format") or "openai"),
             "base_url": prof["base_url"],
             "model": prof["model"],
             "api_key": _primary_key(prof, key_id=key_id),
@@ -747,6 +764,8 @@ def resolve_runtime_override(
                             continue
                     except Exception:
                         continue
+                if k == "format":
+                    v = llm_client._normalize_format(v)
                 if k == "base_url":
                     base_overridden = True
                 out[k] = v
@@ -787,7 +806,7 @@ def probe_reasoning_capability(
         raise KeyError(f"供应商不存在: {pid}")
 
     target_model = (model or "").strip()[:160] or str(prof.get("model") or "").strip()
-    fmt = str(prof.get("format") or "openai").strip().lower()
+    fmt = llm_client._normalize_format(prof.get("format") or "openai")
     spec = get_model_reasoning_spec(target_model, fmt)
     now_ts = int(time.time())
     ttl_s = 7 * 86400
@@ -829,7 +848,7 @@ def probe_reasoning_capability(
 
     base_ov = resolve_runtime_override(profile_id=pid, model_override=target_model)
     base_ov["streaming"] = False
-    base_ov["max_tokens"] = 2048 if fmt == "anthropic" else 1024
+    base_ov["max_tokens"] = 2048 if fmt in ("anthropic", "gemini") else 1024
     if not str(base_ov.get("api_key") or "").strip() and not llm_client._is_local_endpoint(str(base_ov.get("base_url") or "")):
         return {"ok": False, "cached": False, "profile_id": pid, "model": target_model, "spec": spec, "capability": None, "error": "该配置尚未填写 API Key"}
 
@@ -877,7 +896,11 @@ def probe_reasoning_capability(
         tc = int(sample.get("thinking_chars") or 0)
         return rt if rt > 0 else tc
 
-    default_wire = "anthropic_thinking" if fmt == "anthropic" else ("openai_responses" if fmt == "openai-responses" else "reasoning_effort")
+    default_wire = (
+        "anthropic_thinking"
+        if fmt == "anthropic"
+        else ("openai_responses" if fmt == "openai-responses" else ("gemini_thinking" if fmt == "gemini" else "reasoning_effort"))
+    )
 
     if spec["control_type"] == "toggle":
         if fmt == "anthropic":

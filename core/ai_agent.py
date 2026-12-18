@@ -44,6 +44,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from core import llm_client, llm_profiles
+from core.har_recorder import HarBundleRecorder
 from core.inspector import classify_captcha_visibility, classify_route_advice
 from core.llm_context import (
     VISION_ALLOWED_MIMES,
@@ -67,6 +68,17 @@ from core.stream_loop_guard import (
     is_retryable_stream_error,
     strip_degenerate_thinking_tags,
 )
+from core.tool_dag import (
+    DEFAULT_READONLY_CONCURRENT_TOOLS,
+    NodeState,
+    ToolCallSpec,
+    ToolDagExecutor,
+    ToolDagResult,
+    build_tool_dag,
+)
+
+# 社区版安全只读并发白名单：仅允许无副作用只读/探测工具在单轮 DAG 中并发，所有写/执行/浏览器/审批工具强制串行。
+_COMMUNITY_READONLY_CONCURRENT_TOOLS: frozenset[str] = DEFAULT_READONLY_CONCURRENT_TOOLS | frozenset({"analyze_har"})
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SITES_DIR = ROOT_DIR / "sites"
@@ -232,11 +244,13 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "probe_url",
-            "description": "对目标注册页执行 HTTP/HTML 轻量探测，提取表单、输入框选择器、按钮及反爬/鉴权框架特征（Turnstile/reCAPTCHA/Clerk/Supabase 等）。",
+            "description": "对目标注册页执行 HTTP/HTML 轻量探测，提取表单、输入框选择器、按钮及反爬/鉴权框架特征（Turnstile/reCAPTCHA/Clerk/Supabase 等）；可选导出标准 HAR 1.2 到 captures/<id>/network.har 直通 analyze_har。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string", "description": "以 http:// 或 https:// 开头的目标页面 URL"},
+                    "export_har": {"type": "boolean", "description": "是否使用 HarBundleRecorder 导出标准 HAR 1.2 到当前会话 captures/<id>/network.har（默认 false）"},
+                    "capture_id": {"type": "string", "description": "可选导出子目录名（仅字母数字下划线连字符，留空自动生成）"},
                 },
                 "required": ["url"],
             },
@@ -420,11 +434,11 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "analyze_har",
-            "description": "解析用户上传到当前会话的 .har 抓包文件（或直接传入 HAR JSON 文本），提取注册/验证码/鉴权接口链路、风控信号并生成 BaseSiteAdapter 骨架。",
+            "description": "解析当前会话 uploads/ 上传或 captures/ 录制的 .har 抓包文件（或直接传入 HAR JSON 文本），提取注册/验证码/鉴权接口链路、风控信号并生成 BaseSiteAdapter 骨架。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "filename": {"type": "string", "description": "当前会话中已上传的 .har 文件名"},
+                    "filename": {"type": "string", "description": "当前会话中已上传的 .har 文件名，或 captures/<id>/network.har 相对路径"},
                     "har_text": {"type": "string", "description": "可选直接传入的 HAR JSON 文本"},
                     "site_name": {"type": "string", "description": "可选目标适配器名（用于生成骨架类名）"},
                 },
@@ -794,8 +808,14 @@ class _FormHTMLParser(html.parser.HTMLParser):
             self._cur_link["text"] += " " + data
 
 
-def tool_probe_url(url: str) -> Dict[str, Any]:
-    """Tool 1: Zero-dependency HTTP/HTML form & anti-bot detection (SSRF guarded)."""
+def tool_probe_url(
+    url: str,
+    *,
+    session_id: str = "",
+    export_har: bool = False,
+    capture_id: str = "",
+) -> Dict[str, Any]:
+    """Tool 1: Zero-dependency HTTP/HTML form & anti-bot detection (SSRF guarded), with optional HAR 1.2 export."""
     from core.net_guard import (
         PrivateAddressBlockedError,
         build_safe_urllib_opener,
@@ -814,20 +834,20 @@ def tool_probe_url(url: str) -> Dict[str, Any]:
         opener = build_safe_urllib_opener(proxy=proxy or "")
     except (PrivateAddressBlockedError, ValueError) as exc:
         return {"ok": False, "url": target, "error": str(exc)}
-    req = urllib.request.Request(
-        clean_target,
-        headers={
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            ),
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9",
-        },
-    )
+    req_headers: Dict[str, str] = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    req = urllib.request.Request(clean_target, headers=req_headers)
 
+    started_at = time.time()
     t0 = time.perf_counter()
     status_code = 0
+    status_text = ""
     final_url = target
     resp_headers: Dict[str, str] = {}
     html_text = ""
@@ -836,11 +856,13 @@ def tool_probe_url(url: str) -> Dict[str, Any]:
     try:
         with opener.open(req, timeout=15) as resp:
             status_code = int(getattr(resp, "status", 200) or 200)
+            status_text = str(getattr(resp, "reason", "OK") or "OK")
             final_url = str(resp.geturl() or target)
             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
             html_text = resp.read(220_000).decode("utf-8", errors="replace")
     except urllib.error.HTTPError as he:
         status_code = int(he.code)
+        status_text = str(getattr(he, "reason", "") or "")
         final_url = str(getattr(he, "url", target) or target)
         try:
             resp_headers = {k.lower(): v for k, v in (he.headers.items() if he.headers else [])}
@@ -855,6 +877,8 @@ def tool_probe_url(url: str) -> Dict[str, Any]:
             "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
             "error": f"页面请求失败: {exc}",
         }
+
+    latency_ms = round((time.perf_counter() - t0) * 1000, 1)
 
     parser = _FormHTMLParser()
     try:
@@ -902,12 +926,12 @@ def tool_probe_url(url: str) -> Dict[str, Any]:
     if "Google reCAPTCHA" in signals:
         static_scan["recaptcha"] = ["detected"]
 
-    return {
+    out: Dict[str, Any] = {
         "ok": status_code < 400 or bool(html_text),
         "url": final_url,
         "status_code": status_code,
         "title": title,
-        "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+        "latency_ms": latency_ms,
         "signals": signals,
         "captcha_visibility": classify_captcha_visibility(static_scan),
         "route_advice": classify_route_advice(signals, final_url=final_url, html=html_text),
@@ -919,6 +943,38 @@ def tool_probe_url(url: str) -> Dict[str, Any]:
         "server": resp_headers.get("server", ""),
         "warning": fetch_error,
     }
+    if export_har:
+        if _SAFE_SESSION_ID_RE.fullmatch(str(session_id or "")):
+            raw_cid = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(capture_id or "").strip()).strip("_")[:48]
+            cid = raw_cid or f"probe_{int(time.time())}_{secrets.token_hex(3)}"
+            captures_root = (AGENT_SESSIONS_DIR / session_id / "captures").resolve()
+            cap_dir = (captures_root / cid).resolve()
+            if cap_dir.parent == captures_root:
+                try:
+                    recorder = HarBundleRecorder(capture_id=cid, creator_name="RegisterHub HAR Recorder")
+                    recorder.record_exchange(
+                        "GET",
+                        final_url,
+                        status=status_code,
+                        status_text=status_text,
+                        request_headers=req_headers,
+                        response_headers=resp_headers,
+                        response_body=html_text,
+                        mime_type=resp_headers.get("content-type", "text/html"),
+                        duration_ms=latency_ms,
+                        started_at=started_at,
+                    )
+                    manifest = recorder.save_artifacts(cap_dir, save_bundle=False)
+                    out["capture_id"] = cid
+                    out["har_path"] = f"captures/{cid}/network.har"
+                    out["har_entries"] = int(manifest.get("entry_count") or 0)
+                except Exception as exc:
+                    out["har_warning"] = f"HAR 导出失败: {exc}"
+            else:
+                out["har_warning"] = "HAR 导出目录校验失败"
+        else:
+            out["har_warning"] = "未提供合法 session_id，已跳过 HAR 落盘"
+    return out
 
 
 def _safe_int_bound(val: Any, default: int, lo: int, hi: int) -> int:
@@ -2425,11 +2481,21 @@ def _analyze_har_payload(har_text: str, site_name: str = "") -> Dict[str, Any]:
             break
 
     clean_site = re.sub(r"[^a-zA-Z0-9_]+", "_", (site_name or urlparse(origin).hostname or "custom_site").replace(".", "_")).strip("_").lower() or "custom_site"
-    cls_name = "".join(p.capitalize() for p in clean_site.split("_") if p) + "Adapter"
+    cls_prefix = "".join(p.capitalize() for p in clean_site.split("_") if p) or "CustomSite"
+    cls_name = cls_prefix + "Adapter"
+    proto_cls_name = cls_prefix + "ProtocolAdapter"
     step_comments = "\n".join(
         f"        # {i + 1}. {s['method']} {s['path']} -> HTTP {s['status']} keys={s['req_keys']}"
         for i, s in enumerate(api_steps[:12])
     )
+    proto_lines: List[str] = []
+    for i, s in enumerate(api_steps[:12], 1):
+        proto_lines.append(f"        # Step {i}: {s['method']} {s['path']} (HTTP {s['status']})")
+        if s["req_keys"]:
+            kv = ", ".join(f"{k!r}: ..." for k in s["req_keys"][:6])
+            proto_lines.append(f"        # payload_{i} = {{{kv}}}")
+        proto_lines.append(f"        # url_{i} = {s['url']!r}")
+    proto_body = "\n".join(proto_lines) or "        # TODO: implement recorded HTTP steps"
     safe_doc_origin = (origin or clean_site).replace('"""', "'''").replace("\r", " ").replace("\n", " ")
     target_url_repr = repr(origin or "https://example.com")
     skeleton = (
@@ -2447,6 +2513,17 @@ def _analyze_har_payload(har_text: str, site_name: str = "") -> Dict[str, Any]:
         "    def submit_and_confirm(self) -> bool:\n"
         "        return False\n"
     )
+    protocol_skeleton = (
+        f'"""Auto-generated protocol skeleton from HAR ({safe_doc_origin})."""\n\n'
+        "import urllib.request\n\n\n"
+        f"class {proto_cls_name}:\n"
+        f"    site_name = {clean_site!r}\n"
+        f"    target_url = {target_url_repr}\n"
+        f"    detected_signals = {all_signals!r}\n\n"
+        "    def register(self, email: str, password: str, proxy: str = '') -> dict:\n"
+        f"{proto_body}\n"
+        "        return {'email': email, 'password': password, 'api_key': ''}\n"
+    )
     return {
         "ok": True,
         "site_name": clean_site,
@@ -2456,7 +2533,78 @@ def _analyze_har_payload(har_text: str, site_name: str = "") -> Dict[str, Any]:
         "api_steps": api_steps,
         "signals": all_signals,
         "skeleton": skeleton,
+        "protocol_skeleton": protocol_skeleton,
     }
+
+
+def _resolve_session_har_path(session_id: str, filename: str) -> Tuple[Optional[Path], str, Optional[str]]:
+    """Resolve a session .har/.json file strictly inside uploads/ or captures/ (anti-traversal)."""
+    if not _SAFE_SESSION_ID_RE.fullmatch(str(session_id or "")):
+        return None, "", "非法会话 ID"
+    raw = str(filename or "").strip().replace("\\", "/")
+    if not raw:
+        return None, "", "请提供已上传的 filename（可先 read_session_file 查看）、captures/<id>/network.har 或直接传 har_text"
+    if "\x00" in raw or ":" in raw or raw.startswith("/"):
+        return None, "", f"非法 HAR 文件路径: {filename!r}"
+    parts = [p for p in raw.split("/") if p != ""]
+    if not parts or any(p in (".", "..") for p in parts):
+        return None, "", f"非法 HAR 文件路径（禁止路径穿越）: {filename!r}"
+
+    def _has_symlink_component(root: Path, target: Path) -> bool:
+        cur = target
+        while True:
+            if cur.is_symlink():
+                return True
+            if cur == root or cur.parent == cur:
+                break
+            cur = cur.parent
+        return False
+
+    if parts[0] == "captures":
+        rel_parts = parts[1:]
+        if not rel_parts or len(rel_parts) > 3:
+            return None, "", f"非法 captures 路径: {filename!r}"
+        if any(not _SAFE_PATH_SEGMENT_RE.fullmatch(seg) for seg in rel_parts):
+            return None, "", f"非法 captures 路径段: {filename!r}"
+        if Path(rel_parts[-1]).suffix.lower() not in (".har", ".json"):
+            return None, "", f"captures 仅允许读取 .har 或 .json 文件: {filename!r}"
+        captures_root = (AGENT_SESSIONS_DIR / session_id / "captures").resolve()
+        cand_raw = captures_root.joinpath(*rel_parts)
+        cand = cand_raw.resolve()
+        if not cand.is_relative_to(captures_root) or cand == captures_root:
+            return None, "", f"安全路径校验失败：HAR 目标越界 ({filename!r})"
+        if _has_symlink_component(captures_root, cand_raw):
+            return None, "", f"安全路径校验失败：禁止符号链接 ({filename!r})"
+        if not cand.is_file():
+            return None, "", f"当前会话中未找到 HAR 文件: captures/{'/'.join(rel_parts)}"
+        return cand, f"captures/{'/'.join(rel_parts)}", None
+
+    if parts[0] == "uploads":
+        if len(parts) != 2:
+            return None, "", f"非法 uploads 文件路径: {filename!r}"
+        fname = parts[1]
+    elif len(parts) == 1:
+        fname = parts[0]
+    else:
+        return None, "", f"非法 HAR 路径（仅允许 uploads/ 或 captures/ 相对路径）: {filename!r}"
+
+    if not fname or ".." in fname or "/" in fname or "\\" in fname:
+        return None, "", f"非法 HAR 文件名: {filename!r}"
+
+    for up_dir in _session_upload_dirs(session_id):
+        cand_raw = up_dir / fname
+        cand = cand_raw.resolve()
+        if cand.parent == up_dir and not _has_symlink_component(up_dir, cand_raw) and cand.is_file():
+            return cand, fname, None
+
+    if len(parts) == 1 and Path(fname).suffix.lower() in (".har", ".json") and _SAFE_PATH_SEGMENT_RE.fullmatch(fname):
+        captures_root = (AGENT_SESSIONS_DIR / session_id / "captures").resolve()
+        cand_raw = captures_root / fname
+        cand = cand_raw.resolve()
+        if cand.parent == captures_root and not _has_symlink_component(captures_root, cand_raw) and cand.is_file():
+            return cand, f"captures/{fname}", None
+
+    return None, "", f"当前会话中未找到 HAR 文件: {fname}"
 
 
 def tool_analyze_har(
@@ -2466,25 +2614,20 @@ def tool_analyze_har(
     har_text: str = "",
     site_name: str = "",
 ) -> Dict[str, Any]:
-    """Tool: Analyze an uploaded .har file or inline HAR JSON text."""
+    """Tool: Analyze an uploaded/captured .har file or inline HAR JSON text."""
     raw_text = str(har_text or "").strip()
     src_label = "inline"
     if not raw_text:
-        fname = Path(str(filename or "").strip()).name
-        if not fname:
-            return {"ok": False, "error": "请提供已上传的 filename（可先 read_session_file 查看）或直接传 har_text"}
-        if not _SAFE_SESSION_ID_RE.fullmatch(str(session_id or "")):
-            return {"ok": False, "error": "非法会话 ID"}
-        target: Optional[Path] = None
-        for up_dir in _session_upload_dirs(session_id):
-            cand = (up_dir / fname).resolve()
-            if cand.parent == up_dir and cand.is_file():
-                target = cand
-                break
-        if target is None:
-            return {"ok": False, "error": f"当前会话中未找到 HAR 文件: {fname}"}
-        raw_text = target.read_text(encoding="utf-8", errors="replace")
-        src_label = fname
+        target, src_label, path_err = _resolve_session_har_path(session_id, filename)
+        if path_err or target is None:
+            return {"ok": False, "error": path_err or "当前会话中未找到 HAR 文件"}
+        try:
+            raw_bytes = target.read_bytes()
+        except OSError as exc:
+            return {"ok": False, "error": f"读取 HAR 文件失败: {exc}"}
+        if len(raw_bytes) > _MAX_UPLOAD_BYTES:
+            return {"ok": False, "error": "HAR 文件超过 5MB 读取限制"}
+        raw_text = raw_bytes.decode("utf-8", errors="replace")
     try:
         res = _analyze_har_payload(raw_text, site_name=site_name)
         res["source"] = src_label
@@ -4092,6 +4235,23 @@ class AgentSession:
 
 
 _FAILURE_GUARD = None
+_FAILURE_GUARD_LOCK = threading.Lock()
+_FAILURE_GUARD_SKIP_FLAGS: Tuple[str, ...] = (
+    "stopped",
+    "cancelled",
+    "tripped",
+    "loop_blocked",
+    "blocked_by_guard",
+    "rejected_by_user",
+    "skipped",
+)
+
+
+def _should_skip_failure_guard_observe(res: Any) -> bool:
+    """非真实工具执行失败（手动停止、取消、熔断、护栏拒绝、审批拒审、纠偏跳过）不计入重复失败熔断。"""
+    if not isinstance(res, dict):
+        return False
+    return any(bool(res.get(flag)) for flag in _FAILURE_GUARD_SKIP_FLAGS)
 
 
 def _get_failure_guard():
@@ -4101,11 +4261,16 @@ def _get_failure_guard():
 
     if str(_os.environ.get("REGISTER_FAILURE_GUARD", "1")).strip().lower() in ("0", "false", "no", "off"):
         return None
-    if _FAILURE_GUARD is None:
-        from core.failure_guard import RepeatFailureGuard
+    guard = _FAILURE_GUARD
+    if guard is None:
+        with _FAILURE_GUARD_LOCK:
+            guard = _FAILURE_GUARD
+            if guard is None:
+                from core.failure_guard import RepeatFailureGuard
 
-        _FAILURE_GUARD = RepeatFailureGuard(threshold=3, window_s=1800.0)
-    return _FAILURE_GUARD
+                guard = RepeatFailureGuard(threshold=3, window_s=1800.0)
+                _FAILURE_GUARD = guard
+    return guard
 
 
 def _code_salt(name: str, args: Dict[str, Any]) -> str:
@@ -4138,6 +4303,7 @@ def _execute_tool_call_guarded(
     session: AgentSession,
     *,
     stop_ev: Optional[threading.Event] = None,
+    defer_observe: bool = False,
 ) -> Dict[str, Any]:
     """带熔断的工具执行：同工具同参数同代码指纹，连败 3 次即拒绝原样重试。"""
     guard = _get_failure_guard()
@@ -4155,15 +4321,21 @@ def _execute_tool_call_guarded(
     except Exception:
         pass
     res = _execute_tool_call(name, args, session, stop_ev=stop_ev)
-    try:
-        guard.observe(
-            name, args,
-            ok=bool((res or {}).get("ok", True)),
-            output=str((res or {}).get("error") or "")[:160],
-            salt=salt,
-        )
-    except Exception:
-        pass
+    if (
+        not defer_observe
+        and not (stop_ev is not None and stop_ev.is_set())
+        and not _should_skip_failure_guard_observe(res)
+    ):
+        try:
+            guard.observe(
+                name,
+                args,
+                ok=bool((res or {}).get("ok", True)),
+                output=str((res or {}).get("error") or "")[:160],
+                salt=salt,
+            )
+        except Exception:
+            pass
     return res
 
 
@@ -4178,7 +4350,12 @@ def _execute_tool_call(
         _ok, _payload = _dev_tools.dispatch(name, args)
         return {"ok": bool(_ok), "tool": name, "result": _payload} if _ok else {"ok": False, "tool": name, "error": _payload}
     if name == "probe_url":
-        return tool_probe_url(str(args.get("url") or ""))
+        return tool_probe_url(
+            str(args.get("url") or ""),
+            session_id=session.id,
+            export_har=bool(args.get("export_har", False)),
+            capture_id=str(args.get("capture_id") or ""),
+        )
     if name == "list_adapters":
         return tool_list_adapters()
     if name == "read_adapter":
@@ -4314,6 +4491,46 @@ def _compact_tool_result_for_ui(result: Dict[str, Any]) -> Dict[str, Any]:
         if isinstance(compact.get(k), str) and len(compact[k]) > 2500:
             compact[k] = compact[k][:2500] + "\n... [truncated]"
     return compact
+
+
+def _serialize_tool_result_for_llm(tool_res: Any) -> str:
+    """Serialize tool output for sess.messages with deterministic 12KB head-key preservation."""
+    tool_text = json.dumps(tool_res, ensure_ascii=False)
+    if len(tool_text) <= 12_000:
+        return tool_text
+    if isinstance(tool_res, dict):
+        compact_keep: Dict[str, Any] = {}
+        for sk in (
+            "ok", "adapter", "returncode", "exit_code", "accounts_delta",
+            "new_accounts_added", "new_valid_credentials_added", "valid_count",
+            "checkpoint_id", "written_path", "path", "har_path", "capture_id",
+            "view_image_path", "error", "loop_blocked",
+        ):
+            if sk in tool_res:
+                compact_keep[sk] = tool_res[sk]
+        if isinstance(tool_res.get("new_accounts"), list):
+            compact_keep["new_accounts"] = tool_res["new_accounts"][:5]
+        compact_keep["output_tail"] = str(
+            tool_res.get("output_tail") or tool_res.get("stderr") or tool_text[:6000]
+        )[-4000:]
+        compact_keep["truncated"] = True
+        return json.dumps(compact_keep, ensure_ascii=False)[:12_000]
+    return tool_text[:12_000] + " ... [truncated]"
+
+
+def _normalize_tool_calls_for_history(tool_calls: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Copy tool_calls preserving Gemini `thought_signature` alongside OpenAI id/type/function."""
+    out: List[Dict[str, Any]] = []
+    for tc in tool_calls or []:
+        if not isinstance(tc, dict):
+            continue
+        tc_copy = dict(tc)
+        tsig = tc_copy.get("thought_signature") or tc_copy.get("thoughtSignature")
+        if isinstance(tsig, str) and tsig.strip():
+            tc_copy["thought_signature"] = tsig.strip()
+        tc_copy.pop("thoughtSignature", None)
+        out.append(tc_copy)
+    return out
 
 
 MAX_EMPTY_NUDGES = 2
@@ -6803,9 +7020,7 @@ class SingleAgentManager:
 
                 # Deduplicate tool_call ids across steps
                 deduped_calls: List[Dict[str, Any]] = []
-                for tc in tool_calls:
-                    if not isinstance(tc, dict):
-                        continue
+                for tc in _normalize_tool_calls_for_history(tool_calls):
                     tc_copy = dict(tc)
                     raw_id = str(tc_copy.get("id") or "").strip() or f"btw_call_{step_idx}_{secrets.token_hex(3)}"
                     if raw_id in used_tc_ids:
@@ -7786,6 +8001,7 @@ class SingleAgentManager:
 
                 assistant_record: Dict[str, Any] = {"role": "assistant", "content": content or None}
                 if tool_calls:
+                    tool_calls = _normalize_tool_calls_for_history(tool_calls)
                     assistant_record["tool_calls"] = tool_calls
                     if thinking:
                         cleaned_thinking = strip_degenerate_thinking_tags(thinking)
@@ -7871,17 +8087,82 @@ class SingleAgentManager:
                     if sess.goal_state and sess.goal_state.get("active") and sess.goal_state.get("consecutive_nudges"):
                         sess.goal_state["consecutive_nudges"] = 0
 
-                # Execute requested tool calls strictly sequentially (single-thread)
+                # Execute requested tool calls: DAG concurrent for safe read-only allowlist (max_workers=4),
+                # strictly serial for write/exec/browser/approval tools; backfill sess.messages in original index order.
                 pending_vision_attachments: List[Tuple[Dict[str, Any], str]] = []
-                for tc_idx, tc in enumerate(tool_calls):
+                _TITLE_UPDATE_TOOLS = (
+                    "probe_url", "analyze_har", "scaffold_site",
+                    "write_adapter", "patch_adapter", "run_adapter_once", "verify_accounts",
+                )
+
+                def _compute_call_sig(t_name: str, t_args: Dict[str, Any]) -> str:
+                    sig_salt = _code_salt(t_name, t_args)
+                    try:
+                        return hashlib.sha256(
+                            f"{t_name}:{json.dumps(t_args, sort_keys=True, ensure_ascii=False)}|{sig_salt}".encode("utf-8", errors="replace")
+                        ).hexdigest()
+                    except Exception:
+                        return f"{t_name}:{repr(t_args)[:500]}|{sig_salt}"
+
+                def _wait_for_approval(t_name: str, r_name: str, safe_ev_args: Dict[str, Any]) -> Tuple[bool, bool]:
+                    """Wait for human approval; returns (approved, stopped)."""
+                    app_id = f"app_{secrets.token_hex(8)}"
+                    wait_ev = threading.Event()
+                    app_rec = {
+                        "id": app_id,
+                        "approval_id": app_id,
+                        "session_id": sess.id,
+                        "tool": t_name,
+                        "tool_name": t_name,
+                        "rule_name": r_name,
+                        "args": safe_ev_args,
+                        "status": "pending",
+                        "created_at": time.strftime("%H:%M:%S"),
+                    }
+                    with self._lock:
+                        self._approvals.append(app_rec)
+                        self._approval_events[app_id] = wait_ev
+                    with sess._lock:
+                        sess.status = "waiting_approval"
+                    sess.emit(
+                        "approval_required",
+                        approval_id=app_id,
+                        tool_name=t_name,
+                        rule_name=r_name,
+                        tool_args=safe_ev_args,
+                        status="pending",
+                    )
+                    sess.emit("status", status="waiting_approval", error="")
+                    sess.persist()
+                    deadline = time.monotonic() + 300.0
+                    while not wait_ev.is_set() and not stop_ev.is_set() and time.monotonic() < deadline:
+                        wait_ev.wait(timeout=0.25)
+                    timed_out_approval = False
+                    with self._lock:
+                        self._approval_events.pop(app_id, None)
+                        dec_status = str(app_rec.get("status") or "rejected")
+                        if dec_status == "pending" and not stop_ev.is_set():
+                            app_rec["status"] = "timeout"
+                            app_rec["decided_at"] = time.strftime("%H:%M:%S")
+                            dec_status = "timeout"
+                            timed_out_approval = True
                     if stop_ev.is_set():
-                        self._finalize_goal_state(sess, "stopped")
-                        return
+                        return False, True
+                    if timed_out_approval:
+                        with sess._lock:
+                            if sess.status == "waiting_approval":
+                                sess.status = "running"
+                        sess.emit("approval_resolved", approval_id=app_id, status="timeout")
+                        sess.emit("status", status="running", error="")
+                        sess.persist()
+                    return dec_status == "approved", False
+
+                call_metas: List[Dict[str, Any]] = []
+                for tc_idx, tc in enumerate(tool_calls):
                     call_id = str(tc.get("id") or f"call_{step}_{tc_idx + 1}")
                     fn = tc.get("function") or {}
                     fn_name = str(fn.get("name") or "").strip()
                     raw_args = fn.get("arguments") or "{}"
-
                     parse_err = ""
                     try:
                         parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
@@ -7890,34 +8171,100 @@ class SingleAgentManager:
                     except Exception as pe:
                         parsed_args = {}
                         parse_err = f"工具参数 JSON 解析失败: {pe}"
-
-                    # Guard Rule Evaluation
-                    guard_policy, matched_rule = ("allow", None) if parse_err else self._evaluate_guard_detail(fn_name, parsed_args)
+                    clean_args = {k: v for k, v in parsed_args.items() if k not in ("_depends_on", "_dep_policy")}
+                    guard_policy, matched_rule = ("allow", None) if parse_err else self._evaluate_guard_detail(fn_name, clean_args)
                     rule_name = str(matched_rule.get("name") or matched_rule.get("id") or "") if matched_rule else ""
+                    safe_event_args = _redact_tool_args_for_event(fn_name, clean_args)
+                    call_metas.append({
+                        "index": tc_idx,
+                        "call_id": call_id,
+                        "fn_name": fn_name,
+                        "raw_args": parsed_args,
+                        "clean_args": clean_args,
+                        "parse_err": parse_err,
+                        "guard_policy": guard_policy,
+                        "rule_name": rule_name,
+                        "safe_event_args": safe_event_args,
+                    })
 
-                    safe_event_args = _redact_tool_args_for_event(fn_name, parsed_args)
-                    cur_tool_thinking = ""
-                    tool_start_extra: Dict[str, Any] = {}
-                    if step_tool_thinking and tc_idx == 0:
-                        cur_tool_thinking = step_tool_thinking
-                        tool_start_extra["thinking"] = cur_tool_thinking
-                        step_tool_thinking = ""
-                    sess.emit("tool_start", call_id=call_id, name=fn_name, args=safe_event_args, **tool_start_extra)
-                    t_tool = time.perf_counter()
-                    sess.set_active_tool(fn_name, t_tool, stop_ev=stop_ev)
-                    import hashlib as _hashlib
+                dag_specs: Optional[List[ToolCallSpec]] = None
+                if len(call_metas) > 1:
+                    approval_indices = [m["index"] for m in call_metas if m["guard_policy"] == "ask"]
+                    dag_inputs = [
+                        {"id": m["call_id"], "name": m["fn_name"], "args": m["raw_args"]}
+                        for m in call_metas
+                    ]
+                    try:
+                        dag_specs = build_tool_dag(
+                            dag_inputs,
+                            readonly_tools=_COMMUNITY_READONLY_CONCURRENT_TOOLS,
+                            approval_indices=approval_indices,
+                        )
+                    except ValueError:
+                        dag_specs = None
 
-                    sig_salt = _code_salt(fn_name, parsed_args)
+                if dag_specs is not None:
+                    dag_lock = threading.Lock()
+                    started_indices: set[int] = set()
+                    tool_thinking_by_idx: Dict[int, str] = {}
+                    call_sigs_by_idx: Dict[int, str] = {}
+                    prev_fails_by_idx: Dict[int, int] = {}
+                    steer_skipped_indices: set[int] = set()
+                    deferred_observe_info: Dict[int, Tuple[Dict[str, Any], str]] = {}
+                    active_in_flight = 0
                     try:
-                        call_sig = _hashlib.sha256(
-                            f"{fn_name}:{json.dumps(parsed_args, sort_keys=True, ensure_ascii=False)}|{sig_salt}".encode("utf-8", errors="replace")
-                        ).hexdigest()
-                    except Exception:
-                        call_sig = f"{fn_name}:{repr(parsed_args)[:500]}|{sig_salt}"
-                    prev_same_fails = failed_call_streaks.get(call_sig, 0)
-                    try:
-                        if parse_err:
-                            tool_res: Dict[str, Any] = {"ok": False, "error": parse_err}
+                        _exec_sig = inspect.signature(_execute_tool_call_guarded)
+                        _exec_supports_defer_observe = "defer_observe" in _exec_sig.parameters or any(
+                            p.kind is inspect.Parameter.VAR_KEYWORD for p in _exec_sig.parameters.values()
+                        )
+                    except (TypeError, ValueError):
+                        _exec_supports_defer_observe = False
+
+                    def _on_dag_start(spec: ToolCallSpec) -> None:
+                        nonlocal step_tool_thinking, active_in_flight
+                        m = call_metas[spec.index]
+                        with dag_lock:
+                            started_indices.add(spec.index)
+                            active_in_flight += 1
+                            cur_th = ""
+                            start_extra: Dict[str, Any] = {}
+                            if step_tool_thinking:
+                                cur_th = step_tool_thinking
+                                start_extra["thinking"] = cur_th
+                                step_tool_thinking = ""
+                            tool_thinking_by_idx[spec.index] = cur_th
+                            sess.emit("tool_start", call_id=m["call_id"], name=m["fn_name"], args=m["safe_event_args"], **start_extra)
+                            sess.set_active_tool(m["fn_name"], time.perf_counter(), stop_ev=stop_ev)
+
+                    def _on_dag_finish(d_res: ToolDagResult) -> None:
+                        nonlocal active_in_flight
+                        with dag_lock:
+                            if d_res.index in started_indices and active_in_flight > 0:
+                                active_in_flight -= 1
+                            if active_in_flight == 0:
+                                sess.clear_active_tool(stop_ev=stop_ev)
+
+                    def _dag_runner(spec: ToolCallSpec) -> Tuple[bool, Dict[str, Any]]:
+                        m = call_metas[spec.index]
+                        fn_name = m["fn_name"]
+                        clean_args = spec.args
+                        if stop_ev.is_set():
+                            return False, {"ok": False, "stopped": True, "error": "已手动停止"}
+                        if sess.has_pending_steer():
+                            with dag_lock:
+                                steer_skipped_indices.add(spec.index)
+                            return False, {
+                                "ok": False,
+                                "skipped": True,
+                                "reason": "收到用户实时纠偏指令，已跳过剩余工具优先响应新指令",
+                            }
+                        call_sig = _compute_call_sig(fn_name, clean_args)
+                        with dag_lock:
+                            prev_same_fails = failed_call_streaks.get(call_sig, 0)
+                            call_sigs_by_idx[spec.index] = call_sig
+                            prev_fails_by_idx[spec.index] = prev_same_fails
+                        if m["parse_err"]:
+                            tool_res: Dict[str, Any] = {"ok": False, "error": m["parse_err"]}
                         elif prev_same_fails >= 2:
                             tool_res = {
                                 "ok": False,
@@ -7928,151 +8275,155 @@ class SingleAgentManager:
                                     "请精读上一次报错根因并实质性修改代码/参数，或切换替代工具。"
                                 ),
                             }
-                        elif guard_policy == "deny":
+                        elif m["guard_policy"] == "deny":
                             tool_res = {
                                 "ok": False,
                                 "blocked_by_guard": True,
-                                "rule": rule_name,
-                                "error": f"被安全拦截规则「{rule_name}」拒绝执行",
+                                "rule": m["rule_name"],
+                                "error": f"被安全拦截规则「{m['rule_name']}」拒绝执行",
                             }
                         else:
                             approved = True
-                            if guard_policy == "ask":
-                                app_id = f"app_{secrets.token_hex(8)}"
-                                wait_ev = threading.Event()
-                                app_rec = {
-                                    "id": app_id,
-                                    "approval_id": app_id,
-                                    "session_id": sess.id,
-                                    "tool": fn_name,
-                                    "tool_name": fn_name,
-                                    "rule_name": rule_name,
-                                    "args": safe_event_args,
-                                    "status": "pending",
-                                    "created_at": time.strftime("%H:%M:%S"),
-                                }
-                                with self._lock:
-                                    self._approvals.append(app_rec)
-                                    self._approval_events[app_id] = wait_ev
-                                with sess._lock:
-                                    sess.status = "waiting_approval"
-                                sess.emit(
-                                    "approval_required",
-                                    approval_id=app_id,
-                                    tool_name=fn_name,
-                                    rule_name=rule_name,
-                                    tool_args=safe_event_args,
-                                    status="pending",
-                                )
-                                sess.emit("status", status="waiting_approval", error="")
-                                sess.persist()
-                                deadline = time.monotonic() + 300.0
-                                while not wait_ev.is_set() and not stop_ev.is_set() and time.monotonic() < deadline:
-                                    wait_ev.wait(timeout=0.25)
-                                timed_out_approval = False
-                                with self._lock:
-                                    self._approval_events.pop(app_id, None)
-                                    dec_status = str(app_rec.get("status") or "rejected")
-                                    if dec_status == "pending" and not stop_ev.is_set():
-                                        app_rec["status"] = "timeout"
-                                        app_rec["decided_at"] = time.strftime("%H:%M:%S")
-                                        dec_status = "timeout"
-                                        timed_out_approval = True
-                                if stop_ev.is_set():
-                                    return
-                                if timed_out_approval:
-                                    with sess._lock:
-                                        if sess.status == "waiting_approval":
-                                            sess.status = "running"
-                                    sess.emit("approval_resolved", approval_id=app_id, status="timeout")
-                                    sess.emit("status", status="running", error="")
-                                    sess.persist()
-                                approved = dec_status == "approved"
+                            if m["guard_policy"] == "ask":
+                                approved, was_stopped = _wait_for_approval(fn_name, m["rule_name"], m["safe_event_args"])
+                                if was_stopped:
+                                    return False, {"ok": False, "stopped": True, "error": "已手动停止"}
                                 if not approved:
                                     tool_res = {
                                         "ok": False,
                                         "rejected_by_user": True,
-                                        "rule": rule_name,
-                                        "error": f"人工审批未通过或超时（规则：{rule_name}）",
+                                        "rule": m["rule_name"],
+                                        "error": f"人工审批未通过或超时（规则：{m['rule_name']}）",
                                     }
                             if approved:
+                                if _exec_supports_defer_observe:
+                                    exec_salt = _code_salt(fn_name, clean_args)
+                                    with dag_lock:
+                                        deferred_observe_info[spec.index] = (clean_args, exec_salt)
                                 try:
-                                    tool_res = _execute_tool_call_guarded(fn_name, parsed_args, sess, stop_ev=stop_ev)
+                                    if _exec_supports_defer_observe:
+                                        tool_res = _execute_tool_call_guarded(
+                                            fn_name, clean_args, sess, stop_ev=stop_ev, defer_observe=True
+                                        )
+                                    else:
+                                        tool_res = _execute_tool_call_guarded(fn_name, clean_args, sess, stop_ev=stop_ev)
                                 except Exception as te:
                                     tool_res = {"ok": False, "error": f"工具执行异常: {te}"}
-                    finally:
-                        sess.clear_active_tool(stop_ev=stop_ev)
-                    dur_ms = round((time.perf_counter() - t_tool) * 1000, 1)
+                        ok_flag = bool(tool_res.get("ok", True)) if isinstance(tool_res, dict) else True
+                        return ok_flag, tool_res if isinstance(tool_res, dict) else {"ok": ok_flag, "result": tool_res}
+
+                    dag_results = ToolDagExecutor(max_workers=4).execute(
+                        dag_specs,
+                        _dag_runner,
+                        stop_ev=stop_ev,
+                        on_node_start=_on_dag_start,
+                        on_node_finish=_on_dag_finish,
+                    )
+                    sess.clear_active_tool(stop_ev=stop_ev)
 
                     if stop_ev.is_set():
+                        self._finalize_goal_state(sess, "stopped")
                         return
 
-                    if isinstance(tool_res, dict) and "_vision_attach" in tool_res:
-                        vis_att = tool_res.pop("_vision_attach", None)
-                        if bool(tool_res.get("ok", True)) and isinstance(vis_att, dict):
-                            pending_vision_attachments.append((vis_att, str(tool_res.get("question") or "")))
+                    should_update_title = False
+                    dag_guard = _get_failure_guard() if _exec_supports_defer_observe else None
+                    for d_res in dag_results:
+                        tc_idx = d_res.index
+                        m = call_metas[tc_idx]
+                        call_id = m["call_id"]
+                        fn_name = m["fn_name"]
+                        dur_ms = round(float(d_res.duration_ms or 0.0), 1)
+                        cur_tool_thinking = tool_thinking_by_idx.get(tc_idx, "")
 
-                    if bool(tool_res.get("ok", True)):
-                        failed_call_streaks.pop(call_sig, None)
-                        consecutive_loop_guard_hits = 0
-                    elif tool_res.get("loop_blocked"):
-                        failed_call_streaks[call_sig] = prev_same_fails + 1
-                        consecutive_loop_guard_hits += 1
-                    else:
-                        failed_call_streaks[call_sig] = prev_same_fails + 1
-                        consecutive_loop_guard_hits = 0
-
-                    ui_res = _compact_tool_result_for_ui(tool_res)
-                    tool_end_extra: Dict[str, Any] = {}
-                    if cur_tool_thinking:
-                        tool_end_extra["thinking"] = cur_tool_thinking
-                    if isinstance(tool_res, dict) and tool_res.get("checkpoint_id"):
-                        tool_end_extra["checkpoint_id"] = str(tool_res["checkpoint_id"])
-                    sess.emit(
-                        "tool_end",
-                        call_id=call_id,
-                        name=fn_name,
-                        ok=bool(tool_res.get("ok", True)),
-                        duration_ms=dur_ms,
-                        result=ui_res,
-                        **tool_end_extra,
-                    )
-
-                    tool_text = json.dumps(tool_res, ensure_ascii=False)
-                    if len(tool_text) > 12_000:
-                        if isinstance(tool_res, dict):
-                            compact_keep: Dict[str, Any] = {}
-                            for sk in (
-                                "ok", "adapter", "returncode", "exit_code", "accounts_delta",
-                                "new_accounts_added", "new_valid_credentials_added", "valid_count",
-                                "checkpoint_id", "written_path", "path", "view_image_path", "error", "loop_blocked",
-                            ):
-                                if sk in tool_res:
-                                    compact_keep[sk] = tool_res[sk]
-                            if isinstance(tool_res.get("new_accounts"), list):
-                                compact_keep["new_accounts"] = tool_res["new_accounts"][:5]
-                            compact_keep["output_tail"] = str(
-                                tool_res.get("output_tail") or tool_res.get("stderr") or tool_text[:6000]
-                            )[-4000:]
-                            compact_keep["truncated"] = True
-                            tool_text = json.dumps(compact_keep, ensure_ascii=False)[:12_000]
+                        if d_res.state is NodeState.CANCELLED:
+                            if d_res.cancelled_by == "stop_event":
+                                self._finalize_goal_state(sess, "stopped")
+                                return
+                            if tc_idx not in started_indices:
+                                sess.emit("tool_start", call_id=call_id, name=fn_name, args=m["safe_event_args"])
+                            tool_res = {
+                                "ok": False,
+                                "cancelled": True,
+                                "cancelled_by": d_res.cancelled_by,
+                                "error": d_res.error or "前置依赖未成功，已级联取消",
+                            }
                         else:
-                            tool_text = tool_text[:12_000] + " ... [truncated]"
-                    with sess._lock:
-                        sess.messages.append({
-                            "role": "tool",
-                            "tool_call_id": call_id,
-                            "name": fn_name,
-                            "content": tool_text,
-                        })
+                            tool_res = (
+                                d_res.payload
+                                if isinstance(d_res.payload, dict)
+                                else {"ok": bool(d_res.ok), "error": d_res.error or "工具执行失败"}
+                            )
+
+                        if (
+                            dag_guard is not None
+                            and tc_idx in deferred_observe_info
+                            and tc_idx not in steer_skipped_indices
+                            and d_res.state is not NodeState.CANCELLED
+                            and not _should_skip_failure_guard_observe(tool_res)
+                        ):
+                            obs_args, obs_salt = deferred_observe_info[tc_idx]
+                            try:
+                                dag_guard.observe(
+                                    fn_name,
+                                    obs_args,
+                                    ok=bool((tool_res or {}).get("ok", True)),
+                                    output=str((tool_res or {}).get("error") or "")[:160],
+                                    salt=obs_salt,
+                                )
+                            except Exception:
+                                pass
+
+                        if isinstance(tool_res, dict) and "_vision_attach" in tool_res:
+                            vis_att = tool_res.pop("_vision_attach", None)
+                            if bool(tool_res.get("ok", True)) and isinstance(vis_att, dict):
+                                pending_vision_attachments.append((vis_att, str(tool_res.get("question") or "")))
+
+                        if tc_idx not in steer_skipped_indices and d_res.state is not NodeState.CANCELLED:
+                            call_sig = call_sigs_by_idx.get(tc_idx)
+                            if call_sig:
+                                cur_same_fails = failed_call_streaks.get(call_sig, 0)
+                                if bool(tool_res.get("ok", True)):
+                                    failed_call_streaks.pop(call_sig, None)
+                                    consecutive_loop_guard_hits = 0
+                                elif tool_res.get("loop_blocked"):
+                                    failed_call_streaks[call_sig] = cur_same_fails + 1
+                                    consecutive_loop_guard_hits += 1
+                                else:
+                                    failed_call_streaks[call_sig] = cur_same_fails + 1
+                                    consecutive_loop_guard_hits = 0
+
+                        if tc_idx in started_indices or tc_idx not in steer_skipped_indices:
+                            ui_res = _compact_tool_result_for_ui(tool_res)
+                            tool_end_extra: Dict[str, Any] = {}
+                            if cur_tool_thinking:
+                                tool_end_extra["thinking"] = cur_tool_thinking
+                            if isinstance(tool_res, dict) and tool_res.get("checkpoint_id"):
+                                tool_end_extra["checkpoint_id"] = str(tool_res["checkpoint_id"])
+                            sess.emit(
+                                "tool_end",
+                                call_id=call_id,
+                                name=fn_name,
+                                ok=bool(tool_res.get("ok", True)),
+                                duration_ms=dur_ms,
+                                result=ui_res,
+                                **tool_end_extra,
+                            )
+
+                        tool_text = _serialize_tool_result_for_llm(tool_res)
+                        with sess._lock:
+                            sess.messages.append({
+                                "role": "tool",
+                                "tool_call_id": call_id,
+                                "name": fn_name,
+                                "content": tool_text,
+                            })
+                        if fn_name in _TITLE_UPDATE_TOOLS:
+                            should_update_title = True
+
                     sess.persist()
-                    if fn_name in (
-                        "probe_url", "analyze_har", "scaffold_site",
-                        "write_adapter", "patch_adapter", "run_adapter_once", "verify_accounts",
-                    ):
+                    if should_update_title:
                         self._maybe_auto_update_title(sess, status_override="running")
 
-                    # 无步数上限模式下连续 >= 3 次触发防死循环熔断则安全暂停，防止空烧 Token
                     if consecutive_loop_guard_hits >= 3:
                         self._finalize_goal_state(sess, "blocked", "连续重复触发防死循环熔断")
                         halt_msg = (
@@ -8084,22 +8435,145 @@ class SingleAgentManager:
                         sess.emit("assistant_msg", content=halt_msg)
                         self._finish_turn_status(sess, stop_ev, "done")
                         return
+                else:
+                    for m in call_metas:
+                        tc_idx = m["index"]
+                        if stop_ev.is_set():
+                            self._finalize_goal_state(sess, "stopped")
+                            return
+                        call_id = m["call_id"]
+                        fn_name = m["fn_name"]
+                        clean_args = m["clean_args"]
+                        parse_err = m["parse_err"]
+                        guard_policy = m["guard_policy"]
+                        rule_name = m["rule_name"]
+                        safe_event_args = m["safe_event_args"]
 
-                    # Mid-run steering: inject user's new instruction right after current tool finishes
-                    if sess.has_pending_steer():
-                        for rem_idx, rem_tc in enumerate(tool_calls[tc_idx + 1 :], start=tc_idx + 2):
-                            rem_id = str(rem_tc.get("id") or f"call_{step}_{rem_idx}")
-                            rem_fn = str((rem_tc.get("function") or {}).get("name") or "unknown").strip()
-                            skip_payload = {"ok": False, "skipped": True, "reason": "收到用户实时纠偏指令，已跳过剩余工具优先响应新指令"}
-                            with sess._lock:
-                                sess.messages.append({
-                                    "role": "tool",
-                                    "tool_call_id": rem_id,
-                                    "name": rem_fn,
-                                    "content": json.dumps(skip_payload, ensure_ascii=False),
-                                })
+                        cur_tool_thinking = ""
+                        tool_start_extra: Dict[str, Any] = {}
+                        if step_tool_thinking and tc_idx == 0:
+                            cur_tool_thinking = step_tool_thinking
+                            tool_start_extra["thinking"] = cur_tool_thinking
+                            step_tool_thinking = ""
+                        sess.emit("tool_start", call_id=call_id, name=fn_name, args=safe_event_args, **tool_start_extra)
+                        t_tool = time.perf_counter()
+                        sess.set_active_tool(fn_name, t_tool, stop_ev=stop_ev)
+                        call_sig = _compute_call_sig(fn_name, clean_args)
+                        prev_same_fails = failed_call_streaks.get(call_sig, 0)
+                        try:
+                            if parse_err:
+                                tool_res = {"ok": False, "error": parse_err}
+                            elif prev_same_fails >= 2:
+                                tool_res = {
+                                    "ok": False,
+                                    "loop_blocked": True,
+                                    "error": (
+                                        f"【防死循环熔断】工具 {fn_name} 使用完全相同的参数已连续失败 {prev_same_fails} 次，"
+                                        f"系统已拦截第 {prev_same_fails + 1} 次重复空转。"
+                                        "请精读上一次报错根因并实质性修改代码/参数，或切换替代工具。"
+                                    ),
+                                }
+                            elif guard_policy == "deny":
+                                tool_res = {
+                                    "ok": False,
+                                    "blocked_by_guard": True,
+                                    "rule": rule_name,
+                                    "error": f"被安全拦截规则「{rule_name}」拒绝执行",
+                                }
+                            else:
+                                approved = True
+                                if guard_policy == "ask":
+                                    approved, was_stopped = _wait_for_approval(fn_name, rule_name, safe_event_args)
+                                    if was_stopped:
+                                        return
+                                    if not approved:
+                                        tool_res = {
+                                            "ok": False,
+                                            "rejected_by_user": True,
+                                            "rule": rule_name,
+                                            "error": f"人工审批未通过或超时（规则：{rule_name}）",
+                                        }
+                                if approved:
+                                    try:
+                                        tool_res = _execute_tool_call_guarded(fn_name, clean_args, sess, stop_ev=stop_ev)
+                                    except Exception as te:
+                                        tool_res = {"ok": False, "error": f"工具执行异常: {te}"}
+                        finally:
+                            sess.clear_active_tool(stop_ev=stop_ev)
+                        dur_ms = round((time.perf_counter() - t_tool) * 1000, 1)
+
+                        if stop_ev.is_set():
+                            return
+
+                        if isinstance(tool_res, dict) and "_vision_attach" in tool_res:
+                            vis_att = tool_res.pop("_vision_attach", None)
+                            if bool(tool_res.get("ok", True)) and isinstance(vis_att, dict):
+                                pending_vision_attachments.append((vis_att, str(tool_res.get("question") or "")))
+
+                        if bool(tool_res.get("ok", True)):
+                            failed_call_streaks.pop(call_sig, None)
+                            consecutive_loop_guard_hits = 0
+                        elif tool_res.get("loop_blocked"):
+                            failed_call_streaks[call_sig] = prev_same_fails + 1
+                            consecutive_loop_guard_hits += 1
+                        else:
+                            failed_call_streaks[call_sig] = prev_same_fails + 1
+                            consecutive_loop_guard_hits = 0
+
+                        ui_res = _compact_tool_result_for_ui(tool_res)
+                        tool_end_extra: Dict[str, Any] = {}
+                        if cur_tool_thinking:
+                            tool_end_extra["thinking"] = cur_tool_thinking
+                        if isinstance(tool_res, dict) and tool_res.get("checkpoint_id"):
+                            tool_end_extra["checkpoint_id"] = str(tool_res["checkpoint_id"])
+                        sess.emit(
+                            "tool_end",
+                            call_id=call_id,
+                            name=fn_name,
+                            ok=bool(tool_res.get("ok", True)),
+                            duration_ms=dur_ms,
+                            result=ui_res,
+                            **tool_end_extra,
+                        )
+
+                        tool_text = _serialize_tool_result_for_llm(tool_res)
+                        with sess._lock:
+                            sess.messages.append({
+                                "role": "tool",
+                                "tool_call_id": call_id,
+                                "name": fn_name,
+                                "content": tool_text,
+                            })
                         sess.persist()
-                        break
+                        if fn_name in _TITLE_UPDATE_TOOLS:
+                            self._maybe_auto_update_title(sess, status_override="running")
+
+                        # 无步数上限模式下连续 >= 3 次触发防死循环熔断则安全暂停，防止空烧 Token
+                        if consecutive_loop_guard_hits >= 3:
+                            self._finalize_goal_state(sess, "blocked", "连续重复触发防死循环熔断")
+                            halt_msg = (
+                                "检测到模型连续多次重复发起完全相同的失败工具调用，已触发防死循环保护并自动暂停本轮，"
+                                "避免继续消耗 Token。请根据上方最后一次工具报错调整策略后发送新指令继续。"
+                            )
+                            with sess._lock:
+                                sess.messages.append({"role": "assistant", "content": halt_msg})
+                            sess.emit("assistant_msg", content=halt_msg)
+                            self._finish_turn_status(sess, stop_ev, "done")
+                            return
+
+                        # Mid-run steering: inject user's new instruction right after current tool finishes
+                        if sess.has_pending_steer():
+                            for rem_m in call_metas[tc_idx + 1 :]:
+                                skip_payload = {"ok": False, "skipped": True, "reason": "收到用户实时纠偏指令，已跳过剩余工具优先响应新指令"}
+                                with sess._lock:
+                                    sess.messages.append({
+                                        "role": "tool",
+                                        "tool_call_id": rem_m["call_id"],
+                                        "name": rem_m["fn_name"] or "unknown",
+                                        "content": json.dumps(skip_payload, ensure_ascii=False),
+                                    })
+                            sess.persist()
+                            break
 
                 # Append one synthetic visual user turn AFTER all tool replies for this step are synced
                 if pending_vision_attachments and not stop_ev.is_set():
