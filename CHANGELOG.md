@@ -4,6 +4,31 @@
 
 ---
 
+## [v1.6.2] - 2026-12-19（内置工程技能全面升级与人机/受控表单分诊指南）
+
+### 新增与升级
+- **新增内置技能 `skills/captcha-and-form-guide.md`**：覆盖 `detect_captcha_widget` 验证形态分诊（可见挑战窗与隐形组件判定）、`grab_captcha_ticket` 零成本优先取票原则（严禁未经用户明确指令接入付费第三方服务）、`core/pilot.py` 与 `core/stages.py` 现代受控表单回读校验（React / Vue / Radix / Svelte 及嵌套 iFrame），以及截图出现按钮裁切时通过 `calibrate.bat`（`core/calibrator.py`）标定跨分辨率视窗几何。
+- **升级 4 项内置工程技能手册**：
+  - `skills/site-onboarding.md`：新增「先判界面再开发」流程，遇白屏、空表单或未渲染 SPA 空壳时调用 `view_image` 核实，确认站点暂停开放、仅限邀请、候补名单（Waitlist）或强制绑卡后立即止损；
+  - `skills/failure-diagnosis.md`：补齐黑匣子截图 `view_image` 复核、连续 HTTP 403/429 全池频控停跑冷却止损，以及更换正常出口后累计 3 次以上无信坏邮箱隔离规则；
+  - `skills/builtin-pools-ops.md`：补齐高频控目标站按出口类型与纯净度评分验活及失效节点批量清理（`cleanup_dead`）；
+  - `skills/ledger-key-audit.md`：补齐通过 `core/exporter.py` 规范提取纯 Key 与导出下游渠道格式的指引。
+
+### 质量
+- 内置 6 项工程技能全量渲染 3208 字符，完整落入 6000 字符系统提示词预算内且全部工具名与当前 24 项内置工具一一对齐；
+- 全量回归测试 `pytest tests/ -q`：**276 passed, 0 failed**，跨仓脱敏扫描 **0 残留**。
+
+### English Summary
+- **New Built-in Skill `skills/captcha-and-form-guide.md`**: Added structured guidance for `detect_captcha_widget` visibility/type triage, zero-cost-first `grab_captcha_ticket` handling (never attaching paid third-party solvers without explicit user instruction), verified controlled-input readback via `core/pilot.py` and `core/stages.py` (React/Vue/Radix/Svelte and nested iFrames), and cross-resolution window calibration via `calibrate.bat` (`core/calibrator.py`).
+- **Upgraded 4 Built-in Skills**:
+  - `skills/site-onboarding.md`: Added Stage-0 UI inspection (`probe_url` + `view_image`) to stop early on paused/invite-only/waitlist/card-required targets and unrendered SPA shells;
+  - `skills/failure-diagnosis.md`: Added blackbox screenshot review (`view_image`), cooldown stop-loss on consecutive HTTP 403/429 rate-limit bursts, and isolation of mailboxes failing receipt 3+ times across healthy exits;
+  - `skills/builtin-pools-ops.md`: Added exit-type/purity pre-verification before strict targets and `cleanup_dead` pruning for reclaimed/dead sources;
+  - `skills/ledger-key-audit.md`: Added `core/exporter.py` export guidance for clean keys and downstream channel formats.
+- **Verification**: All 6 skills render cleanly inside the 6000-char prompt budget (`3208` chars total); full regression suite passes (`276 passed, 0 failed`) with `0` sanitization leaks.
+
+---
+
 ## [v1.6.1] - 2026-12-19（工程术语规范与开源文档口径统一）
 
 ### 文档与规范
