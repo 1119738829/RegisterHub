@@ -4,6 +4,17 @@
 
 ---
 
+## [v1.6.1] - 2026-12-19（工程术语规范与开源文档口径统一）
+
+### 文档与规范
+- **`AGENTS.md` 工程术语规范扩充**：将 §0 的单行 7 词说明扩为总则 + 5 组场景对照（接口与协议、自动化与表单、网络与调度、报告与台账、提交与开源），明确“同一概念全文统一、标识符与枚举名不改名、规范表达不改事实、已验证须附证据”，并补充 Conventional Commits 动词口径与新增文本提交前自查要求；默认单并发与提速提醒条款保持不变。
+- **三仓口径对齐**：与母港及 Pro 版使用同一套规范中文术语与映射方向；本版为纯文档更新，不涉及业务代码、配置与测试文件。
+
+### English Summary
+- **Engineering Terminology Section Expanded (`AGENTS.md`)**: Replaced the single-line 7-term list in §0 with general rules plus five scenario groups (interface/protocol debugging, automation and form interaction, network and proxy scheduling, logging/reports/ledgers, and commit/open-source docs). Clarified that one canonical term is used per concept, identifiers and enum names are not renamed, terminology changes never alter technical claims, and any “verified” statement requires evidence; added Conventional Commits verb conventions and a pre-commit self-check. Default single-concurrency and concurrency-request rules are unchanged. Documentation-only change; no business code, configuration, or tests were modified.
+
+---
+
 ## [v1.6.0] - 2026-12-18（原生 Google Gemini REST 四协议 / 单轮工具 DAG 只读并发 / 标准 HAR 1.2 录制直通解析）
 
 ### 新增与升级
