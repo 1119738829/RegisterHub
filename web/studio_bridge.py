@@ -36,6 +36,31 @@ _BUILTIN_MAIL_STORES: Dict[str, Any] = {}
 _BUILTIN_PROXY_STORES: Dict[str, Any] = {}
 
 
+def _get_resource_vault_store(srv: Any) -> Any:
+    from core.resource_vault import get_resource_vault
+
+    db_path = (Path(srv.RESULTS_DIR) / "resource_vault.db").resolve()
+    return get_resource_vault(db_path)
+
+
+def _parse_body_bool(val: Any, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off", ""):
+            return False
+    return default
+
+
+def _key_err_text(exc: KeyError) -> str:
+    return str(exc.args[0]) if exc.args else str(exc)
+
+
 def _get_builtin_mail_store(srv: Any) -> Any:
     from core.mail_builtin import BuiltinMailStore
 
@@ -113,6 +138,7 @@ COMMUNITY_META: Dict[str, Any] = {
         "har_studio": True,
         "compound": False,
         "keys_vault": True,
+        "resource_vault": True,
         "notify": False,
         "pro_sites": True,
         "pro_adapters": True,
@@ -1358,6 +1384,58 @@ def handle_studio_get(handler: Any, srv: Any, path: str, qs: Dict[str, List[str]
                 browser_only=browser_only,
                 auto_replenish=auto_replenish,
             )
+        })
+        return True
+
+    # --- 可复用素材库与凭据中枢 (/api/vault/*) ---
+    if path == "/api/vault/overview":
+        store = _get_resource_vault_store(srv)
+        handler._send_json(store.get_overview())
+        return True
+
+    if path == "/api/vault/captcha":
+        from core.resource_vault import CAPTCHA_PROVIDER_PRESETS
+
+        store = _get_resource_vault_store(srv)
+        handler._send_json({
+            "items": store.list_captcha_providers(),
+            "presets": list(CAPTCHA_PROVIDER_PRESETS.values()),
+            "summary": store.get_summary(),
+        })
+        return True
+
+    if path == "/api/vault/services":
+        from core.resource_vault import SERVICE_PRESETS
+
+        store = _get_resource_vault_store(srv)
+        category = str((qs.get("category") or ["all"])[0])
+        query = str((qs.get("query") or [""])[0])
+        handler._send_json({
+            "items": store.list_services(category=category, query=query),
+            "presets": list(SERVICE_PRESETS),
+            "summary": store.get_summary(),
+        })
+        return True
+
+    if path == "/api/vault/links":
+        store = _get_resource_vault_store(srv)
+        category = str((qs.get("category") or ["all"])[0])
+        status = str((qs.get("status") or ["all"])[0])
+        query = str((qs.get("query") or [""])[0])
+        limit = _parse_int_param((qs.get("limit") or ["500"])[0], 500, 1, 2000)
+        handler._send_json({
+            "items": store.list_links(category=category, status=status, query=query, limit=limit),
+            "summary": store.get_summary(),
+        })
+        return True
+
+    if path == "/api/vault/items":
+        store = _get_resource_vault_store(srv)
+        kind = str((qs.get("kind") or ["all"])[0])
+        query = str((qs.get("query") or [""])[0])
+        handler._send_json({
+            "items": store.list_items(kind=kind, query=query),
+            "summary": store.get_summary(),
         })
         return True
 
@@ -3236,6 +3314,256 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
             handler._send_json({"ok": False, "error": str(e)}, status=400)
         return True
 
+    # --- 可复用素材库与凭据中枢 POST (/api/vault/*) ---
+    if path == "/api/vault/captcha":
+        from core.secrets import SecretProtectionError, sanitize_error_text
+
+        store = _get_resource_vault_store(srv)
+        try:
+            item = store.upsert_captcha_provider(
+                entry_id=str(body.get("id") or ""),
+                provider=str(body.get("provider") or "yescaptcha"),
+                name=str(body.get("name") or ""),
+                api_base=str(body.get("api_base") or ""),
+                api_key=str(body.get("api_key") or ""),
+                enabled=_parse_body_bool(body.get("enabled"), True),
+                is_default=_parse_body_bool(body.get("is_default"), False),
+                note=str(body.get("note") or ""),
+            )
+            handler._send_json({"ok": True, "item": item, "summary": store.get_summary()})
+        except ValueError as e:
+            handler._send_json({"ok": False, "detail": str(e)}, status=400)
+        except SecretProtectionError as e:
+            handler._send_json({"ok": False, "detail": sanitize_error_text(f"凭据加密失败: {e}", 240)}, status=500)
+        return True
+
+    m_cap_def = re.fullmatch(r"/api/vault/captcha/([^/]+)/default", path)
+    if m_cap_def:
+        store = _get_resource_vault_store(srv)
+        try:
+            item = store.set_default_captcha_provider(unquote(m_cap_def.group(1)))
+            handler._send_json({"ok": True, "item": item, "summary": store.get_summary()})
+        except KeyError as e:
+            handler._send_json({"ok": False, "detail": _key_err_text(e)}, status=404)
+        return True
+
+    m_cap_chk = re.fullmatch(r"/api/vault/captcha/([^/]+)/check", path)
+    if m_cap_chk:
+        from core.secrets import SecretProtectionError, sanitize_error_text
+
+        store = _get_resource_vault_store(srv)
+        try:
+            res = store.check_captcha_balance(unquote(m_cap_chk.group(1)))
+            res["summary"] = store.get_summary()
+            handler._send_json(res)
+        except KeyError as e:
+            handler._send_json({"ok": False, "detail": _key_err_text(e)}, status=404)
+        except ValueError as e:
+            handler._send_json({"ok": False, "detail": str(e)}, status=400)
+        except SecretProtectionError as e:
+            handler._send_json({"ok": False, "detail": sanitize_error_text(f"凭据解密失败: {e}", 240)}, status=500)
+        return True
+
+    m_cap_rev = re.fullmatch(r"/api/vault/captcha/([^/]+)/reveal", path)
+    if m_cap_rev:
+        from core.secrets import SecretProtectionError, sanitize_error_text
+
+        if not _is_loopback_client(handler):
+            handler._send_json({"ok": False, "detail": "仅允许本机回环请求查看明文密钥"}, status=403)
+            return True
+        if body.get("confirm") is not True:
+            handler._send_json({"ok": False, "detail": "查看明文密钥须显式确认 (confirm=true)"}, status=400)
+            return True
+        store = _get_resource_vault_store(srv)
+        try:
+            key = store.reveal_captcha_provider_key(unquote(m_cap_rev.group(1)))
+            handler._send_json({"ok": True, "api_key": key})
+        except KeyError as e:
+            handler._send_json({"ok": False, "detail": _key_err_text(e)}, status=404)
+        except SecretProtectionError as e:
+            handler._send_json({"ok": False, "detail": sanitize_error_text(f"凭据解密失败: {e}", 240)}, status=500)
+        return True
+
+    if path == "/api/vault/services":
+        from core.secrets import SecretProtectionError, sanitize_error_text
+
+        store = _get_resource_vault_store(srv)
+        try:
+            item = store.upsert_service(
+                entry_id=str(body.get("id") or ""),
+                name=str(body.get("name") or ""),
+                slug=str(body.get("slug") or ""),
+                category=str(body.get("category") or "crawler"),
+                base_url=str(body.get("base_url") or ""),
+                auth_type=str(body.get("auth_type") or "bearer"),
+                auth_param=str(body.get("auth_param") or ""),
+                secret=str(body.get("secret") or ""),
+                extra_headers=body.get("extra_headers") if isinstance(body.get("extra_headers"), dict) else None,
+                tags=body.get("tags"),
+                site_scope=str(body.get("site_scope") or "*"),
+                enabled=_parse_body_bool(body.get("enabled"), True),
+                note=str(body.get("note") or ""),
+            )
+            handler._send_json({"ok": True, "item": item, "summary": store.get_summary()})
+        except ValueError as e:
+            handler._send_json({"ok": False, "detail": str(e)}, status=400)
+        except SecretProtectionError as e:
+            handler._send_json({"ok": False, "detail": sanitize_error_text(f"凭据加密失败: {e}", 240)}, status=500)
+        return True
+
+    m_svc_tst = re.fullmatch(r"/api/vault/services/([^/]+)/test", path)
+    if m_svc_tst:
+        from core.secrets import SecretProtectionError, sanitize_error_text
+
+        store = _get_resource_vault_store(srv)
+        try:
+            handler._send_json(store.test_service(unquote(m_svc_tst.group(1))))
+        except KeyError as e:
+            handler._send_json({"ok": False, "detail": _key_err_text(e)}, status=404)
+        except ValueError as e:
+            handler._send_json({"ok": False, "detail": str(e)}, status=400)
+        except SecretProtectionError as e:
+            handler._send_json({"ok": False, "detail": sanitize_error_text(f"凭据解密失败: {e}", 240)}, status=500)
+        return True
+
+    m_svc_rev = re.fullmatch(r"/api/vault/services/([^/]+)/reveal", path)
+    if m_svc_rev:
+        from core.secrets import SecretProtectionError, sanitize_error_text
+
+        if not _is_loopback_client(handler):
+            handler._send_json({"ok": False, "detail": "仅允许本机回环请求查看明文密钥"}, status=403)
+            return True
+        if body.get("confirm") is not True:
+            handler._send_json({"ok": False, "detail": "查看明文密钥须显式确认 (confirm=true)"}, status=400)
+            return True
+        store = _get_resource_vault_store(srv)
+        try:
+            secret = store.reveal_service_secret(unquote(m_svc_rev.group(1)))
+            handler._send_json({"ok": True, "secret": secret})
+        except KeyError as e:
+            handler._send_json({"ok": False, "detail": _key_err_text(e)}, status=404)
+        except SecretProtectionError as e:
+            handler._send_json({"ok": False, "detail": sanitize_error_text(f"凭据解密失败: {e}", 240)}, status=500)
+        return True
+
+    if path == "/api/vault/links":
+        store = _get_resource_vault_store(srv)
+        try:
+            item = store.upsert_link(
+                entry_id=str(body.get("id") or ""),
+                category=str(body.get("category") or "auto"),
+                value=str(body.get("value") or ""),
+                label=str(body.get("label") or ""),
+                tags=body.get("tags"),
+                site_scope=str(body.get("site_scope") or "*"),
+                status=str(body.get("status") or "active"),
+                note=str(body.get("note") or ""),
+            )
+            handler._send_json({"ok": True, "item": item, "summary": store.get_summary()})
+        except ValueError as e:
+            handler._send_json({"ok": False, "detail": str(e)}, status=400)
+        return True
+
+    if path == "/api/vault/links/batch":
+        store = _get_resource_vault_store(srv)
+        try:
+            res = store.batch_import_links(
+                str(body.get("text") or ""),
+                category=str(body.get("category") or "auto"),
+                tags=body.get("tags"),
+                site_scope=str(body.get("site_scope") or "*"),
+            )
+            res["ok"] = True
+            res["summary"] = store.get_summary()
+            handler._send_json(res)
+        except ValueError as e:
+            handler._send_json({"ok": False, "detail": str(e)}, status=400)
+        return True
+
+    if path == "/api/vault/links/pick":
+        store = _get_resource_vault_store(srv)
+        res = store.pick_link(
+            category=str(body.get("category") or "github"),
+            tag=str(body.get("tag") or ""),
+            site=str(body.get("site") or ""),
+            mode=str(body.get("mode") or "least_used"),
+            avoid_same_site=_parse_body_bool(body.get("avoid_same_site"), True),
+            mark_used=_parse_body_bool(body.get("mark_used"), True),
+        )
+        res["summary"] = store.get_summary()
+        handler._send_json(res)
+        return True
+
+    if path == "/api/vault/links/reset-usage":
+        store = _get_resource_vault_store(srv)
+        reset = store.reset_link_usage(
+            entry_id=str(body.get("entry_id") or ""),
+            category=str(body.get("category") or ""),
+        )
+        handler._send_json({"ok": True, "reset": reset, "summary": store.get_summary()})
+        return True
+
+    if path == "/api/vault/items":
+        from core.secrets import SecretProtectionError, sanitize_error_text
+
+        store = _get_resource_vault_store(srv)
+        try:
+            item = store.upsert_item(
+                entry_id=str(body.get("id") or ""),
+                kind=str(body.get("kind") or "text"),
+                title=str(body.get("title") or ""),
+                slug=str(body.get("slug") or ""),
+                account_or_key=str(body.get("account_or_key") or ""),
+                content=str(body.get("content") or ""),
+                secret=str(body.get("secret") or ""),
+                allow_agent_read=_parse_body_bool(body.get("allow_agent_read"), False),
+                tags=body.get("tags"),
+                site_scope=str(body.get("site_scope") or "*"),
+                enabled=_parse_body_bool(body.get("enabled"), True),
+                note=str(body.get("note") or ""),
+            )
+            handler._send_json({"ok": True, "item": item, "summary": store.get_summary()})
+        except ValueError as e:
+            handler._send_json({"ok": False, "detail": str(e)}, status=400)
+        except SecretProtectionError as e:
+            handler._send_json({"ok": False, "detail": sanitize_error_text(f"凭据加密失败: {e}", 240)}, status=500)
+        return True
+
+    m_itm_totp = re.fullmatch(r"/api/vault/items/([^/]+)/totp", path)
+    if m_itm_totp:
+        from core.secrets import SecretProtectionError, sanitize_error_text
+
+        store = _get_resource_vault_store(srv)
+        try:
+            handler._send_json(store.get_item_totp(unquote(m_itm_totp.group(1))))
+        except KeyError as e:
+            handler._send_json({"ok": False, "detail": _key_err_text(e)}, status=404)
+        except ValueError as e:
+            handler._send_json({"ok": False, "detail": str(e)}, status=400)
+        except SecretProtectionError as e:
+            handler._send_json({"ok": False, "detail": sanitize_error_text(f"2FA 密钥解密失败: {e}", 240)}, status=500)
+        return True
+
+    m_itm_rev = re.fullmatch(r"/api/vault/items/([^/]+)/reveal", path)
+    if m_itm_rev:
+        from core.secrets import SecretProtectionError, sanitize_error_text
+
+        if not _is_loopback_client(handler):
+            handler._send_json({"ok": False, "detail": "仅允许本机回环请求查看明文凭据"}, status=403)
+            return True
+        if body.get("confirm") is not True:
+            handler._send_json({"ok": False, "detail": "查看明文凭据须显式确认 (confirm=true)"}, status=400)
+            return True
+        store = _get_resource_vault_store(srv)
+        try:
+            secret = store.reveal_item_secret(unquote(m_itm_rev.group(1)))
+            handler._send_json({"ok": True, "secret": secret})
+        except KeyError as e:
+            handler._send_json({"ok": False, "detail": _key_err_text(e)}, status=404)
+        except SecretProtectionError as e:
+            handler._send_json({"ok": False, "detail": sanitize_error_text(f"凭据解密失败: {e}", 240)}, status=500)
+        return True
+
     return False
 
 
@@ -3420,6 +3748,25 @@ def handle_studio_delete(
             "kept": kept_proj_lines,
             "snapshots_removed": snaps_removed,
         })
+        return True
+
+    m_vdel = re.fullmatch(r"/api/vault/(captcha|services|links|items)/([^/]+)", path)
+    if m_vdel:
+        sec, eid = m_vdel.group(1), unquote(m_vdel.group(2))
+        store = _get_resource_vault_store(srv)
+        deleted = (
+            store.delete_captcha_provider(eid)
+            if sec == "captcha"
+            else (
+                store.delete_service(eid)
+                if sec == "services"
+                else (store.delete_link(eid) if sec == "links" else store.delete_item(eid))
+            )
+        )
+        if not deleted:
+            handler._send_json({"ok": False, "detail": f"未找到条目: {eid}"}, status=404)
+            return True
+        handler._send_json({"ok": True, "deleted": True, "summary": store.get_summary()})
         return True
 
     return False

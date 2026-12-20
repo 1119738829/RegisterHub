@@ -116,6 +116,7 @@ DEFAULT_READONLY_CONCURRENT_TOOLS: frozenset[str] = frozenset(
         "verify_artifacts",
         "verify_accounts",
         "get_pool_status",
+        "vault_list",
     }
 )
 

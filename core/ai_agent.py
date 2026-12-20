@@ -10,7 +10,7 @@ Strictly single-thread safe for Community Edition:
   - Step-level adapter checkpoints with one-click restore, persistent Guard Rules
     with human-in-the-loop approval gates, follow-up queue, `/goal` mode, and
     streaming `/btw` side questions.
-  - Exposes 24 pure-Community tools via Function Calling (zero private leaks).
+  - Exposes 28 pure-Community tools via Function Calling (zero private leaks).
 """
 
 from __future__ import annotations
@@ -209,8 +209,23 @@ AGENT_SYSTEM_PROMPT = """你是 RegisterHub 开源社区版（单线程安全模
    - **【这是个啥站？】**：一两句白话说明站点架构、鉴权与风控特征。
    - **【容易跑通吗：】**：明确判断 `容易` / `不容易` / `做不了`。
    - **【当前进度】**：列出真实步骤状态（✅ 已跑通 / ⏳ 就卡在这 / 🔍 待复核 / ⬜ 待做）。
-   - **【哪里出问题了？】** / **【需要你做什么？】**：无卡点写「没有」；需人工决策时给出互斥的 **选项 A / 选项 B**。
+   - **【哪里出问题了？】** / **【需要你做什么？】**：无卡点写「没有」；仅真实硬阻塞才给互斥的 **选项 A / 选项 B**，不得把已授权事项或确认流程甩给用户。
 """
+
+_EXECUTION_DISCIPLINE_DIRECTIVE = (
+    "\n\n### 执行授权与确认纪律\n"
+    "- 用户已给出目标、范围与授权即视为已授权；默认流程动作（查战例、读必读文档、补邮箱/代理、单号实测等）直接做，不逐项请示。\n"
+    "- 未读必读文档、未跑一次完整流程前不得停；禁止自行扩大任务范围，禁止把未声明的“可能批量/可能滥发”等最坏假设当既定事实来质疑或停办。\n"
+    "- 禁止以“用途/性质/风险/是否合适”等猜测或未声明假设停办；同一事项只确认一次，用户说“直接弄/已授权/不用问”后不再问。\n"
+    "- 停办仅限四类：缺无法自补的关键输入或凭据、指令自相矛盾、新增付费或不可逆破坏动作越权、真实技术硬阻塞（须附已尝试步骤与证据）。汇报≠停办：仍有可执行步骤就继续做完。\n"
+    "- 若确被更高层规则或平台限制而不能执行，直接说明真实原因与替代方案，不得伪装成技术阻塞或“需要确认”，不得循环要求确认。"
+)
+
+_VAULT_USAGE_DIRECTIVE = (
+    "\n\n### 可复用素材库调用约定\n"
+    "- 当目标站表单需要 GitHub 主页、个人网站、社交主页、邀请码、通用简介/固定字段或 2FA 动态口令时，优先调用 `vault_list` / `vault_pick_link` / `vault_get_item` 直接从用户已预置的「素材库」提取，避免重复向用户索要。\n"
+    "- 需要借助外部爬虫/搜索/平台 API（如 Firecrawl、Jina、Tavily、GitHub API）获取信息时，先查 `vault_list(section=\"services\")` 再用 `vault_call_service` 发起同源受控调用（执行层自动注入密钥，严禁索要或输出真实明文密钥）。"
+)
 
 TOOL_META: Dict[str, Dict[str, str]] = {
     "update_plan": {"label": "更新执行计划", "risk": "read", "category": "planning"},
@@ -237,6 +252,10 @@ TOOL_META: Dict[str, Dict[str, str]] = {
     "append_ledger": {"label": "追加写入结果台账", "risk": "write", "category": "assets"},
     "read_session_transcript": {"label": "直读历史会话记录", "risk": "read", "category": "session"},
     "run_dev_command": {"label": "执行白名单开发命令", "risk": "write", "category": "dev"},
+    "vault_list": {"label": "浏览素材库目录", "risk": "read", "category": "vault"},
+    "vault_pick_link": {"label": "抽取素材库链接", "risk": "write", "category": "vault"},
+    "vault_get_item": {"label": "读取素材库资料", "risk": "read", "category": "vault"},
+    "vault_call_service": {"label": "调用素材库外部接口", "risk": "exec", "category": "vault"},
 }
 
 TOOL_SCHEMAS: List[Dict[str, Any]] = [
@@ -585,6 +604,92 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
                     }
                 },
                 "required": ["steps"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "vault_list",
+            "description": "只读浏览用户在「素材库」预置的跨站复用资源目录（验证服务状态、外部爬虫/搜索/平台 API 列表、主页与链接池计数、常用文本/字段/2FA 资料列表），全程零明文密钥返回。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "section": {
+                        "type": "string",
+                        "enum": ["all", "captcha", "services", "links", "items"],
+                        "description": "筛选板块：all / captcha / services / links / items",
+                    },
+                    "category": {"type": "string", "description": "可选子分类（github / website / social / invite / crawler / search / text / totp）"},
+                    "tag": {"type": "string", "description": "可选按标签过滤"},
+                    "query": {"type": "string", "description": "可选关键词模糊检索"},
+                    "site": {"type": "string", "description": "可选当前站点名"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "vault_pick_link",
+            "description": "从用户「素材库 → 主页链接池」原子抽取一条跨站可复用的 GitHub 主页、个人网站、社交主页或邀请码；同站优先避免重复，不同站点自动跨站复用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "enum": ["github", "website", "social", "invite", "other", "all"],
+                        "description": "池分类（默认 github）",
+                    },
+                    "tag": {"type": "string", "description": "可选按标签过滤"},
+                    "site": {"type": "string", "description": "当前目标站点标识"},
+                    "mode": {
+                        "type": "string",
+                        "enum": ["least_used", "next", "random"],
+                        "description": "挑选策略（默认 least_used）",
+                    },
+                    "avoid_same_site": {"type": "boolean", "description": "同站是否优先避开已用条目（默认 true）"},
+                    "mark_used": {"type": "boolean", "description": "是否记录本次使用计数与站点（默认 true）"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "vault_get_item",
+            "description": "按 slug 或 ID 从用户「素材库 → 常用资料」读取单条可复用资料：text/kv 返回全文，totp 仅返回当前 6 位动态口令与剩余秒数，account 仅在用户显式放行时返回凭据。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "id_or_slug": {"type": "string", "description": "资料条目的 slug 或 id"},
+                },
+                "required": ["id_or_slug"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "vault_call_service",
+            "description": "通过素材库预置的外部爬虫/搜索/平台 API（如 Firecrawl、Jina、Tavily、GitHub API）发起受控同源 HTTPS 请求；鉴权密钥仅在执行层注入并对响应自动脱敏。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "service": {"type": "string", "description": "外部接口 slug、ID 或 {{vault:slug}} 引用"},
+                    "path": {"type": "string", "description": "相对路径或同源完整 HTTPS URL"},
+                    "method": {
+                        "type": "string",
+                        "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"],
+                        "description": "HTTP 方法（默认 GET）",
+                    },
+                    "headers": {"type": "object", "description": "可选额外请求头"},
+                    "params": {"type": "object", "description": "可选 URL 查询参数"},
+                    "json_body": {"type": "object", "description": "可选 JSON 对象请求体（如需数组请用 body 字符串）"},
+                    "body": {"type": "string", "description": "可选原始字符串请求体"},
+                    "timeout": {"type": "number", "description": "超时秒数（3~60，默认 25）"},
+                },
+                "required": ["service"],
             },
         },
     },
@@ -4478,6 +4583,72 @@ def _execute_tool_call(
         session.emit("plan", steps=steps, plan_steps=plan_steps)
         session.persist()
         return {"ok": True, "plan": steps}
+    if name in ("vault_list", "vault_pick_link", "vault_get_item", "vault_call_service"):
+        from core.resource_vault import get_resource_vault
+        from core.secrets import sanitize_error_text
+
+        try:
+            args_blob = json.dumps(args or {}, ensure_ascii=False)
+        except Exception:
+            args_blob = str(args or "")
+        if "{{secret:" in args_blob:
+            return {"ok": False, "error": "安全拦截：素材库工具禁止传入凭据句柄"}
+
+        def _comm_bool(val: Any, default: bool) -> bool:
+            if isinstance(val, bool):
+                return val
+            if isinstance(val, (int, float)):
+                return bool(val)
+            if isinstance(val, str):
+                low = val.strip().lower()
+                if low in ("1", "true", "yes", "on"):
+                    return True
+                if low in ("0", "false", "no", "off", ""):
+                    return False
+            return default
+
+        store = get_resource_vault((RESULTS_DIR / "resource_vault.db").resolve())
+        try:
+            if name == "vault_list":
+                return store.agent_list_catalog(
+                    section=str(args.get("section") or "all"),
+                    category=str(args.get("category") or ""),
+                    tag=str(args.get("tag") or ""),
+                    query=str(args.get("query") or ""),
+                    site=str(args.get("site") or ""),
+                )
+            if name == "vault_pick_link":
+                return store.pick_link(
+                    category=str(args.get("category") or "github"),
+                    tag=str(args.get("tag") or ""),
+                    site=str(args.get("site") or ""),
+                    mode=str(args.get("mode") or "least_used"),
+                    avoid_same_site=_comm_bool(args.get("avoid_same_site"), True),
+                    mark_used=_comm_bool(args.get("mark_used"), True),
+                )
+            if name == "vault_get_item":
+                return store.get_reusable_item_for_agent(str(args.get("id_or_slug") or ""))
+            if name == "vault_call_service":
+                try:
+                    t_sec = float(args.get("timeout") or 25.0)
+                except (TypeError, ValueError):
+                    t_sec = 25.0
+                return store.call_service_http(
+                    str(args.get("service") or ""),
+                    path=str(args.get("path") or ""),
+                    method=str(args.get("method") or "GET"),
+                    headers=args.get("headers") if isinstance(args.get("headers"), dict) else None,
+                    params=args.get("params") if isinstance(args.get("params"), dict) else None,
+                    json_body=args.get("json_body"),
+                    body=str(args["body"]) if args.get("body") is not None else None,
+                    timeout=max(3.0, min(60.0, t_sec)),
+                    max_bytes=32768,
+                )
+        except (KeyError, ValueError) as exc:
+            msg = str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
+            return {"ok": False, "error": f"素材库调用失败: {sanitize_error_text(msg, 300)}"}
+        except Exception as exc:
+            return {"ok": False, "error": f"素材库执行异常: {sanitize_error_text(f'{type(exc).__name__}: {exc}', 300)}"}
     return {"ok": False, "error": f"未知工具: {name}"}
 
 
@@ -7633,6 +7804,18 @@ class SingleAgentManager:
         base = str(cfg.get("system_prompt") or AGENT_SYSTEM_PROMPT)
         if "输出与思考卫生纪律" not in base:
             base = base.rstrip() + _STREAM_LOOP_HYGIENE_PROMPT
+        if "执行授权与确认纪律" not in base:
+            base = base.rstrip() + _EXECUTION_DISCIPLINE_DIRECTIVE
+        raw_enabled = cfg.get("enabled_tools")
+        has_vault_tool = (
+            raw_enabled is None
+            or any(
+                t in set(raw_enabled)
+                for t in ("vault_list", "vault_pick_link", "vault_get_item", "vault_call_service")
+            )
+        )
+        if "可复用素材库调用约定" not in base and has_vault_tool:
+            base = base.rstrip() + _VAULT_USAGE_DIRECTIVE
         skills_block = _render_enabled_skills_prompt(cfg.get("enabled_skills") or [])
         if skills_block:
             return f"{base.rstrip()}\n\n{skills_block}"

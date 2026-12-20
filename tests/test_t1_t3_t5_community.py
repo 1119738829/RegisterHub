@@ -19,7 +19,7 @@ Covers:
      `BaseSiteAdapter` and `ProtocolAdapter` skeletons (plus `web.server._parse_har_community`)
    - `tool_probe_url(..., export_har=True)` -> `captures/<id>/network.har` -> `tool_analyze_har`
    - Strict path-traversal / symlink / cross-session rejection
-   - Tool schema count invariant (`len(TOOL_SCHEMAS) == 24`)
+   - Tool schema count invariant (`len(TOOL_SCHEMAS) == 28`)
 """
 
 from __future__ import annotations
@@ -159,6 +159,7 @@ def test_pure_stdlib_ast_gate_and_zero_private_markers() -> None:
     checked_modules = (
         "core/har_recorder.py",
         "core/tool_dag.py",
+        "core/resource_vault.py",
         "core/llm_context.py",
         "core/llm_client.py",
         "core/llm_profiles.py",
@@ -194,8 +195,8 @@ def test_pure_stdlib_ast_gate_and_zero_private_markers() -> None:
         for needle in forbidden:
             assert needle not in text, f"Forbidden private marker {needle!r} leaked into {rel}"
 
-    # Tool count invariant: Community Edition keeps strictly 24 tools
-    assert len(ai_agent.TOOL_SCHEMAS) == 24
+    # Tool count invariant: Community Edition keeps strictly 28 tools (incl. 4 resource vault tools)
+    assert len(ai_agent.TOOL_SCHEMAS) == 28
 
 
 # =========================================================================
