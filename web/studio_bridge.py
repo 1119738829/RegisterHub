@@ -88,9 +88,26 @@ def _get_builtin_proxy_store(srv: Any) -> Any:
 
 
 def _is_loopback_client(handler: Any) -> bool:
+    loopbacks = {"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"}
+    headers = getattr(handler, "headers", None)
+    if headers is not None:
+        for hdr in ("X-Forwarded-For", "X-Real-IP"):
+            raw = headers.get(hdr)
+            if raw:
+                hops = [h.strip().strip('"').strip("'").lower() for h in str(raw).split(",") if h.strip()]
+                if not hops or any(h not in loopbacks for h in hops):
+                    return False
+        fwd = headers.get("Forwarded")
+        if fwd:
+            matches = [
+                m.strip().strip('"').strip("'").strip("[]").lower()
+                for m in re.findall(r"(?:^|[;,\s])for=([^;,\s]+)", str(fwd), re.I)
+            ]
+            if not matches or any(m not in loopbacks for m in matches):
+                return False
     addr = getattr(handler, "client_address", None)
     host = str(addr[0] if isinstance(addr, (tuple, list)) and addr else "").strip().lower()
-    return host in ("127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost")
+    return host in loopbacks
 
 
 def _community_kernel_status(srv: Any, store: Any) -> Dict[str, Any]:
@@ -1415,6 +1432,16 @@ def handle_studio_get(handler: Any, srv: Any, path: str, qs: Dict[str, List[str]
             "presets": list(SERVICE_PRESETS),
             "summary": store.get_summary(),
         })
+        return True
+
+    m_svc_keys_get = re.fullmatch(r"/api/vault/services/([^/]+)/keys", path)
+    if m_svc_keys_get:
+        store = _get_resource_vault_store(srv)
+        try:
+            items = store.list_service_keys(unquote(m_svc_keys_get.group(1)))
+            handler._send_json({"items": items, "summary": store.get_summary()})
+        except KeyError as e:
+            handler._send_json({"ok": False, "detail": _key_err_text(e)}, status=404)
         return True
 
     if path == "/api/vault/links":
@@ -3337,6 +3364,47 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
             handler._send_json({"ok": False, "detail": sanitize_error_text(f"凭据加密失败: {e}", 240)}, status=500)
         return True
 
+    if path == "/api/vault/captcha/batch":
+        from core.secrets import SecretProtectionError, sanitize_error_text
+
+        store = _get_resource_vault_store(srv)
+        try:
+            res = store.batch_import_captcha_providers(
+                str(body.get("text") or ""),
+                provider=str(body.get("provider") or "yescaptcha"),
+                api_base=str(body.get("api_base") or ""),
+                name_prefix=str(body.get("name_prefix") or ""),
+                enabled=_parse_body_bool(body.get("enabled"), True),
+            )
+            res["summary"] = store.get_summary()
+            handler._send_json(res)
+        except ValueError as e:
+            handler._send_json({"ok": False, "detail": str(e)}, status=400)
+        except SecretProtectionError as e:
+            handler._send_json({"ok": False, "detail": sanitize_error_text(f"凭据加密失败: {e}", 240)}, status=500)
+        return True
+
+    if path == "/api/vault/captcha/batch-check":
+        store = _get_resource_vault_store(srv)
+        raw_ids = body.get("ids") if isinstance(body.get("ids"), list) else []
+        ids = [str(x).strip() for x in raw_ids[:1000] if str(x).strip()]
+        res = store.batch_check_captcha_balances(ids or None)
+        res["summary"] = store.get_summary()
+        handler._send_json(res)
+        return True
+
+    if path == "/api/vault/captcha/batch-action":
+        store = _get_resource_vault_store(srv)
+        raw_ids = body.get("ids") if isinstance(body.get("ids"), list) else []
+        ids = [str(x).strip() for x in raw_ids[:1000] if str(x).strip()]
+        try:
+            res = store.batch_action_captcha_providers(ids, str(body.get("action") or ""))
+            res["summary"] = store.get_summary()
+            handler._send_json(res)
+        except ValueError as e:
+            handler._send_json({"ok": False, "detail": str(e)}, status=400)
+        return True
+
     m_cap_def = re.fullmatch(r"/api/vault/captcha/([^/]+)/default", path)
     if m_cap_def:
         store = _get_resource_vault_store(srv)
@@ -3398,6 +3466,7 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
                 auth_type=str(body.get("auth_type") or "bearer"),
                 auth_param=str(body.get("auth_param") or ""),
                 secret=str(body.get("secret") or ""),
+                secrets_text=str(body.get("secrets_text") or ""),
                 extra_headers=body.get("extra_headers") if isinstance(body.get("extra_headers"), dict) else None,
                 tags=body.get("tags"),
                 site_scope=str(body.get("site_scope") or "*"),
@@ -3409,6 +3478,85 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
             handler._send_json({"ok": False, "detail": str(e)}, status=400)
         except SecretProtectionError as e:
             handler._send_json({"ok": False, "detail": sanitize_error_text(f"凭据加密失败: {e}", 240)}, status=500)
+        return True
+
+    if path == "/api/vault/services/batch-action":
+        store = _get_resource_vault_store(srv)
+        raw_ids = body.get("ids") if isinstance(body.get("ids"), list) else []
+        ids = [str(x).strip() for x in raw_ids[:1000] if str(x).strip()]
+        try:
+            res = store.batch_action_services(ids, str(body.get("action") or ""))
+            res["summary"] = store.get_summary()
+            handler._send_json(res)
+        except ValueError as e:
+            handler._send_json({"ok": False, "detail": str(e)}, status=400)
+        return True
+
+    m_svc_k_batch = re.fullmatch(r"/api/vault/services/([^/]+)/keys/batch", path)
+    if m_svc_k_batch:
+        from core.secrets import SecretProtectionError, sanitize_error_text
+
+        store = _get_resource_vault_store(srv)
+        try:
+            res = store.batch_import_service_keys(unquote(m_svc_k_batch.group(1)), str(body.get("text") or ""))
+            res["summary"] = store.get_summary()
+            handler._send_json(res)
+        except KeyError as e:
+            handler._send_json({"ok": False, "detail": _key_err_text(e)}, status=404)
+        except ValueError as e:
+            handler._send_json({"ok": False, "detail": str(e)}, status=400)
+        except SecretProtectionError as e:
+            handler._send_json({"ok": False, "detail": sanitize_error_text(f"凭据加密失败: {e}", 240)}, status=500)
+        return True
+
+    m_svc_k_act = re.fullmatch(r"/api/vault/services/([^/]+)/keys/batch-action", path)
+    if m_svc_k_act:
+        store = _get_resource_vault_store(srv)
+        raw_ids = body.get("key_ids") if isinstance(body.get("key_ids"), list) else []
+        key_ids = [str(x).strip() for x in raw_ids[:1000] if str(x).strip()]
+        try:
+            res = store.batch_action_service_keys(unquote(m_svc_k_act.group(1)), str(body.get("action") or ""), key_ids)
+            res["summary"] = store.get_summary()
+            handler._send_json(res)
+        except KeyError as e:
+            handler._send_json({"ok": False, "detail": _key_err_text(e)}, status=404)
+        except ValueError as e:
+            handler._send_json({"ok": False, "detail": str(e)}, status=400)
+        return True
+
+    m_svc_k_tst = re.fullmatch(r"/api/vault/services/([^/]+)/keys/batch-test", path)
+    if m_svc_k_tst:
+        store = _get_resource_vault_store(srv)
+        raw_ids = body.get("key_ids") if isinstance(body.get("key_ids"), list) else []
+        key_ids = [str(x).strip() for x in raw_ids[:1000] if str(x).strip()]
+        try:
+            res = store.batch_test_service_keys(unquote(m_svc_k_tst.group(1)), key_ids or None)
+            res["summary"] = store.get_summary()
+            handler._send_json(res)
+        except KeyError as e:
+            handler._send_json({"ok": False, "detail": _key_err_text(e)}, status=404)
+        except ValueError as e:
+            handler._send_json({"ok": False, "detail": str(e)}, status=400)
+        return True
+
+    m_svc_k_rev = re.fullmatch(r"/api/vault/services/([^/]+)/keys/([^/]+)/reveal", path)
+    if m_svc_k_rev:
+        from core.secrets import SecretProtectionError, sanitize_error_text
+
+        if not _is_loopback_client(handler):
+            handler._send_json({"ok": False, "detail": "仅允许本机回环请求查看明文密钥"}, status=403)
+            return True
+        if body.get("confirm") is not True:
+            handler._send_json({"ok": False, "detail": "查看明文密钥须显式确认 (confirm=true)"}, status=400)
+            return True
+        store = _get_resource_vault_store(srv)
+        try:
+            secret = store.reveal_service_key(unquote(m_svc_k_rev.group(1)), unquote(m_svc_k_rev.group(2)))
+            handler._send_json({"ok": True, "secret": secret})
+        except KeyError as e:
+            handler._send_json({"ok": False, "detail": _key_err_text(e)}, status=404)
+        except SecretProtectionError as e:
+            handler._send_json({"ok": False, "detail": sanitize_error_text(f"凭据解密失败: {e}", 240)}, status=500)
         return True
 
     m_svc_tst = re.fullmatch(r"/api/vault/services/([^/]+)/test", path)
@@ -3480,6 +3628,18 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
             handler._send_json({"ok": False, "detail": str(e)}, status=400)
         return True
 
+    if path == "/api/vault/links/batch-action":
+        store = _get_resource_vault_store(srv)
+        raw_ids = body.get("ids") if isinstance(body.get("ids"), list) else []
+        ids = [str(x).strip() for x in raw_ids[:1000] if str(x).strip()]
+        try:
+            res = store.batch_action_links(ids, str(body.get("action") or ""))
+            res["summary"] = store.get_summary()
+            handler._send_json(res)
+        except ValueError as e:
+            handler._send_json({"ok": False, "detail": str(e)}, status=400)
+        return True
+
     if path == "/api/vault/links/pick":
         store = _get_resource_vault_store(srv)
         res = store.pick_link(
@@ -3527,6 +3687,38 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
             handler._send_json({"ok": False, "detail": str(e)}, status=400)
         except SecretProtectionError as e:
             handler._send_json({"ok": False, "detail": sanitize_error_text(f"凭据加密失败: {e}", 240)}, status=500)
+        return True
+
+    if path == "/api/vault/items/batch":
+        from core.secrets import SecretProtectionError, sanitize_error_text
+
+        store = _get_resource_vault_store(srv)
+        try:
+            res = store.batch_import_items(
+                str(body.get("text") or ""),
+                kind=str(body.get("kind") or "account"),
+                allow_agent_read=_parse_body_bool(body.get("allow_agent_read"), False),
+                tags=body.get("tags"),
+                site_scope=str(body.get("site_scope") or "*"),
+            )
+            res["summary"] = store.get_summary()
+            handler._send_json(res)
+        except ValueError as e:
+            handler._send_json({"ok": False, "detail": str(e)}, status=400)
+        except SecretProtectionError as e:
+            handler._send_json({"ok": False, "detail": sanitize_error_text(f"凭据加密失败: {e}", 240)}, status=500)
+        return True
+
+    if path == "/api/vault/items/batch-action":
+        store = _get_resource_vault_store(srv)
+        raw_ids = body.get("ids") if isinstance(body.get("ids"), list) else []
+        ids = [str(x).strip() for x in raw_ids[:1000] if str(x).strip()]
+        try:
+            res = store.batch_action_items(ids, str(body.get("action") or ""))
+            res["summary"] = store.get_summary()
+            handler._send_json(res)
+        except ValueError as e:
+            handler._send_json({"ok": False, "detail": str(e)}, status=400)
         return True
 
     m_itm_totp = re.fullmatch(r"/api/vault/items/([^/]+)/totp", path)

@@ -28,6 +28,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -281,20 +282,65 @@ def _validate_secret_value(raw: str, label: str = "密钥") -> str:
     return clean
 
 
+def _secret_fingerprint(raw: str) -> str:
+    clean = (raw or "").strip()
+    if not clean:
+        return ""
+    return hashlib.sha256(clean.encode("utf-8")).hexdigest()[:32]
+
+
+def _parse_key_lines(text: str, *, label_name: str = "密钥") -> tuple[list[tuple[str, str]], int]:
+    """解析批量密钥文本：每行一条，支持 `key`、`key | 备注`、`key----备注`，返回 ([(key, label)], invalid_count)。"""
+    raw_text = text or ""
+    if len(raw_text) > _MAX_BATCH_TEXT_CHARS:
+        raise ValueError(f"批量导入文本超过大小上限 ({_MAX_BATCH_TEXT_CHARS} 字符)")
+    raw_lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    if not raw_lines:
+        raise ValueError(f"导入内容为空，请每行粘贴一条{label_name}")
+    if len(raw_lines) > _MAX_BATCH_LINES:
+        raise ValueError(f"单次最多导入 {_MAX_BATCH_LINES} 条，当前 {len(raw_lines)} 条")
+    out: list[tuple[str, str]] = []
+    invalid = 0
+    for line in raw_lines:
+        lbl = ""
+        val = line
+        if "----" in line:
+            p0, p1 = line.split("----", 1)
+            val, lbl = p0.strip(), p1.strip()[:80]
+        elif "|" in line:
+            p0, p1 = line.split("|", 1)
+            val, lbl = p0.strip(), p1.strip()[:80]
+        if not val or len(val) > _MAX_SECRET_LEN or any(ch in val for ch in ("\r", "\n", "\x00")):
+            invalid += 1
+            continue
+        out.append((val, lbl))
+    return out, invalid
+
+
 def _collect_secret_variants(raw_secret: str, extra_variants: list[str] | None = None) -> list[str]:
     candidates: list[str] = []
-    seeds = [str(raw_secret or "").strip()]
+    raw_seeds = [str(raw_secret or "").strip()]
     if extra_variants:
-        seeds.extend(str(v or "").strip() for v in extra_variants)
-    for sec in seeds:
+        raw_seeds.extend(str(v or "").strip() for v in extra_variants)
+    expanded_seeds: list[str] = []
+    for sec in raw_seeds:
         if not sec or len(sec) < 4:
             continue
-        candidates.append(sec)
+        expanded_seeds.append(sec)
         low = sec.lower()
         if low.startswith(("bearer ", "basic ")):
             bare = sec.split(" ", 1)[1].strip()
             if len(bare) >= 4:
-                candidates.append(bare)
+                expanded_seeds.append(bare)
+                if low.startswith("basic "):
+                    try:
+                        decoded = base64.b64decode(bare).decode("utf-8", errors="ignore").strip()
+                        if len(decoded) >= 4:
+                            expanded_seeds.append(decoded)
+                    except Exception:
+                        pass
+    for sec in expanded_seeds:
+        candidates.append(sec)
         for enc in (urllib.parse.quote(sec, safe=""), urllib.parse.quote_plus(sec)):
             if enc and len(enc) >= 4:
                 candidates.append(enc)
@@ -302,6 +348,16 @@ def _collect_secret_variants(raw_secret: str, extra_variants: list[str] | None =
             j_esc = json.dumps(sec)[1:-1]
             if j_esc and len(j_esc) >= 4:
                 candidates.append(j_esc)
+                php_esc = j_esc.replace("/", r"\/")
+                if php_esc != j_esc:
+                    candidates.append(php_esc)
+                go_esc = (
+                    j_esc.replace("&", r"\u0026")
+                    .replace("<", r"\u003c")
+                    .replace(">", r"\u003e")
+                )
+                if go_esc != j_esc:
+                    candidates.append(go_esc)
         except Exception:
             pass
     unique: list[str] = []
@@ -320,6 +376,23 @@ def _redact_secret_text(text: str, raw_secret: str, *, extra_variants: list[str]
         if variant in out:
             out = out.replace(variant, "***")
     return out
+
+
+def _redact_json_obj(obj: Any, variants: list[str]) -> Any:
+    r"""递归对 json.loads 解码后的字符串字段做二次脱敏（防 \/ 或 \u0026 等转义绕过）。"""
+    if not variants:
+        return obj
+    if isinstance(obj, str):
+        out = obj
+        for v in variants:
+            if v in out:
+                out = out.replace(v, "***")
+        return out
+    if isinstance(obj, list):
+        return [_redact_json_obj(x, variants) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _redact_json_obj(v, variants) for k, v in obj.items()}
+    return obj
 
 
 def _strip_raw_secret(text: str, raw_secret: str, *, extra_variants: list[str] | None = None) -> str:
@@ -501,6 +574,7 @@ class ResourceVaultStore:
                     api_base TEXT NOT NULL DEFAULT '',
                     api_key_enc TEXT NOT NULL DEFAULT '',
                     api_key_hint TEXT NOT NULL DEFAULT '',
+                    key_fp TEXT NOT NULL DEFAULT '',
                     enabled INTEGER NOT NULL DEFAULT 1,
                     is_default INTEGER NOT NULL DEFAULT 0,
                     balance REAL,
@@ -531,6 +605,24 @@ class ResourceVaultStore:
                     last_used_at INTEGER NOT NULL DEFAULT 0,
                     created_at INTEGER NOT NULL DEFAULT 0,
                     updated_at INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS service_keys (
+                    id TEXT PRIMARY KEY,
+                    service_id TEXT NOT NULL REFERENCES external_services(id) ON DELETE CASCADE,
+                    key_enc TEXT NOT NULL,
+                    key_hint TEXT NOT NULL DEFAULT '',
+                    key_fp TEXT NOT NULL DEFAULT '',
+                    label TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'active',
+                    cooldown_until INTEGER NOT NULL DEFAULT 0,
+                    use_count INTEGER NOT NULL DEFAULT 0,
+                    fail_count INTEGER NOT NULL DEFAULT 0,
+                    last_used_at INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(service_id, key_fp)
                 );
 
                 CREATE TABLE IF NOT EXISTS link_pools (
@@ -573,18 +665,60 @@ class ResourceVaultStore:
 
                 CREATE INDEX IF NOT EXISTS idx_links_cat_status ON link_pools(category, status);
                 CREATE INDEX IF NOT EXISTS idx_services_cat ON external_services(category, enabled);
+                CREATE INDEX IF NOT EXISTS idx_service_keys_svc_st ON service_keys(service_id, status);
                 CREATE INDEX IF NOT EXISTS idx_items_kind ON reusable_items(kind, enabled);
                 """
             )
+            # 兼容既有旧库：补齐 captcha_providers.key_fp 列并回填单 Key 服务到 service_keys 池
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(captcha_providers)").fetchall()}
+            if "key_fp" not in cols:
+                try:
+                    conn.execute("ALTER TABLE captcha_providers ADD COLUMN key_fp TEXT NOT NULL DEFAULT ''")
+                except sqlite3.OperationalError:
+                    pass
+            legacy_svcs = conn.execute(
+                """
+                SELECT s.id, s.secret_enc, s.secret_hint, s.created_at, s.updated_at
+                FROM external_services s
+                WHERE s.secret_enc != ''
+                  AND NOT EXISTS (SELECT 1 FROM service_keys k WHERE k.service_id = s.id)
+                """
+            ).fetchall()
+            for r in legacy_svcs:
+                fp = ""
+                try:
+                    fp = _secret_fingerprint(unprotect_secret(str(r["secret_enc"])))
+                except Exception:
+                    fp = _secret_fingerprint(str(r["secret_enc"]))
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO service_keys (
+                        id, service_id, key_enc, key_hint, key_fp, label,
+                        status, cooldown_until, use_count, fail_count, last_used_at,
+                        last_error, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, '', 'active', 0, 0, 0, 0, '', ?, ?)
+                    """,
+                    (
+                        f"sky_{secrets.token_hex(5)}",
+                        str(r["id"]),
+                        str(r["secret_enc"]),
+                        str(r["secret_hint"] or ""),
+                        fp or f"legacy_{r['id']}",
+                        int(r["created_at"] or _now_ts()),
+                        int(r["updated_at"] or _now_ts()),
+                    ),
+                )
 
     # ------------------------------------------------------------------
     # 0. 总览统计与统一元数据
     # ------------------------------------------------------------------
 
     def get_summary(self) -> dict[str, Any]:
+        now = _now_ts()
         with self._lock, self._conn() as conn:
             cap_rows = conn.execute("SELECT enabled, is_default, balance, provider FROM captcha_providers").fetchall()
             svc_rows = conn.execute("SELECT category, enabled FROM external_services").fetchall()
+            skey_rows = conn.execute("SELECT status, cooldown_until FROM service_keys").fetchall()
             lnk_rows = conn.execute("SELECT category, status FROM link_pools").fetchall()
             itm_rows = conn.execute("SELECT kind, enabled FROM reusable_items").fetchall()
 
@@ -604,6 +738,13 @@ class ResourceVaultStore:
             if int(r["enabled"] or 0):
                 svc_enabled += 1
 
+        skey_active = sum(
+            1
+            for r in skey_rows
+            if str(r["status"]) == "active"
+            or (str(r["status"]) == "cooldown" and int(r["cooldown_until"] or 0) <= now)
+        )
+
         items_by_kind: dict[str, int] = {k: 0 for k in ITEM_KINDS}
         items_enabled = 0
         for r in itm_rows:
@@ -620,6 +761,8 @@ class ResourceVaultStore:
             "services_total": len(svc_rows),
             "services_enabled": svc_enabled,
             "services_by_category": svc_by_cat,
+            "service_keys_total": len(skey_rows),
+            "service_keys_active": skey_active,
             "links_total": len(lnk_rows),
             "links_active": links_active,
             "links_by_category": links_by_cat,
@@ -652,6 +795,19 @@ class ResourceVaultStore:
             "created_at": int(row["created_at"] or 0),
             "updated_at": int(row["updated_at"] or 0),
         }
+
+    @staticmethod
+    def _ensure_single_enabled_default_captcha(conn: sqlite3.Connection) -> None:
+        conn.execute("UPDATE captcha_providers SET is_default = 0 WHERE enabled = 0 AND is_default != 0")
+        has_def = conn.execute(
+            "SELECT 1 FROM captcha_providers WHERE is_default = 1 AND enabled = 1 LIMIT 1"
+        ).fetchone()
+        if not has_def:
+            first = conn.execute(
+                "SELECT id FROM captcha_providers WHERE enabled = 1 ORDER BY COALESCE(balance, 0) DESC, updated_at DESC LIMIT 1"
+            ).fetchone()
+            if first:
+                conn.execute("UPDATE captcha_providers SET is_default = 1 WHERE id = ?", (first["id"],))
 
     def list_captcha_providers(self) -> list[dict[str, Any]]:
         with self._lock, self._conn() as conn:
@@ -696,17 +852,20 @@ class ResourceVaultStore:
                 new_id = f"cap_{secrets.token_hex(5)}"
                 key_enc = protect_secret(clean_key)
                 key_hint = mask_secret(clean_key)
-                cnt = conn.execute("SELECT COUNT(*) FROM captcha_providers").fetchone()[0]
-                eff_default = 1 if (is_default or cnt == 0) else 0
+                key_fp = _secret_fingerprint(clean_key)
+                has_enabled_def = bool(
+                    conn.execute("SELECT 1 FROM captcha_providers WHERE is_default = 1 AND enabled = 1 LIMIT 1").fetchone()
+                )
+                eff_default = 1 if (enabled and (is_default or not has_enabled_def)) else 0
                 if eff_default:
                     conn.execute("UPDATE captcha_providers SET is_default = 0")
                 conn.execute(
                     """
                     INSERT INTO captcha_providers (
-                        id, provider, name, api_base, api_key_enc, api_key_hint,
+                        id, provider, name, api_base, api_key_enc, api_key_hint, key_fp,
                         enabled, is_default, balance, currency, last_checked_at,
                         last_error, note, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0, '', ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0, '', ?, ?, ?)
                     """,
                     (
                         new_id,
@@ -715,6 +874,7 @@ class ResourceVaultStore:
                         eff_base,
                         key_enc,
                         key_hint,
+                        key_fp,
                         1 if enabled else 0,
                         eff_default,
                         preset["currency"],
@@ -723,22 +883,25 @@ class ResourceVaultStore:
                         now,
                     ),
                 )
+                self._ensure_single_enabled_default_captcha(conn)
                 row = conn.execute("SELECT * FROM captcha_providers WHERE id = ?", (new_id,)).fetchone()
             else:
                 eid = str(existing["id"])
                 if clean_key and clean_key != "***" and clean_key != str(existing["api_key_hint"] or ""):
                     key_enc = protect_secret(clean_key)
                     key_hint = mask_secret(clean_key)
+                    key_fp = _secret_fingerprint(clean_key)
                 else:
                     key_enc = str(existing["api_key_enc"] or "")
                     key_hint = str(existing["api_key_hint"] or "")
-                eff_default = 1 if is_default else int(existing["is_default"] or 0)
+                    key_fp = str(existing["key_fp"] or "")
+                eff_default = 1 if (enabled and (is_default or int(existing["is_default"] or 0))) else 0
                 if eff_default:
                     conn.execute("UPDATE captcha_providers SET is_default = 0 WHERE id != ?", (eid,))
                 conn.execute(
                     """
                     UPDATE captcha_providers
-                    SET provider = ?, name = ?, api_base = ?, api_key_enc = ?, api_key_hint = ?,
+                    SET provider = ?, name = ?, api_base = ?, api_key_enc = ?, api_key_hint = ?, key_fp = ?,
                         enabled = ?, is_default = ?, currency = ?, note = ?, updated_at = ?
                     WHERE id = ?
                     """,
@@ -748,6 +911,7 @@ class ResourceVaultStore:
                         eff_base,
                         key_enc,
                         key_hint,
+                        key_fp,
                         1 if enabled else 0,
                         eff_default,
                         preset["currency"] or str(existing["currency"] or ""),
@@ -756,6 +920,7 @@ class ResourceVaultStore:
                         eid,
                     ),
                 )
+                self._ensure_single_enabled_default_captcha(conn)
                 row = conn.execute("SELECT * FROM captcha_providers WHERE id = ?", (eid,)).fetchone()
         return self._serialize_captcha_row(row)
 
@@ -779,13 +944,7 @@ class ResourceVaultStore:
             cur = conn.execute("DELETE FROM captcha_providers WHERE id = ?", (eid,))
             if cur.rowcount <= 0:
                 return False
-            has_def = conn.execute("SELECT 1 FROM captcha_providers WHERE is_default = 1 LIMIT 1").fetchone()
-            if not has_def:
-                first = conn.execute(
-                    "SELECT id FROM captcha_providers WHERE enabled = 1 ORDER BY updated_at DESC LIMIT 1"
-                ).fetchone()
-                if first:
-                    conn.execute("UPDATE captcha_providers SET is_default = 1 WHERE id = ?", (first["id"],))
+            self._ensure_single_enabled_default_captcha(conn)
         return True
 
     def reveal_captcha_provider_key(self, entry_id: str) -> str:
@@ -879,7 +1038,8 @@ class ResourceVaultStore:
                 err_body = exc.read(1024).decode("utf-8", errors="replace")
             except Exception:
                 pass
-            err_msg = _strip_raw_secret(f"HTTP {exc.code} {err_body[:160]}", api_key)
+            safe_body = _redact_secret_text(err_body, api_key)
+            err_msg = _strip_raw_secret(f"HTTP {exc.code} {safe_body[:160]}", api_key)
         except Exception as exc:
             err_msg = _strip_raw_secret(f"{type(exc).__name__}: {exc}", api_key)
 
@@ -906,13 +1066,183 @@ class ResourceVaultStore:
             "entry": self._serialize_captcha_row(updated),
         }
 
+    def batch_import_captcha_providers(
+        self,
+        text: str,
+        *,
+        provider: str = "yescaptcha",
+        api_base: str = "",
+        name_prefix: str = "",
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        """批量导入多个验证服务 Key（每行一条，支持 key | 备注 / key----备注，按 SHA-256 指纹自动去重）。"""
+        prov = (provider or "yescaptcha").strip().lower()
+        if prov not in CAPTCHA_PROVIDER_PRESETS:
+            raise ValueError(f"不支持的验证服务类型: {provider!r}")
+        preset = CAPTCHA_PROVIDER_PRESETS[prov]
+        eff_base = _validate_https_api_base(api_base or preset["default_base"], allow_empty=(prov == "custom"))
+        if not eff_base and prov == "custom":
+            raise ValueError("自定义验证服务必须填写 HTTPS 接口地址")
+        prefix = (name_prefix or "").strip()[:50] or preset["label"]
+        pairs, invalid = _parse_key_lines(text, label_name="验证服务 API Key")
+        now = _now_ts()
+        added = 0
+        skipped = 0
+
+        with self._lock, self._conn(write=True) as conn:
+            existing_rows = conn.execute(
+                "SELECT id, key_fp, api_key_enc FROM captcha_providers WHERE provider = ?",
+                (prov,),
+            ).fetchall()
+            seen_fps: set[str] = set()
+            for r in existing_rows:
+                fp = str(r["key_fp"] or "")
+                if not fp and r["api_key_enc"]:
+                    try:
+                        fp = _secret_fingerprint(unprotect_secret(str(r["api_key_enc"])))
+                        conn.execute("UPDATE captcha_providers SET key_fp = ? WHERE id = ?", (fp, str(r["id"])))
+                    except Exception:
+                        pass
+                if fp:
+                    seen_fps.add(fp)
+
+            has_default = bool(
+                conn.execute("SELECT 1 FROM captcha_providers WHERE is_default = 1 AND enabled = 1 LIMIT 1").fetchone()
+            )
+            base_seq = len(existing_rows)
+
+            for raw_key, lbl in pairs:
+                fp = _secret_fingerprint(raw_key)
+                if fp in seen_fps:
+                    skipped += 1
+                    continue
+                seen_fps.add(fp)
+                base_seq += 1
+                new_id = f"cap_{secrets.token_hex(5)}"
+                disp_name = lbl[:80] if lbl else f"{prefix} #{base_seq}"
+                is_def = 1 if (not has_default and enabled) else 0
+                if is_def:
+                    has_default = True
+                conn.execute(
+                    """
+                    INSERT INTO captcha_providers (
+                        id, provider, name, api_base, api_key_enc, api_key_hint, key_fp,
+                        enabled, is_default, balance, currency, last_checked_at,
+                        last_error, note, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0, '', ?, ?, ?)
+                    """,
+                    (
+                        new_id,
+                        prov,
+                        disp_name,
+                        eff_base,
+                        protect_secret(raw_key),
+                        mask_secret(raw_key),
+                        fp,
+                        1 if enabled else 0,
+                        is_def,
+                        preset["currency"],
+                        lbl if lbl else "",
+                        now,
+                        now,
+                    ),
+                )
+                added += 1
+            total = conn.execute("SELECT COUNT(*) FROM captcha_providers").fetchone()[0]
+        return {"ok": True, "added": added, "skipped": skipped, "invalid": invalid, "total": total}
+
+    def batch_check_captcha_balances(self, ids: list[str] | None = None, *, max_workers: int = 4) -> dict[str, Any]:
+        """并发（限 4 线程）批量检测指定或全部已启用验证服务的余额与连通性。"""
+        all_items = self.list_captcha_providers()
+        if ids:
+            id_set = {str(x).strip() for x in list(ids)[:1000] if str(x).strip()}
+            targets = [c["id"] for c in all_items if c["id"] in id_set]
+        else:
+            targets = [c["id"] for c in all_items if c["enabled"]]
+        targets = targets[:50]
+        if not targets:
+            return {"ok": True, "checked": 0, "succeeded": 0, "failed": 0, "results": []}
+
+        def _probe(eid: str) -> dict[str, Any]:
+            try:
+                r = self.check_captcha_balance(eid, timeout=12.0)
+                return {
+                    "id": eid,
+                    "ok": bool(r.get("ok")),
+                    "balance": r.get("balance"),
+                    "currency": r.get("currency", ""),
+                    "latency_ms": r.get("latency_ms", 0.0),
+                    "error": r.get("error", ""),
+                }
+            except Exception as exc:
+                return {"id": eid, "ok": False, "balance": None, "currency": "", "latency_ms": 0.0, "error": sanitize_error_text(str(exc), 200)}
+
+        workers = max(1, min(4, int(max_workers or 4), len(targets)))
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            results = list(ex.map(_probe, targets))
+        succ = sum(1 for r in results if r["ok"])
+        return {
+            "ok": True,
+            "checked": len(results),
+            "succeeded": succ,
+            "failed": len(results) - succ,
+            "results": results,
+        }
+
+    def batch_action_captcha_providers(self, ids: list[str], action: str) -> dict[str, Any]:
+        act = (action or "").strip().lower()
+        if act not in ("enable", "disable", "delete", "prune_zero"):
+            raise ValueError(f"不支持的验证服务批量操作: {action!r}")
+        clean_ids = [str(x).strip() for x in list(ids or [])[:500] if str(x).strip()]
+        now = _now_ts()
+        with self._lock, self._conn(write=True) as conn:
+            if act == "prune_zero":
+                if clean_ids:
+                    ph = ",".join("?" for _ in clean_ids)
+                    cur = conn.execute(
+                        f"DELETE FROM captcha_providers WHERE id IN ({ph}) AND ((balance IS NOT NULL AND balance <= 0) OR last_error != '')",
+                        clean_ids,
+                    )
+                else:
+                    cur = conn.execute(
+                        "DELETE FROM captcha_providers WHERE (balance IS NOT NULL AND balance <= 0) OR last_error != ''"
+                    )
+            else:
+                if not clean_ids:
+                    return {"ok": True, "affected": 0, "action": act}
+                ph = ",".join("?" for _ in clean_ids)
+                if act == "enable":
+                    cur = conn.execute(f"UPDATE captcha_providers SET enabled = 1, updated_at = ? WHERE id IN ({ph})", [now, *clean_ids])
+                elif act == "disable":
+                    cur = conn.execute(f"UPDATE captcha_providers SET enabled = 0, updated_at = ? WHERE id IN ({ph})", [now, *clean_ids])
+                else:
+                    cur = conn.execute(f"DELETE FROM captcha_providers WHERE id IN ({ph})", clean_ids)
+
+            # 确保存在有效默认项
+            has_def = conn.execute("SELECT 1 FROM captcha_providers WHERE is_default = 1 AND enabled = 1 LIMIT 1").fetchone()
+            if not has_def:
+                conn.execute("UPDATE captcha_providers SET is_default = 0")
+                first = conn.execute(
+                    "SELECT id FROM captcha_providers WHERE enabled = 1 ORDER BY COALESCE(balance, 0) DESC, updated_at DESC LIMIT 1"
+                ).fetchone()
+                if first:
+                    conn.execute("UPDATE captcha_providers SET is_default = 1 WHERE id = ?", (first["id"],))
+            affected = int(cur.rowcount or 0)
+        return {"ok": True, "affected": affected, "action": act}
+
     # ------------------------------------------------------------------
-    # 2. 外部接口 / 爬虫 API 与凭据库 (external_services)
+    # 2. 外部接口 / 爬虫 API 与多 Key 轮换池 (external_services + service_keys)
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _serialize_service_row(row: sqlite3.Row) -> dict[str, Any]:
+    def _serialize_service_row(row: sqlite3.Row, key_stats: dict[str, int] | None = None) -> dict[str, Any]:
         slug = str(row["slug"])
+        ks = key_stats or {}
+        k_total = int(ks.get("total", 0))
+        k_active = int(ks.get("active", 0))
+        k_cooldown = int(ks.get("cooldown", 0))
+        k_exhausted = int(ks.get("exhausted", 0))
+        has_sec = bool(k_total > 0 or row["secret_enc"])
         return {
             "id": str(row["id"]),
             "slug": slug,
@@ -922,8 +1252,12 @@ class ResourceVaultStore:
             "base_url": str(row["base_url"] or ""),
             "auth_type": str(row["auth_type"] or "bearer"),
             "auth_param": str(row["auth_param"] or "Authorization"),
-            "has_secret": bool(row["secret_enc"]),
+            "has_secret": has_sec,
             "secret_hint": str(row["secret_hint"] or ""),
+            "key_count": k_total if k_total > 0 else (1 if row["secret_enc"] else 0),
+            "active_key_count": k_active if k_total > 0 else (1 if row["secret_enc"] else 0),
+            "cooldown_key_count": k_cooldown,
+            "exhausted_key_count": k_exhausted,
             "extra_headers": _safe_json_loads_dict(row["extra_headers_json"]),
             "tags": _safe_json_loads_list(row["tags_json"]),
             "site_scope": str(row["site_scope"] or "*"),
@@ -934,6 +1268,71 @@ class ResourceVaultStore:
             "created_at": int(row["created_at"] or 0),
             "updated_at": int(row["updated_at"] or 0),
         }
+
+    @staticmethod
+    def _serialize_service_key_row(row: sqlite3.Row, now: int | None = None) -> dict[str, Any]:
+        ts_now = now if now is not None else _now_ts()
+        st = str(row["status"] or "active")
+        cd = int(row["cooldown_until"] or 0)
+        eff_st = "active" if (st == "cooldown" and cd <= ts_now) else st
+        return {
+            "id": str(row["id"]),
+            "service_id": str(row["service_id"]),
+            "key_hint": str(row["key_hint"] or ""),
+            "label": str(row["label"] or ""),
+            "status": eff_st,
+            "cooldown_remaining": max(0, cd - ts_now) if eff_st == "cooldown" else 0,
+            "use_count": int(row["use_count"] or 0),
+            "fail_count": int(row["fail_count"] or 0),
+            "last_used_at": int(row["last_used_at"] or 0),
+            "last_error": str(row["last_error"] or ""),
+            "created_at": int(row["created_at"] or 0),
+            "updated_at": int(row["updated_at"] or 0),
+        }
+
+    def _service_key_stats_map(self, conn: sqlite3.Connection) -> dict[str, dict[str, int]]:
+        now = _now_ts()
+        rows = conn.execute("SELECT service_id, status, cooldown_until FROM service_keys").fetchall()
+        stats: dict[str, dict[str, int]] = {}
+        for r in rows:
+            sid = str(r["service_id"])
+            bucket = stats.setdefault(sid, {"total": 0, "active": 0, "cooldown": 0, "exhausted": 0})
+            bucket["total"] += 1
+            st = str(r["status"] or "active")
+            cd = int(r["cooldown_until"] or 0)
+            if st == "active" or (st == "cooldown" and cd <= now):
+                bucket["active"] += 1
+            elif st == "cooldown":
+                bucket["cooldown"] += 1
+            elif st in ("exhausted", "dead"):
+                bucket["exhausted"] += 1
+        return stats
+
+    def _sync_service_primary_secret(self, conn: sqlite3.Connection, service_id: str) -> None:
+        now = _now_ts()
+        first = conn.execute(
+            """
+            SELECT key_enc, key_hint FROM service_keys
+            WHERE service_id = ? AND status != 'disabled'
+            ORDER BY CASE
+                WHEN status = 'active' OR (status = 'cooldown' AND cooldown_until <= ?) THEN 0
+                WHEN status = 'cooldown' THEN 1
+                ELSE 2
+            END, fail_count ASC, created_at ASC
+            LIMIT 1
+            """,
+            (service_id, now),
+        ).fetchone()
+        if first:
+            conn.execute(
+                "UPDATE external_services SET secret_enc = ?, secret_hint = ? WHERE id = ?",
+                (str(first["key_enc"]), str(first["key_hint"] or ""), service_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE external_services SET secret_enc = '', secret_hint = '' WHERE id = ?",
+                (service_id,),
+            )
 
     def list_services(
         self,
@@ -956,7 +1355,8 @@ class ResourceVaultStore:
                 f"SELECT * FROM external_services {where} ORDER BY enabled DESC, use_count DESC, updated_at DESC",
                 params,
             ).fetchall()
-        items = [self._serialize_service_row(r) for r in rows]
+            ks_map = self._service_key_stats_map(conn)
+        items = [self._serialize_service_row(r, ks_map.get(str(r["id"]))) for r in rows]
         q = (query or "").strip().lower()
         if q:
             items = [
@@ -980,6 +1380,7 @@ class ResourceVaultStore:
         auth_type: str = "bearer",
         auth_param: str = "",
         secret: str = "",
+        secrets_text: str = "",
         extra_headers: dict[str, Any] | None = None,
         tags: Any = None,
         site_scope: str = "*",
@@ -1032,7 +1433,16 @@ class ResourceVaultStore:
 
         clean_tags = _normalize_tags(tags)
         eff_scope = _normalize_site_scope(site_scope)
-        clean_secret = _validate_secret_value(secret, "外部接口密钥")
+        raw_batch_text = (secrets_text or "").strip()
+        raw_secret_str = (secret or "").strip()
+        multi_key_pairs: list[tuple[str, str]] = []
+        clean_secret = ""
+        if raw_batch_text:
+            multi_key_pairs, _ = _parse_key_lines(raw_batch_text, label_name="外部接口 Key")
+        elif "\n" in raw_secret_str or "\r" in raw_secret_str:
+            multi_key_pairs, _ = _parse_key_lines(raw_secret_str, label_name="外部接口 Key")
+        elif raw_secret_str:
+            clean_secret = _validate_secret_value(raw_secret_str, "外部接口密钥")
         clean_note = (note or "").strip()[:500]
         now = _now_ts()
 
@@ -1044,7 +1454,6 @@ class ResourceVaultStore:
             )
             desired_slug = _normalize_slug(slug or (str(existing["slug"]) if existing else clean_name), "svc")
 
-            # 自动确保 slug 唯一
             cand_slug = desired_slug
             suffix = 2
             while True:
@@ -1057,9 +1466,10 @@ class ResourceVaultStore:
                 suffix += 1
 
             if existing is None:
-                new_id = f"svc_{secrets.token_hex(5)}"
-                sec_enc = protect_secret(clean_secret) if clean_secret else ""
-                sec_hint = mask_secret(clean_secret) if clean_secret else ""
+                eid = f"svc_{secrets.token_hex(5)}"
+                first_key = multi_key_pairs[0][0] if multi_key_pairs else clean_secret
+                sec_enc = protect_secret(first_key) if first_key else ""
+                sec_hint = mask_secret(first_key) if first_key else ""
                 conn.execute(
                     """
                     INSERT INTO external_services (
@@ -1069,7 +1479,7 @@ class ResourceVaultStore:
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
                     """,
                     (
-                        new_id,
+                        eid,
                         cand_slug,
                         clean_name,
                         cat,
@@ -1087,7 +1497,6 @@ class ResourceVaultStore:
                         now,
                     ),
                 )
-                row = conn.execute("SELECT * FROM external_services WHERE id = ?", (new_id,)).fetchone()
             else:
                 eid = str(existing["id"])
                 if clean_secret and clean_secret != "***" and clean_secret != str(existing["secret_hint"] or ""):
@@ -1122,8 +1531,199 @@ class ResourceVaultStore:
                         eid,
                     ),
                 )
-                row = conn.execute("SELECT * FROM external_services WHERE id = ?", (eid,)).fetchone()
-        return self._serialize_service_row(row)
+
+            # 同步写入多 Key 池（支持单把或批量粘贴追加去重）
+            to_insert: list[tuple[str, str]] = []
+            if multi_key_pairs:
+                to_insert = multi_key_pairs
+            elif clean_secret and clean_secret != "***" and (not existing or clean_secret != str(existing["secret_hint"] or "")):
+                to_insert = [(clean_secret, "")]
+            for k_plain, k_lbl in to_insert:
+                fp = _secret_fingerprint(k_plain)
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO service_keys (
+                        id, service_id, key_enc, key_hint, key_fp, label,
+                        status, cooldown_until, use_count, fail_count, last_used_at,
+                        last_error, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'active', 0, 0, 0, 0, '', ?, ?)
+                    """,
+                    (
+                        f"sky_{secrets.token_hex(5)}",
+                        eid,
+                        protect_secret(k_plain),
+                        mask_secret(k_plain),
+                        fp,
+                        k_lbl[:80],
+                        now,
+                        now,
+                    ),
+                )
+            if to_insert:
+                self._sync_service_primary_secret(conn, eid)
+
+            row = conn.execute("SELECT * FROM external_services WHERE id = ?", (eid,)).fetchone()
+            ks_map = self._service_key_stats_map(conn)
+        return self._serialize_service_row(row, ks_map.get(eid))
+
+    def list_service_keys(self, service_ref: str) -> list[dict[str, Any]]:
+        svc = self._resolve_service_row(service_ref)
+        now = _now_ts()
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM service_keys
+                WHERE service_id = ?
+                ORDER BY CASE
+                    WHEN status = 'active' OR (status = 'cooldown' AND cooldown_until <= ?) THEN 0
+                    WHEN status = 'cooldown' THEN 1
+                    WHEN status = 'exhausted' THEN 2
+                    WHEN status = 'dead' THEN 3
+                    ELSE 4
+                END, fail_count ASC, use_count ASC, created_at DESC
+                """,
+                (str(svc["id"]), now),
+            ).fetchall()
+        return [self._serialize_service_key_row(r, now=now) for r in rows]
+
+    def batch_import_service_keys(self, service_ref: str, text: str) -> dict[str, Any]:
+        svc = self._resolve_service_row(service_ref)
+        sid = str(svc["id"])
+        pairs, invalid = _parse_key_lines(text, label_name="外部接口 Key")
+        now = _now_ts()
+        added = 0
+        skipped = 0
+        with self._lock, self._conn(write=True) as conn:
+            if not conn.execute("SELECT 1 FROM external_services WHERE id = ?", (sid,)).fetchone():
+                raise KeyError(f"素材库中未找到外部接口: {sid}")
+            for k_plain, k_lbl in pairs:
+                fp = _secret_fingerprint(k_plain)
+                exists = conn.execute(
+                    "SELECT 1 FROM service_keys WHERE service_id = ? AND key_fp = ?",
+                    (sid, fp),
+                ).fetchone()
+                if exists:
+                    skipped += 1
+                    continue
+                try:
+                    conn.execute(
+                        """
+                        INSERT INTO service_keys (
+                            id, service_id, key_enc, key_hint, key_fp, label,
+                            status, cooldown_until, use_count, fail_count, last_used_at,
+                            last_error, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, 'active', 0, 0, 0, 0, '', ?, ?)
+                        """,
+                        (
+                            f"sky_{secrets.token_hex(5)}",
+                            sid,
+                            protect_secret(k_plain),
+                            mask_secret(k_plain),
+                            fp,
+                            k_lbl[:80],
+                            now,
+                            now,
+                        ),
+                    )
+                except sqlite3.IntegrityError as exc:
+                    raise KeyError(f"外部接口已被并发删除: {sid}") from exc
+                added += 1
+            self._sync_service_primary_secret(conn, sid)
+            total = conn.execute("SELECT COUNT(*) FROM service_keys WHERE service_id = ?", (sid,)).fetchone()[0]
+        return {"ok": True, "service_id": sid, "added": added, "skipped": skipped, "invalid": invalid, "total": total}
+
+    def reveal_service_key(self, service_ref: str, key_id: str) -> str:
+        svc = self._resolve_service_row(service_ref)
+        kid = (key_id or "").strip()
+        with self._lock, self._conn() as conn:
+            row = conn.execute(
+                "SELECT key_enc FROM service_keys WHERE service_id = ? AND id = ?",
+                (str(svc["id"]), kid),
+            ).fetchone()
+        if not row:
+            raise KeyError(f"未找到 Key 条目: {kid}")
+        return unprotect_secret(str(row["key_enc"]))
+
+    def batch_action_service_keys(
+        self,
+        service_ref: str,
+        action: str,
+        key_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        svc = self._resolve_service_row(service_ref)
+        sid = str(svc["id"])
+        act = (action or "").strip().lower()
+        if act not in ("enable", "disable", "reset_status", "prune_dead", "delete"):
+            raise ValueError(f"不支持的 Key 池批量操作: {action!r}")
+        clean_ids = [str(x).strip() for x in list(key_ids or [])[:1000] if str(x).strip()]
+        now = _now_ts()
+
+        with self._lock, self._conn(write=True) as conn:
+            if act == "prune_dead":
+                if clean_ids:
+                    ph = ",".join("?" for _ in clean_ids)
+                    cur = conn.execute(
+                        f"DELETE FROM service_keys WHERE service_id = ? AND id IN ({ph}) AND status IN ('dead', 'exhausted')",
+                        [sid, *clean_ids],
+                    )
+                else:
+                    cur = conn.execute(
+                        "DELETE FROM service_keys WHERE service_id = ? AND status IN ('dead', 'exhausted')",
+                        (sid,),
+                    )
+            elif act == "reset_status":
+                if clean_ids:
+                    ph = ",".join("?" for _ in clean_ids)
+                    cur = conn.execute(
+                        f"UPDATE service_keys SET status = 'active', cooldown_until = 0, fail_count = 0, last_error = '', updated_at = ? WHERE service_id = ? AND id IN ({ph})",
+                        [now, sid, *clean_ids],
+                    )
+                else:
+                    cur = conn.execute(
+                        "UPDATE service_keys SET status = 'active', cooldown_until = 0, fail_count = 0, last_error = '', updated_at = ? WHERE service_id = ? AND status != 'disabled'",
+                        (now, sid),
+                    )
+            else:
+                if not clean_ids:
+                    return {"ok": True, "affected": 0, "action": act}
+                ph = ",".join("?" for _ in clean_ids)
+                if act == "enable":
+                    cur = conn.execute(
+                        f"UPDATE service_keys SET status = 'active', cooldown_until = 0, updated_at = ? WHERE service_id = ? AND id IN ({ph})",
+                        [now, sid, *clean_ids],
+                    )
+                elif act == "disable":
+                    cur = conn.execute(
+                        f"UPDATE service_keys SET status = 'disabled', updated_at = ? WHERE service_id = ? AND id IN ({ph})",
+                        [now, sid, *clean_ids],
+                    )
+                else:
+                    cur = conn.execute(
+                        f"DELETE FROM service_keys WHERE service_id = ? AND id IN ({ph})",
+                        [sid, *clean_ids],
+                    )
+            self._sync_service_primary_secret(conn, sid)
+            affected = int(cur.rowcount or 0)
+        return {"ok": True, "affected": affected, "action": act}
+
+    def batch_action_services(self, ids: list[str], action: str) -> dict[str, Any]:
+        act = (action or "").strip().lower()
+        if act not in ("enable", "disable", "delete"):
+            raise ValueError(f"不支持的外部接口批量操作: {action!r}")
+        clean_ids = [str(x).strip() for x in list(ids or [])[:500] if str(x).strip()]
+        if not clean_ids:
+            return {"ok": True, "affected": 0, "action": act}
+        now = _now_ts()
+        ph = ",".join("?" for _ in clean_ids)
+        with self._lock, self._conn(write=True) as conn:
+            if act == "enable":
+                cur = conn.execute(f"UPDATE external_services SET enabled = 1, updated_at = ? WHERE id IN ({ph})", [now, *clean_ids])
+            elif act == "disable":
+                cur = conn.execute(f"UPDATE external_services SET enabled = 0, updated_at = ? WHERE id IN ({ph})", [now, *clean_ids])
+            else:
+                cur = conn.execute(f"DELETE FROM external_services WHERE id IN ({ph})", clean_ids)
+            affected = int(cur.rowcount or 0)
+        return {"ok": True, "affected": affected, "action": act}
 
     def delete_service(self, entry_id: str) -> bool:
         eid = (entry_id or "").strip()
@@ -1166,10 +1766,12 @@ class ResourceVaultStore:
         timeout: float = 25.0,
         max_bytes: int = _MAX_HTTP_RESPONSE_BYTES,
         record_usage: bool = True,
+        forced_key_id: str = "",
+        max_attempts: int = 3,
     ) -> dict[str, Any]:
-        """受控同源外部 API 调用：密钥仅在本地执行层注入，严禁跨域名携带或回显明文。"""
+        """受控同源外部 API 调用：支持多 Key 池自动轮换与 429/402/401 故障转移，密钥仅在本地执行层注入并全程脱敏。"""
         row = self._resolve_service_row(service_ref)
-        if not int(row["enabled"] or 0):
+        if record_usage and not int(row["enabled"] or 0):
             raise ValueError(f"外部接口 {row['slug']} 当前已停用")
 
         base_url = str(row["base_url"] or "").strip().rstrip("/")
@@ -1180,7 +1782,7 @@ class ResourceVaultStore:
         if meth not in _ALLOWED_HTTP_METHODS:
             raise ValueError(f"不支持的 HTTP 方法: {method!r}")
 
-        # 构造目标 URL 并强制锁死与 base_url 同源 + 路径前缀边界（防提示词注入把密钥带往第三方或越界路径）
+        # 构造目标 URL 并强制锁死与 base_url 同源 + 路径前缀边界
         req_path = (path or "").strip()
         if any(ch in req_path for ch in ("\r", "\n", "\t", "\x00")):
             raise ValueError("安全拦截：请求路径包含非法控制字符")
@@ -1217,152 +1819,286 @@ class ResourceVaultStore:
         if base_path_norm and not (norm_path == base_path_norm or norm_path.startswith(base_path_norm + "/")):
             raise ValueError("安全拦截：请求路径超出了接口配置的 Base URL 路径前缀")
 
-        # 合并查询参数（限制参数数量）
-        query_items: list[tuple[str, str]] = []
+        # 合并查询参数（基础拷贝，每轮尝试按需注入 query 密钥）
+        base_query_items: list[tuple[str, str]] = []
         if split_cand.query:
-            query_items.extend(urllib.parse.parse_qsl(split_cand.query, keep_blank_values=True))
+            base_query_items.extend(urllib.parse.parse_qsl(split_cand.query, keep_blank_values=True))
         if isinstance(params, dict):
             if len(params) > _MAX_CALLER_PARAMS:
                 raise ValueError(f"查询参数数量不能超过 {_MAX_CALLER_PARAMS} 项")
             for pk, pv in params.items():
                 if pv is None:
                     continue
-                query_items.append((str(pk)[:128], str(pv)[:2048]))
+                base_query_items.append((str(pk)[:128], str(pv)[:2048]))
 
-        # 解密密钥并仅注入配置的鉴权位置（大小写无关去重，防止调用方覆盖或污染鉴权头/参数）
-        secret_plain = unprotect_secret(str(row["secret_enc"])) if row["secret_enc"] else ""
         auth_type = str(row["auth_type"] or "bearer").lower()
         auth_param = str(row["auth_param"] or "").strip()
-        extra_secret_variants: list[str] = []
+        service_id = str(row["id"])
+        now_pick = _now_ts()
 
-        req_headers: dict[str, str] = {}
-        hdr_case_map: dict[str, str] = {}
+        # 解析候选 Key 池（按 fail_count -> use_count -> last_used_at 轮换；延迟解密防单把坏密文拖垮整池）
+        key_candidates: list[tuple[str, str, str]] = []  # (key_id, key_enc, key_hint)
+        pool_total = 0
+        with self._lock, self._conn(write=bool(record_usage and not forced_key_id.strip())) as conn:
+            if forced_key_id.strip():
+                krow = conn.execute(
+                    "SELECT id, key_enc, key_hint FROM service_keys WHERE service_id = ? AND id = ?",
+                    (service_id, forced_key_id.strip()),
+                ).fetchone()
+                if not krow:
+                    raise KeyError(f"未找到指定 Key: {forced_key_id}")
+                key_candidates.append((str(krow["id"]), str(krow["key_enc"] or ""), str(krow["key_hint"] or "")))
+                pool_total = 1
+            elif auth_type != "none":
+                pool_total = conn.execute(
+                    "SELECT COUNT(*) FROM service_keys WHERE service_id = ?", (service_id,)
+                ).fetchone()[0]
+                if pool_total > 0:
+                    active_rows = conn.execute(
+                        """
+                        SELECT id, key_enc, key_hint FROM service_keys
+                        WHERE service_id = ?
+                          AND (status = 'active' OR (status = 'cooldown' AND cooldown_until <= ?))
+                        ORDER BY fail_count ASC, use_count ASC, last_used_at ASC, created_at ASC
+                        LIMIT ?
+                        """,
+                        (service_id, now_pick, max(1, min(5, int(max_attempts or 3)))),
+                    ).fetchall()
+                    if not active_rows:
+                        raise ValueError(
+                            f"外部接口 {row['slug']} 的 Key 池暂无可用 Key（共 {pool_total} 把，请补充新 Key 或重置冷却）"
+                        )
+                    # 并发防惊群：写入首候选 Key 的 last_used_at 使并发线程分散轮转
+                    if record_usage:
+                        conn.execute(
+                            "UPDATE service_keys SET last_used_at = ? WHERE id = ?",
+                            (now_pick, str(active_rows[0]["id"])),
+                        )
+                    for kr in active_rows:
+                        key_candidates.append((str(kr["id"]), str(kr["key_enc"] or ""), str(kr["key_hint"] or "")))
+                elif row["secret_enc"]:
+                    key_candidates.append(("", str(row["secret_enc"]), str(row["secret_hint"] or "")))
 
-        def _set_hdr(name: str, val: str) -> None:
-            nl = name.lower()
-            old_key = hdr_case_map.get(nl)
-            if old_key and old_key != name:
-                req_headers.pop(old_key, None)
-            hdr_case_map[nl] = name
-            req_headers[name] = val
+        if not key_candidates:
+            key_candidates.append(("", "", ""))
 
-        _set_hdr("User-Agent", "RegisterHub-Vault/1.0")
-        for hk, hv in _safe_json_loads_dict(row["extra_headers_json"]).items():
-            _set_hdr(hk, hv)
-
-        protected_hdr_lows = set(_FORBIDDEN_CALLER_HEADERS)
-        if auth_type in ("bearer", "basic", "header"):
-            protected_hdr_lows.add((auth_param or "authorization").lower())
-        else:
-            protected_hdr_lows.add("authorization")
-
-        if isinstance(headers, dict):
-            if len(headers) > _MAX_CALLER_HEADERS:
-                raise ValueError(f"调用请求头数量不能超过 {_MAX_CALLER_HEADERS} 项")
-            for hk, hv in headers.items():
-                k = str(hk or "").strip()
-                v = str(hv or "").strip()
-                if not k or k.lower() in protected_hdr_lows:
-                    continue
-                if not _HEADER_NAME_RE.fullmatch(k) or any(ch in v for ch in ("\r", "\n", "\x00")):
-                    continue
-                _set_hdr(k, v[:1024])
-
-        if secret_plain and auth_type != "none":
-            if auth_type == "bearer":
-                hdr_name = auth_param or "Authorization"
-                val = secret_plain if secret_plain.lower().startswith("bearer ") else f"Bearer {secret_plain}"
-                _set_hdr(hdr_name, val)
-                extra_secret_variants.append(val)
-            elif auth_type == "basic":
-                hdr_name = auth_param or "Authorization"
-                if secret_plain.lower().startswith("basic "):
-                    val = secret_plain
-                else:
-                    b64 = base64.b64encode(secret_plain.encode("utf-8")).decode("ascii")
-                    val = f"Basic {b64}"
-                    extra_secret_variants.append(b64)
-                _set_hdr(hdr_name, val)
-                extra_secret_variants.append(val)
-            elif auth_type == "header" and auth_param:
-                _set_hdr(auth_param, secret_plain)
-            elif auth_type == "query" and auth_param:
-                ap_low = auth_param.lower()
-                query_items = [(k, v) for k, v in query_items if k.lower() != ap_low]
-                query_items.append((auth_param, secret_plain))
-
-        final_query = urllib.parse.urlencode(query_items, doseq=True)
-        final_url = urllib.parse.urlunsplit(
-            ("https", base_parts.netloc, split_cand.path or "/", final_query, "")
+        # 进入循环前仅对不含密钥的基础 URL 执行一次公网 SSRF + DNS 校验
+        base_url_for_check = urllib.parse.urlunsplit(
+            ("https", base_parts.netloc, split_cand.path or "/", urllib.parse.urlencode(base_query_items, doseq=True), "")
         )
-        validate_public_http_url(final_url, resolve_dns=True)
+        validate_public_http_url(base_url_for_check, resolve_dns=True)
 
         data_bytes: bytes | None = None
+        base_extra_headers = _safe_json_loads_dict(row["extra_headers_json"])
         if json_body is not None:
             data_bytes = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
-            if "content-type" not in hdr_case_map:
-                _set_hdr("Content-Type", "application/json")
         elif body is not None:
             data_bytes = str(body).encode("utf-8")
         if data_bytes is not None and len(data_bytes) > _MAX_OUTBOUND_BODY_BYTES:
             raise ValueError(f"请求体大小超过上限 ({_MAX_OUTBOUND_BODY_BYTES} 字节)")
 
         opener = _build_vault_opener(base_origin)
-        t0 = time.perf_counter()
         cap = max(1024, min(_MAX_HTTP_RESPONSE_BYTES, int(max_bytes or _MAX_HTTP_RESPONSE_BYTES)))
-        safe_display_url = _redact_secret_text(final_url, secret_plain, extra_variants=extra_secret_variants)
+        t0 = time.perf_counter()
 
+        all_secrets_used: list[str] = []
         status_code = 0
         resp_headers: dict[str, str] = {}
         raw_text = ""
         truncated = False
         err_text = ""
+        safe_display_url = base_url_for_check
+        used_key_hint = ""
+        attempts_made = 0
 
-        try:
-            req = urllib.request.Request(final_url, data=data_bytes, headers=req_headers, method=meth)
-            with opener.open(req, timeout=max(3.0, min(60.0, float(timeout)))) as resp:
-                status_code = int(getattr(resp, "status", 200) or 200)
-                for hk in ("content-type", "x-ratelimit-remaining", "retry-after"):
-                    hv = resp.headers.get(hk)
-                    if hv:
-                        resp_headers[hk] = _redact_secret_text(hv, secret_plain, extra_variants=extra_secret_variants)[:512]
-                buf = resp.read(cap + 1)
-                if len(buf) > cap:
-                    truncated = True
-                    buf = buf[:cap]
-                raw_text = _redact_secret_text(
-                    buf.decode("utf-8", errors="replace"),
-                    secret_plain,
-                    extra_variants=extra_secret_variants,
-                )
-        except urllib.error.HTTPError as exc:
-            status_code = int(exc.code or 0)
+        for idx, (kid, key_enc, k_hint) in enumerate(key_candidates):
+            attempts_made = idx + 1
+            used_key_hint = k_hint
+            secret_plain = ""
+            if key_enc:
+                try:
+                    secret_plain = unprotect_secret(key_enc)
+                except SecretProtectionError:
+                    if idx + 1 < len(key_candidates) and not forced_key_id.strip():
+                        continue
+                    raise
+            if secret_plain:
+                all_secrets_used.append(secret_plain)
+
+            req_headers: dict[str, str] = {}
+            hdr_case_map: dict[str, str] = {}
+
+            def _set_hdr(name: str, val: str) -> None:
+                nl = name.lower()
+                old_key = hdr_case_map.get(nl)
+                if old_key and old_key != name:
+                    req_headers.pop(old_key, None)
+                hdr_case_map[nl] = name
+                req_headers[name] = val
+
+            _set_hdr("User-Agent", "RegisterHub-Vault/1.0")
+            for hk, hv in base_extra_headers.items():
+                _set_hdr(hk, hv)
+
+            protected_hdr_lows = set(_FORBIDDEN_CALLER_HEADERS)
+            if auth_type in ("bearer", "basic", "header"):
+                protected_hdr_lows.add((auth_param or "authorization").lower())
+            else:
+                protected_hdr_lows.add("authorization")
+
+            if isinstance(headers, dict):
+                if len(headers) > _MAX_CALLER_HEADERS:
+                    raise ValueError(f"调用请求头数量不能超过 {_MAX_CALLER_HEADERS} 项")
+                for hk, hv in headers.items():
+                    k = str(hk or "").strip()
+                    v = str(hv or "").strip()
+                    if not k or k.lower() in protected_hdr_lows:
+                        continue
+                    if not _HEADER_NAME_RE.fullmatch(k) or any(ch in v for ch in ("\r", "\n", "\x00")):
+                        continue
+                    _set_hdr(k, v[:1024])
+
+            if json_body is not None and "content-type" not in hdr_case_map:
+                _set_hdr("Content-Type", "application/json")
+
+            query_items = list(base_query_items)
+            display_query_items = list(base_query_items)
+            if secret_plain and auth_type != "none":
+                if auth_type == "bearer":
+                    hdr_name = auth_param or "Authorization"
+                    val = secret_plain if secret_plain.lower().startswith("bearer ") else f"Bearer {secret_plain}"
+                    _set_hdr(hdr_name, val)
+                    all_secrets_used.append(val)
+                elif auth_type == "basic":
+                    hdr_name = auth_param or "Authorization"
+                    if secret_plain.lower().startswith("basic "):
+                        val = secret_plain
+                    else:
+                        b64 = base64.b64encode(secret_plain.encode("utf-8")).decode("ascii")
+                        val = f"Basic {b64}"
+                        all_secrets_used.append(b64)
+                    _set_hdr(hdr_name, val)
+                    all_secrets_used.append(val)
+                elif auth_type == "header" and auth_param:
+                    _set_hdr(auth_param, secret_plain)
+                elif auth_type == "query" and auth_param:
+                    ap_low = auth_param.lower()
+                    query_items = [(k, v) for k, v in query_items if k.lower() != ap_low]
+                    query_items.append((auth_param, secret_plain))
+                    display_query_items = [(k, v) for k, v in display_query_items if k.lower() != ap_low]
+                    display_query_items.append((auth_param, "***"))
+
+            final_query = urllib.parse.urlencode(query_items, doseq=True)
+            final_url = urllib.parse.urlunsplit(
+                ("https", base_parts.netloc, split_cand.path or "/", final_query, "")
+            )
+            raw_display_url = urllib.parse.urlunsplit(
+                ("https", base_parts.netloc, split_cand.path or "/", urllib.parse.urlencode(display_query_items, doseq=True), "")
+            )
+            safe_display_url = _redact_secret_text(raw_display_url, secret_plain, extra_variants=all_secrets_used)
+
+            status_code = 0
+            resp_headers = {}
+            raw_text = ""
+            truncated = False
+            err_text = ""
+
             try:
-                buf = exc.read(min(cap, 32768))
-                raw_text = _redact_secret_text(
-                    buf.decode("utf-8", errors="replace"),
-                    secret_plain,
-                    extra_variants=extra_secret_variants,
-                )
-            except Exception:
-                raw_text = ""
-            err_text = _strip_raw_secret(f"HTTP {status_code}", secret_plain, extra_variants=extra_secret_variants)
-        except Exception as exc:
-            err_text = _strip_raw_secret(f"{type(exc).__name__}: {exc}", secret_plain, extra_variants=extra_secret_variants)
+                req = urllib.request.Request(final_url, data=data_bytes, headers=req_headers, method=meth)
+                with opener.open(req, timeout=max(3.0, min(60.0, float(timeout)))) as resp:
+                    status_code = int(getattr(resp, "status", 200) or 200)
+                    for hk in ("content-type", "x-ratelimit-remaining", "retry-after"):
+                        hv = resp.headers.get(hk)
+                        if hv:
+                            resp_headers[hk] = _redact_secret_text(hv, secret_plain, extra_variants=all_secrets_used)[:512]
+                    buf = resp.read(cap + 1)
+                    if len(buf) > cap:
+                        truncated = True
+                        buf = buf[:cap]
+                    raw_text = _redact_secret_text(
+                        buf.decode("utf-8", errors="replace"),
+                        secret_plain,
+                        extra_variants=all_secrets_used,
+                    )
+            except urllib.error.HTTPError as exc:
+                status_code = int(exc.code or 0)
+                try:
+                    buf = exc.read(min(cap, 32768))
+                    raw_text = _redact_secret_text(
+                        buf.decode("utf-8", errors="replace"),
+                        secret_plain,
+                        extra_variants=all_secrets_used,
+                    )
+                except Exception:
+                    raw_text = ""
+                err_text = _strip_raw_secret(f"HTTP {status_code}", secret_plain, extra_variants=all_secrets_used)
+            except Exception as exc:
+                err_text = _strip_raw_secret(f"{type(exc).__name__}: {exc}", secret_plain, extra_variants=all_secrets_used)
+
+            # 按响应状态更新 Key 池健康状态并决定是否故障转移到下一把 Key
+            now_step = _now_ts()
+            if kid:
+                with self._lock, self._conn(write=True) as conn:
+                    if status_code == 401:
+                        conn.execute(
+                            "UPDATE service_keys SET status = CASE WHEN status = 'disabled' THEN 'disabled' ELSE 'dead' END, fail_count = fail_count + 1, last_error = ?, updated_at = ? WHERE id = ?",
+                            ("HTTP 401 密钥无效或被吊销", now_step, kid),
+                        )
+                        self._sync_service_primary_secret(conn, service_id)
+                    elif status_code == 402:
+                        conn.execute(
+                            "UPDATE service_keys SET status = CASE WHEN status = 'disabled' THEN 'disabled' ELSE 'exhausted' END, fail_count = fail_count + 1, last_error = ?, updated_at = ? WHERE id = ?",
+                            ("HTTP 402 额度耗尽", now_step, kid),
+                        )
+                        self._sync_service_primary_secret(conn, service_id)
+                    elif status_code == 429:
+                        conn.execute(
+                            "UPDATE service_keys SET status = CASE WHEN status = 'disabled' THEN 'disabled' ELSE 'cooldown' END, cooldown_until = ?, fail_count = fail_count + 1, last_error = ?, updated_at = ? WHERE id = ?",
+                            (now_step + 120, "HTTP 429 触发限流冷却 120s", now_step, kid),
+                        )
+                        self._sync_service_primary_secret(conn, service_id)
+                    elif (status_code > 0 and not err_text) or (status_code in (400, 404, 405) and not record_usage):
+                        if record_usage:
+                            conn.execute(
+                                "UPDATE service_keys SET status = CASE WHEN status = 'disabled' THEN 'disabled' ELSE 'active' END, cooldown_until = 0, use_count = use_count + 1, fail_count = 0, last_used_at = ?, last_error = '', updated_at = ? WHERE id = ?",
+                                (now_step, now_step, kid),
+                            )
+                        else:
+                            conn.execute(
+                                "UPDATE service_keys SET status = CASE WHEN status = 'disabled' THEN 'disabled' ELSE 'active' END, cooldown_until = 0, fail_count = 0, last_error = '', updated_at = ? WHERE id = ?",
+                                (now_step, kid),
+                            )
+                        self._sync_service_primary_secret(conn, service_id)
+                    elif status_code == 403 or err_text:
+                        note_err = "HTTP 403 鉴权或权限被拒绝" if status_code == 403 else err_text[:200]
+                        conn.execute(
+                            "UPDATE service_keys SET fail_count = fail_count + 1, last_error = ?, updated_at = ? WHERE id = ?",
+                            (note_err, now_step, kid),
+                        )
+
+            should_failover = (
+                status_code in (401, 402, 429)
+                and not forced_key_id.strip()
+                and idx + 1 < len(key_candidates)
+            )
+            if not should_failover:
+                break
 
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         if record_usage:
-            now = _now_ts()
+            now_end = _now_ts()
             with self._lock, self._conn(write=True) as conn:
                 conn.execute(
                     "UPDATE external_services SET use_count = use_count + 1, last_used_at = ? WHERE id = ?",
-                    (now, str(row["id"])),
+                    (now_end, service_id),
                 )
 
         parsed_json: Any = None
         if raw_text and raw_text.lstrip().startswith(("{", "[")):
             try:
                 parsed_json = json.loads(raw_text)
+                if all_secrets_used:
+                    parsed_json = _redact_json_obj(parsed_json, _collect_secret_variants("", all_secrets_used))
             except ValueError:
                 parsed_json = None
 
@@ -1374,6 +2110,8 @@ class ResourceVaultStore:
             "url": safe_display_url,
             "status_code": status_code,
             "latency_ms": latency_ms,
+            "key_hint": used_key_hint,
+            "attempts": attempts_made,
             "headers": resp_headers,
             "json": parsed_json,
             "body": raw_text if parsed_json is None else raw_text[:4000],
@@ -1389,10 +2127,10 @@ class ResourceVaultStore:
             timeout=12.0,
             max_bytes=8192,
             record_usage=False,
+            max_attempts=1,
         )
         sc = int(res.get("status_code") or 0)
-        # 很多 REST API 根路径 GET 会回 404/405/400，代表网络和 TLS 通畅；401/403 明确代表鉴权失败
-        reachable = sc > 0 and sc not in (401, 403, 502, 503, 504)
+        reachable = sc > 0 and sc not in (401, 402, 403, 502, 503, 504)
         auth_failed = sc in (401, 403)
         return {
             "ok": bool(res["ok"] or reachable),
@@ -1402,9 +2140,59 @@ class ResourceVaultStore:
             "error": (
                 "鉴权被拒绝（HTTP 401/403），请检查 API Key 或鉴权方式"
                 if auth_failed
-                else res.get("error", "")
+                else ("额度已耗尽（HTTP 402）" if sc == 402 else res.get("error", ""))
             ),
             "preview": str(res.get("body") or "")[:240],
+        }
+
+    def batch_test_service_keys(
+        self,
+        service_ref: str,
+        key_ids: list[str] | None = None,
+        *,
+        max_workers: int = 4,
+    ) -> dict[str, Any]:
+        """并发（限 4 线程）批量检测指定外部接口 Key 池内最多 30 把 Key 的可用性。"""
+        svc = self._resolve_service_row(service_ref)
+        sid = str(svc["id"])
+        all_keys = self.list_service_keys(sid)
+        if key_ids:
+            id_set = {str(x).strip() for x in list(key_ids)[:1000] if str(x).strip()}
+            targets = [k["id"] for k in all_keys if k["id"] in id_set]
+        else:
+            targets = [k["id"] for k in all_keys if k["status"] != "disabled"]
+        targets = targets[:30]
+        if not targets:
+            return {"ok": True, "checked": 0, "alive": 0, "failed": 0, "results": []}
+
+        def _probe(kid: str) -> dict[str, Any]:
+            try:
+                r = self.call_service_http(
+                    sid,
+                    path="",
+                    method="GET",
+                    timeout=10.0,
+                    max_bytes=4096,
+                    record_usage=False,
+                    forced_key_id=kid,
+                    max_attempts=1,
+                )
+                sc = int(r.get("status_code") or 0)
+                alive = sc > 0 and sc not in (401, 402, 403, 429, 502, 503, 504)
+                return {"id": kid, "ok": alive, "status_code": sc, "latency_ms": r.get("latency_ms", 0.0), "error": r.get("error", "")}
+            except Exception as exc:
+                return {"id": kid, "ok": False, "status_code": 0, "latency_ms": 0.0, "error": sanitize_error_text(str(exc), 200)}
+
+        workers = max(1, min(4, int(max_workers or 4), len(targets)))
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            results = list(ex.map(_probe, targets))
+        alive_cnt = sum(1 for r in results if r["ok"])
+        return {
+            "ok": True,
+            "checked": len(results),
+            "alive": alive_cnt,
+            "failed": len(results) - alive_cnt,
+            "results": results,
         }
 
     # ------------------------------------------------------------------
@@ -1674,6 +2462,30 @@ class ResourceVaultStore:
                     "UPDATE link_pools SET use_count = 0, last_used_at = 0, last_used_site = '', used_sites_json = '[]'"
                 )
             return int(cur.rowcount or 0)
+
+    def batch_action_links(self, ids: list[str], action: str) -> dict[str, Any]:
+        act = (action or "").strip().lower()
+        if act not in ("enable", "disable", "reset_usage", "delete"):
+            raise ValueError(f"不支持的链接池批量操作: {action!r}")
+        clean_ids = [str(x).strip() for x in list(ids or [])[:1000] if str(x).strip()]
+        if not clean_ids:
+            return {"ok": True, "affected": 0, "action": act}
+        now = _now_ts()
+        ph = ",".join("?" for _ in clean_ids)
+        with self._lock, self._conn(write=True) as conn:
+            if act == "enable":
+                cur = conn.execute(f"UPDATE link_pools SET status = 'active', updated_at = ? WHERE id IN ({ph})", [now, *clean_ids])
+            elif act == "disable":
+                cur = conn.execute(f"UPDATE link_pools SET status = 'disabled', updated_at = ? WHERE id IN ({ph})", [now, *clean_ids])
+            elif act == "reset_usage":
+                cur = conn.execute(
+                    f"UPDATE link_pools SET use_count = 0, last_used_at = 0, last_used_site = '', used_sites_json = '[]', updated_at = ? WHERE id IN ({ph})",
+                    [now, *clean_ids],
+                )
+            else:
+                cur = conn.execute(f"DELETE FROM link_pools WHERE id IN ({ph})", clean_ids)
+            affected = int(cur.rowcount or 0)
+        return {"ok": True, "affected": affected, "action": act}
 
     def pick_link(
         self,
@@ -1979,6 +2791,142 @@ class ResourceVaultStore:
             cur = conn.execute("DELETE FROM reusable_items WHERE id = ?", (eid,))
             return cur.rowcount > 0
 
+    def batch_import_items(
+        self,
+        text: str,
+        *,
+        kind: str = "account",
+        allow_agent_read: bool = False,
+        tags: Any = None,
+        site_scope: str = "*",
+    ) -> dict[str, Any]:
+        """批量导入常用资料：支持 totp (otpauth:// 或 标题 | Base32)、account (账号----密码 / 标题 | 账号 | 密码)、kv (key=val)、text。"""
+        eff_kind = (kind or "account").strip().lower()
+        if eff_kind not in ITEM_KINDS:
+            raise ValueError(f"不支持的资料类型: {kind!r}")
+        raw_text = text or ""
+        if len(raw_text) > _MAX_BATCH_TEXT_CHARS:
+            raise ValueError(f"批量导入文本超过大小上限 ({_MAX_BATCH_TEXT_CHARS} 字符)")
+        raw_lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        if not raw_lines:
+            raise ValueError("导入内容为空，请每行粘贴一条资料")
+        if len(raw_lines) > _MAX_BATCH_LINES:
+            raise ValueError(f"单次最多导入 {_MAX_BATCH_LINES} 条，当前 {len(raw_lines)} 条")
+
+        clean_tags = _normalize_tags(tags)
+        eff_scope = _normalize_site_scope(site_scope)
+        added = 0
+        invalid = 0
+
+        for idx, line in enumerate(raw_lines, 1):
+            parts = [p.strip() for p in (line.split("----") if "----" in line else line.split("|"))]
+            title = ""
+            acct = ""
+            content = ""
+            sec = ""
+            try:
+                if eff_kind == "totp":
+                    if len(parts) >= 3:
+                        title, acct, sec = parts[0], parts[1], parts[2]
+                    elif len(parts) == 2:
+                        title, sec = parts[0], parts[1]
+                    else:
+                        sec = parts[0]
+                        if sec.lower().startswith("otpauth://"):
+                            parsed = urllib.parse.urlparse(sec)
+                            lbl_raw = urllib.parse.unquote(parsed.path.lstrip("/"))
+                            title = lbl_raw[:80] or f"2FA #{idx}"
+                            acct = lbl_raw.split(":", 1)[1] if ":" in lbl_raw else ""
+                        else:
+                            title = f"2FA #{idx}"
+                    self.upsert_item(
+                        kind="totp",
+                        title=title or f"2FA #{idx}",
+                        account_or_key=acct,
+                        secret=sec,
+                        tags=clean_tags,
+                        site_scope=eff_scope,
+                    )
+                elif eff_kind == "account":
+                    if len(parts) >= 3:
+                        title, acct, sec = parts[0], parts[1], parts[2]
+                    elif len(parts) == 2:
+                        acct, sec = parts[0], parts[1]
+                        title = acct[:60]
+                    else:
+                        acct = parts[0]
+                        title = acct[:60]
+                    self.upsert_item(
+                        kind="account",
+                        title=title or f"账号 #{idx}",
+                        account_or_key=acct,
+                        secret=sec,
+                        allow_agent_read=allow_agent_read,
+                        tags=clean_tags,
+                        site_scope=eff_scope,
+                    )
+                elif eff_kind == "kv":
+                    if len(parts) >= 2:
+                        acct, content = parts[0], parts[1]
+                    elif "=" in line:
+                        acct, content = [p.strip() for p in line.split("=", 1)]
+                    else:
+                        invalid += 1
+                        continue
+                    self.upsert_item(
+                        kind="kv",
+                        title=acct[:80] or f"字段 #{idx}",
+                        account_or_key=acct,
+                        content=content,
+                        tags=clean_tags,
+                        site_scope=eff_scope,
+                    )
+                else:
+                    if len(parts) >= 2:
+                        title, content = parts[0], parts[1]
+                    else:
+                        title, content = f"模板 #{idx}", parts[0]
+                    self.upsert_item(
+                        kind="text",
+                        title=title or f"模板 #{idx}",
+                        content=content,
+                        tags=clean_tags,
+                        site_scope=eff_scope,
+                    )
+                added += 1
+            except ValueError:
+                invalid += 1
+        return {"ok": True, "added": added, "skipped": 0, "invalid": invalid, "total": len(self.list_items())}
+
+    def batch_action_items(self, ids: list[str], action: str) -> dict[str, Any]:
+        act = (action or "").strip().lower()
+        if act not in ("enable", "disable", "delete", "allow_agent_read", "protect_agent_read"):
+            raise ValueError(f"不支持的常用资料批量操作: {action!r}")
+        clean_ids = [str(x).strip() for x in list(ids or [])[:500] if str(x).strip()]
+        if not clean_ids:
+            return {"ok": True, "affected": 0, "action": act}
+        now = _now_ts()
+        ph = ",".join("?" for _ in clean_ids)
+        with self._lock, self._conn(write=True) as conn:
+            if act == "enable":
+                cur = conn.execute(f"UPDATE reusable_items SET enabled = 1, updated_at = ? WHERE id IN ({ph})", [now, *clean_ids])
+            elif act == "disable":
+                cur = conn.execute(f"UPDATE reusable_items SET enabled = 0, updated_at = ? WHERE id IN ({ph})", [now, *clean_ids])
+            elif act == "allow_agent_read":
+                cur = conn.execute(
+                    f"UPDATE reusable_items SET allow_agent_read = 1, updated_at = ? WHERE kind = 'account' AND id IN ({ph})",
+                    [now, *clean_ids],
+                )
+            elif act == "protect_agent_read":
+                cur = conn.execute(
+                    f"UPDATE reusable_items SET allow_agent_read = 0, updated_at = ? WHERE kind = 'account' AND id IN ({ph})",
+                    [now, *clean_ids],
+                )
+            else:
+                cur = conn.execute(f"DELETE FROM reusable_items WHERE id IN ({ph})", clean_ids)
+            affected = int(cur.rowcount or 0)
+        return {"ok": True, "affected": affected, "action": act}
+
     def reveal_item_secret(self, entry_id: str) -> str:
         eid = (entry_id or "").strip()
         with self._lock, self._conn() as conn:
@@ -2103,6 +3051,8 @@ class ResourceVaultStore:
                     "base_url": s["base_url"],
                     "auth_type": s["auth_type"],
                     "has_secret": s["has_secret"],
+                    "key_count": s["key_count"],
+                    "active_key_count": s["active_key_count"],
                     "tags": s["tags"],
                     "site_scope": s["site_scope"],
                     "note": s["note"],
