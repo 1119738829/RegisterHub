@@ -292,16 +292,17 @@ def test_settings_config_and_agent_builtin_tools(tmp_path, monkeypatch):
         assert s2["mail_provider"] == "builtin"
         assert s2["proxy_residential_url"] == "http://127.0.0.1:7897"
 
-        # 2. Agent config exposes all 24 tools including built-in mail, proxy, dev, ticketing & vision tools
+        # 2. Agent config exposes all 29 tools including built-in mail, proxy, dev, ticketing, vision & vault tools
         st, acfg = _req_json("GET", f"{base}/api/agent/config")
         assert st == 200
         tool_names = {t["name"] for t in acfg["available_tools"]}
-        assert len(tool_names) == 28  # 16 个原有 + 5 个开发期工具 + 2 个混合取票工具 + 1 个多模态看图工具 + 4 个素材库工具
+        assert len(tool_names) == 29  # 16 个原有 + 5 个开发期工具 + 2 个混合取票工具 + 1 个多模态看图工具 + 5 个素材库工具
         assert "manage_builtin_mail" in tool_names
         assert "manage_builtin_proxies" in tool_names
         assert "view_image" in tool_names
         assert "vault_list" in tool_names
         assert "vault_pick_link" in tool_names
+        assert "vault_ingest" in tool_names
 
         # 3. Agent tools manage built-in mail & proxies and check_infra reports live stats
         r_m = ai_agent.tool_manage_builtin_mail(

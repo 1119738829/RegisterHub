@@ -4,6 +4,39 @@
 
 ---
 
+## [v1.7.0] - 2026-12-20（可复用素材库、多 Key 轮换池、会话自动清洗入库、双层删除审批护栏与对话草稿隔离）
+
+### 新增与升级
+- **全新零依赖「素材库（ResourceVault）」引擎与工作台页面（`core/resource_vault.py`、`web/studio_bridge.py`、`web/dist/`）**：
+  - 纯 Python 标准库 + SQLite WAL + Windows DPAPI 加密存储，支持四大独立板块集中管理可跨站复用的资产：
+    1. **验证服务**：支持 YesCaptcha / 2Captcha / CapSolver 及自定义 HTTPS 接口，提供单条编辑与余额/连通测试；
+    2. **外部接口与多 Key 轮换池**：预置 Firecrawl / Jina Reader / ScrapingBee / Apify / Tavily / Exa / SerpAPI / GitHub API / Cloudflare API，支持多 Key 批量粘贴导入、按可用性与冷却状态自动轮换、批量启停与删除，并内建回环地址与私网 SSRF 安全拦截；
+    3. **主页与链接池**：支持 GitHub 主页、个人网站、社交主页与邀请码批量导入，支持跨站自由复用与同站点自动防撞重复；
+    4. **常用资料与凭据**：支持虚拟卡/银行卡（含 Luhn 校验与标准化排版）、常用账号凭据、文本模板、KV 字段及纯标准库 RFC 6238 离线 2FA/TOTP 动态口令实时计算。
+- **Agent 素材库直调与会话自动比对清洗入库（`core/ai_agent.py`、`docs/RESOURCE_VAULT.md`）**：
+  - 内置实战工具由 24 项扩充至 **29 项**，新增 `vault_list`、`vault_pick_link`、`vault_get_item`、`vault_call_service` 与 `vault_ingest`；
+  - 对话过程中直接投喂卡片、API Key、主页链接或 2FA 种子时，`vault_ingest` 自动先与库内既有 SHA-256 指纹比对去重，挑出新增项清洗排版并加密落库，支持可选连通探测（单次上限保护），全程零明文回显并在消息与审批历史中脱敏留存。
+- **受控桌面读写权限与双层删除审批护栏（`core/dev_tools.py`、`core/ai_agent.py`）**：
+  - 放开常规受控开发操作与用户桌面路径读写权限，减少日常流程中断；
+  - 建立静态命令拦截 + Python `-I -S -X utf8` 隔离前置运行时 `DELETE GUARD` 双层删改守卫，对文件/目录删除、`os.truncate`、`sqlite3` 删表及底层 `ctypes` 绕过路径统一强制触发人工确认审批，保护本地数据与仓库安全。
+- **工作台对话体验与执行契约优化（`web/dist/`、`AGENTS.md`）**：
+  - 修复多会话草稿串味与切页丢草稿问题，按会话 ID 独立持久化输入草稿；新建对话后若未发送任何内容则自动惰性清理，避免空会话堆积；
+  - [AGENTS.md](AGENTS.md) 补充 `§0.1 执行授权与确认纪律`，明确默认单号单并发执行口径与四类封闭停办边界，减少无效反复确认。
+
+### 质量与验证
+- 新增 `tests/test_resource_vault_ingest_comm.py` 与 `tests/test_dev_tools.py` 回归测试，并同步更新工具总数与删除守卫断言；
+- 纯标准库 AST 门禁通过，跨仓脱敏扫描 **0 残留**；
+- 全量回归测试 `pytest tests/ -q`：**280 passed, 0 failed**。
+
+### English Summary
+- **Zero-Dependency Encrypted ResourceVault (`core/resource_vault.py`, `web/studio_bridge.py`, `web/dist/`)**: Added a 4-section reusable asset hub backed by pure Python stdlib SQLite WAL + Windows DPAPI encryption covering Captcha Providers, External Services with multi-key rotation pools, bulk import/batch actions and loopback SSRF guards, Cross-Site Link Pools (GitHub/website/social/invite with same-site anti-reuse tracking), and Reusable Items (cards with Luhn normalization, credentials, templates, KV pairs, and offline RFC 6238 TOTP generation).
+- **29 Built-in Agent Tools & Compare-First Auto-Ingest (`core/ai_agent.py`, `docs/RESOURCE_VAULT.md`)**: Expanded the Agent toolset from 24 to 29 with `vault_list`, `vault_pick_link`, `vault_get_item`, `vault_call_service`, and `vault_ingest`. Materials dropped in chat are compared against existing SHA-256 fingerprints first, deduplicated, normalized, encrypted, and optionally probed with zero plaintext echo.
+- **Controlled Desktop Read/Write & Dual-Layer Delete Approval Guard (`core/dev_tools.py`, `core/ai_agent.py`)**: Opened controlled Desktop read/write while enforcing both static shell checks and an isolated `-I -S -X utf8` Python pre-hook `DELETE GUARD` so every destructive file/directory/table removal requires explicit human approval.
+- **Studio Chat UX & Execution Contract (`web/dist/`, `AGENTS.md`)**: Isolated per-session input drafts across tab/page switches, auto-cleaned unused empty newly created sessions, and added `§0.1` execution authorization boundaries in `AGENTS.md`.
+- **Verification**: Pure-stdlib AST gate passed, cross-edition leak scan reported `0` residuals, and full regression suite passed (`280 passed, 0 failed`).
+
+---
+
 ## [v1.6.2] - 2026-12-19（内置工程技能全面升级与人机/受控表单分诊指南）
 
 ### 新增与升级
