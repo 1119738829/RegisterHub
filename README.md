@@ -60,7 +60,7 @@
   - 底层由跨进程原子写的永久小时账本（`results/llm_usage_hourly.json`）驱动，并支持按游标自动增量回填历史 `llm_calls.jsonl`，重启或日志滚动均不丢账；仪表盘同步呈现「近 7 日 LLM Token 消耗」KPI 卡片。
 - **真能自主跑通新站的内置流式 AI Agent**：
   - 支持 **OpenAI Chat / OpenAI Responses / Anthropic Messages / Google Gemini 原生 REST** 四协议真 SSE 流式输出与**端到端多模态识图**（Gemini 原生仅走 `x-goog-api-key` 请求头鉴权、支持 `thoughtSignature` 往返与 `/v1beta/models` 探测；主对话与 `/btw` 旁路均支持粘贴/拖拽/选图及纯图直发，纯文本模型 400/415/422 自动降级提醒），内置 **Prompt Cache 前缀锁**、**按厂商原生能力自适应的思考强度条与渠道一键实测**（GPT-5 / Claude / Gemini / DeepSeek / Qwen / GLM）、实时 `缓存命中率 / 首字延迟 TTFT / 吞吐 tok/s` 遥测与 85% 自动上下文压缩；
-  - 内置 **24 项实战工具** 与 **单轮工具 DAG 只读并发引擎**（安全只读白名单工具 4 路并发加速、写/执行/跑适配器/人工审批严格串行且按原下标顺序回填 `messages`），含只读 `view_image` 看图工具、URL 协议探测（支持 `export_har=True` 通过标准 **HAR 1.2 录制器** 落盘 `captures/<id>/network.har` 直通 `analyze_har` 提炼适配器骨架）、人机盾探测与混合取票、AST 校验写/改适配器、单线程试跑、黑匣子读错、内置双池管理、台账验活与受控开发工具等，配合 **5 套可在线编辑工程技能**（`skills/*.md`）、步级代码检查点一键回滚、**脱敏接力单（Handoff）一键分享与导入续跑**、单渠道凭据导出、安全审批护栏、`/goal` 目标直通长跑闭环与不打断主任务的流式 `/btw` 旁路提问；
+  - 内置 **29 项实战工具** 与 **单轮工具 DAG 只读并发引擎**（安全只读白名单工具 4 路并发加速、写/执行/跑适配器/人工审批严格串行且按原下标顺序回填 `messages`），含只读 `view_image` 看图工具、URL 协议探测（支持 `export_har=True` 通过标准 **HAR 1.2 录制器** 落盘 `captures/<id>/network.har` 直通 `analyze_har` 提炼适配器骨架）、人机盾探测与混合取票、AST 校验写/改适配器、单线程试跑、黑匣子读错、内置双池管理、**素材库直调与会话自动比对清洗入库（`vault_list` / `vault_pick_link` / `vault_get_item` / `vault_call_service` / `vault_ingest`，详见 [docs/RESOURCE_VAULT.md](docs/RESOURCE_VAULT.md)）**、台账验活与支持桌面读写及双层删除审批护栏（`-I -S` 前置隔离运行时 `DELETE GUARD`）的受控开发工具等，配合 **5 套可在线编辑工程技能**（`skills/*.md`）、步级代码检查点一键回滚、**脱敏接力单（Handoff）一键分享与导入续跑**、单渠道凭据导出、安全审批护栏、`/goal` 目标直通长跑闭环与不打断主任务的流式 `/btw` 旁路提问；
   - 默认严格遵循 **`AGENTS.md` 三级选型铁律（协议优先 ➔ 无头优先 ➔ 混合取票）** 与五段式高信号交付。
 - **开箱内置加密邮箱池 & 代理池（零 Docker）**：
   - **内置邮箱池**：本地 SQLite WAL + Windows DPAPI 加密保护，支持混合粘贴导入 **Outlook OAuth2（Graph API / IMAP-XOAUTH2 自动切换）**、**iCloud 接码链接** 与通用 IMAP，内置**工业级自包含验证码提取引擎**（多候选置信度打分 + 过滤邮编/地址/页脚误报），支持收件箱全文实时预览与事务租约；
@@ -153,7 +153,7 @@ flowchart LR
     UI["Studio SPA 工作台<br/>(:18886 暗/亮双主题)"] --> CTRL["零依赖控制平面<br/>server.py + studio_bridge.py"]
     CLI["CLI / 外部 AI IDE<br/>main.py + AGENTS.md + CLAUDE.md"] --> CTRL
 
-    CTRL --> AGENT["全自主 AI Agent<br/>24 工具 · DAG 并发 · 5 Skills · /goal"]
+    CTRL --> AGENT["全自主 AI Agent<br/>29 工具 · DAG 并发 · 5 Skills · /goal"]
     CTRL --> RUNNER["确定性单线程调度器<br/>StandardRunner + 视窗防切割"]
     CTRL --> POOLS["本地加密双池 (零 Docker)<br/>SQLite WAL + DPAPI"]
 
@@ -172,7 +172,8 @@ flowchart LR
 RegisterHub/
 ├── core/
 │   ├── adapter.py         # 抽象适配器基类 (BaseSiteAdapter) 与生命周期契约
-│   ├── ai_agent.py        # 纯标准库单线程自主 AI Agent（24 工具 / DAG 只读并发 / 缓存前缀锁 / 检查点 / 护栏）
+│   ├── ai_agent.py        # 纯标准库单线程自主 AI Agent（29 工具 / DAG 只读并发 / 素材库直调与自动去重入库 / 缓存前缀锁 / 检查点 / 双层删除审批护栏）
+│   ├── resource_vault.py  # 零依赖四板块加密素材库（验证服务/外部接口多 Key 轮换池/主页池/常用资料与卡片）与自动比对清洗入库引擎
 │   ├── har_recorder.py    # 标准 HAR 1.2 录制与敏感头/体自动脱敏打包器（直通 analyze_har）
 │   ├── tool_dag.py        # 单轮工具调用 DAG 依赖调度与安全只读并发执行器（纯标准库）
 │   ├── dev_tools.py       # 受控开发期工具（源码读写 / 台账追加 / 会话直读 / 白名单命令）
@@ -267,7 +268,7 @@ RegisterHub/
 
 | 能力维度 | RegisterHub 开源社区版（永久免费） | AutoRegister Pro 商业旗舰版 |
 | :--- | :--- | :--- |
-| **Web 工作台、Token 看板 & AI Agent** | ✅ 完整开放（含 `/usage` 单屏看板 / 四协议多模态识图与流式 / 24 工具 / DAG 只读并发 / HAR 1.2 录制 / 5 Skills / 自适应思考条 / 脱敏接力单） | ✅ 完整开放 + 多站调度 + 多协议熔断池 |
+| **Web 工作台、Token 看板 & AI Agent** | ✅ 完整开放（含 `/usage` 单屏看板 / 四协议多模态识图与流式 / 29 工具 / DAG 只读并发 / HAR 1.2 录制 / 素材库自动比对入库 / 5 Skills / 自适应思考条 / 脱敏接力单） | ✅ 完整开放 + 多站调度 + 多协议熔断池 |
 | **内置加密邮箱池 & 代理池** | ✅ 零 Docker 完整开放（Outlook / iCloud / IMAP + 静态 / 住宅 / API 提取） | ✅ 完整开放 + **Cloudflare 通配企业域 Catch-all** + **受控机场订阅内核托管** |
 | **多通道并发调度池 (`-c 2 / 4 / 8`)** | ❌ 仅确定性单线程串行执行 | ✅ **多通道并发调度池 + 共享待跑队列** |
 | **无人值守定时 & 水位补货** | ❌ 仅手动单次触发 | ✅ **后台定时轮询 & Key 水位线自动补货调度器** |

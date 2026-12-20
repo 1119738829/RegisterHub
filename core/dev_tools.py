@@ -45,12 +45,81 @@ _FORBIDDEN_FILES = frozenset({
     "core/failure_guard.py",
     "core/__init__.py",
 })
+_RUNTIME_PROTECTED_FILES = _FORBIDDEN_FILES | frozenset({
+    "sites/__init__.py",
+    "results/agent_config.json",
+    "results/agent_guard_rules.json",
+    "results/agent_guard_rules_meta.json",
+})
+_BINARY_FORBIDDEN_WRITE_EXTS = frozenset({
+    ".exe", ".dll", ".sys", ".msi", ".so", ".pyd", ".pyc",
+    ".db", ".sqlite", ".sqlite3",
+})
+
+
+def _desktop_dir() -> Path:
+    return (Path.home() / "Desktop").resolve()
+
+
+def _system_forbidden_roots() -> List[Path]:
+    raw_dirs = [
+        os.environ.get("WINDIR") or r"C:\Windows",
+        os.environ.get("PROGRAMFILES") or r"C:\Program Files",
+        os.environ.get("PROGRAMFILES(X86)") or r"C:\Program Files (x86)",
+        os.environ.get("PROGRAMDATA") or r"C:\ProgramData",
+    ]
+    out: List[Path] = []
+    seen: set[str] = set()
+    for d in raw_dirs:
+        if not d:
+            continue
+        try:
+            p = Path(d).resolve()
+            k = os.path.normcase(str(p))
+            if k not in seen:
+                seen.add(k)
+                out.append(p)
+        except OSError:
+            continue
+    return out
+
+
+def _is_under_dir(target: Path, base: Path) -> bool:
+    t = os.path.normcase(os.path.abspath(os.path.realpath(str(target))))
+    b = os.path.normcase(os.path.abspath(os.path.realpath(str(base))))
+    return t == b or t.startswith(b + os.sep)
+
+
+def _display_writable_path(target: Path) -> str:
+    try:
+        return str(target.relative_to(ROOT_DIR.resolve())).replace("\\", "/")
+    except ValueError:
+        return str(target).replace("\\", "/")
 
 
 def resolve_writable(raw_path: str) -> Path:
-    """校验并解析可写路径；越界/敏感路径直接 ValueError。"""
-    cleaned = str(raw_path or "").strip().replace("\\", "/").lstrip("/")
-    if not cleaned or "\x00" in cleaned or ":" in cleaned or ".." in cleaned.split("/"):
+    """校验并解析可写路径（支持工程内受控目录及用户桌面 Desktop 绝对路径）；越界/敏感路径直接 ValueError。"""
+    raw = str(raw_path or "").strip()
+    if not raw or "\x00" in raw or raw.startswith(("\\\\?\\", "\\\\.\\")):
+        raise ValueError(f"非法的目标路径: {raw_path!r}")
+    norm_slash = raw.replace("\\", "/")
+    if ".." in norm_slash.split("/"):
+        raise ValueError(f"非法的目标路径: {raw_path!r}")
+
+    p_in = Path(raw)
+    if p_in.is_absolute():
+        target = p_in.resolve()
+        if any(_is_under_dir(target, sr) for sr in _system_forbidden_roots()):
+            raise ValueError(f"安全拦截：禁止改写系统关键目录: {raw_path!r}")
+        desk = _desktop_dir()
+        if not _is_under_dir(target, desk) or target == desk:
+            raise ValueError(f"路径越界，绝对路径仅允许写入用户桌面目录: {raw_path!r}")
+        if target.suffix.lower() in _BINARY_FORBIDDEN_WRITE_EXTS:
+            raise ValueError(f"禁止通过文本工具覆写二进制或数据库文件 ({target.suffix}): {raw_path!r}")
+        return target
+
+    cleaned = norm_slash.lstrip("/")
+    if not cleaned or ":" in cleaned:
         raise ValueError(f"非法的目标路径: {raw_path!r}")
     root = ROOT_DIR.resolve()
     target = (root / cleaned).resolve()
@@ -77,7 +146,7 @@ def resolve_writable(raw_path: str) -> Path:
         return target
     raise ValueError(
         f"仅允许写 core/*.py、docs/*.md|json、scripts/*.py、tests/*.py、scratch/**、"
-        f".github/workflows/*.yml、bin/*.ps1、根级 {sorted(_ROOT_FILES)}（收到: {rel}）"
+        f".github/workflows/*.yml、bin/*.ps1、根级 {sorted(_ROOT_FILES)} 或用户桌面绝对路径（收到: {rel}）"
     )
 
 
@@ -100,7 +169,7 @@ def write_core_file(raw_path: str, content: str) -> Dict[str, Any]:
         except OSError:
             backed_up = False
     atomic_write_text_safe(target, text)
-    return {"ok": True, "path": str(target.relative_to(ROOT_DIR.resolve())).replace("\\", "/"),
+    return {"ok": True, "path": _display_writable_path(target),
             "bytes": len(text.encode("utf-8")), "backup": backed_up}
 
 
@@ -124,7 +193,7 @@ def patch_core_file(raw_path: str, old_text: str, new_text: str, *, replace_all:
         except SyntaxError as exc:
             return {"ok": False, "error": f"补丁会导致语法错误，已拒绝：{exc}"}
     atomic_write_text_safe(target, after)
-    return {"ok": True, "path": str(target.relative_to(ROOT_DIR.resolve())).replace("\\", "/"), "replaced": hits if replace_all else 1}
+    return {"ok": True, "path": _display_writable_path(target), "replaced": hits if replace_all else 1}
 
 
 def append_ledger(raw_path: str, lines: List[str]) -> Dict[str, Any]:
@@ -261,7 +330,11 @@ def read_transcript(session_id: str, *, offset: int = 0, limit: int = 40, keywor
 
 
 _ALLOW = frozenset({"python", "python3", "py", "pytest", "git", "node", "pnpm", "npm", "npx"})
-_GIT_BLOCKED = frozenset({"push", "remote", "clean", "reset", "filter-branch", "restore"})
+_GIT_BLOCKED = frozenset({
+    "push", "remote", "clean", "reset", "filter-branch", "restore",
+    "rm", "mv", "apply", "stash", "worktree", "checkout-index",
+    "read-tree", "am", "rebase", "merge", "cherry-pick", "revert",
+})
 _GIT_GLOBAL_SAFE_NOARG_OPTS = frozenset({
     "-p", "-P", "--paginate", "--no-pager", "--bare",
     "--no-optional-locks", "--no-replace-objects", "--no-advice",
@@ -562,7 +635,69 @@ def _validate_git_command(
             raise ValueError("禁止 git config 写入配置项（仅允许只读查询）")
 
 
-def parse_dev_command(command: str, *, cwd: str = "") -> List[str]:
+def _parse_python_dev_invocation(argv: List[str]) -> tuple[str, str, List[str]]:
+    """严格解析 python/py 命令行（含 -m 与合并短选项如 -uc），返回 ('c' | 'file' | 'm' | 'info' | 'other', target, rest_args)。"""
+    i = 1
+    n = len(argv)
+    if n <= 1:
+        return "other", "", []
+    while i < n:
+        tok = argv[i]
+        if tok in ("-V", "-VV", "--version", "-h", "--help", "--help-env", "--help-xoptions", "--help-all"):
+            return "info", "", []
+        if tok == "-c":
+            return ("c", argv[i + 1], argv[i + 2:]) if (i + 1 < n) else ("other", "", [])
+        if tok.startswith("-c") and len(tok) > 2:
+            return "c", tok[2:], argv[i + 1:]
+        if tok == "-m":
+            return ("m", argv[i + 1], argv[i + 2:]) if (i + 1 < n) else ("other", "", [])
+        if tok.startswith("-m") and len(tok) > 2:
+            return "m", tok[2:], argv[i + 1:]
+        if tok in ("-W", "-X", "--check-hash-based-pycs"):
+            i += 2
+            continue
+        if tok.startswith(("-W", "-X", "--check-hash-based-pycs=")):
+            i += 1
+            continue
+        if tok == "--":
+            i += 1
+            return ("file", argv[i], argv[i + 1:]) if i < n else ("other", "", [])
+        if tok == "-":
+            return "other", "", []
+        if tok.startswith("-") and not tok.startswith("--"):
+            flags = tok[1:]
+            for idx_f, ch in enumerate(flags):
+                if ch == "c":
+                    rem = flags[idx_f + 1:]
+                    if rem:
+                        return "c", rem, argv[i + 1:]
+                    return ("c", argv[i + 1], argv[i + 2:]) if (i + 1 < n) else ("other", "", [])
+                if ch == "m":
+                    rem = flags[idx_f + 1:]
+                    if rem:
+                        return "m", rem, argv[i + 1:]
+                    return ("m", argv[i + 1], argv[i + 2:]) if (i + 1 < n) else ("other", "", [])
+                if ch in ("W", "X"):
+                    if idx_f + 1 >= len(flags):
+                        i += 1
+                    break
+                if ch in ("V", "h"):
+                    return "info", "", []
+            i += 1
+            continue
+        if tok.startswith("--"):
+            return "other", "", []
+        return "file", tok, argv[i + 1:]
+    return "other", "", []
+
+
+def parse_dev_command(
+    command: str,
+    *,
+    cwd: str = "",
+    base_dir: Optional[Path] = None,
+    root_dir: Optional[Path] = None,
+) -> List[str]:
     text = str(command or "").strip()
     if not text:
         raise ValueError("command 不能为空")
@@ -580,24 +715,204 @@ def parse_dev_command(command: str, *, cwd: str = "") -> List[str]:
     if prog not in _ALLOW:
         raise ValueError(f"仅允许 {'/'.join(sorted(_ALLOW))}（收到: {prog}）")
     if prog == "git":
-        root = ROOT_DIR.resolve()
-        work = (root / cwd).resolve() if str(cwd or "").strip() else root
+        root = (root_dir or ROOT_DIR).resolve()
+        if base_dir is not None:
+            work = base_dir.resolve()
+        else:
+            work = (root / cwd).resolve() if str(cwd or "").strip() else root
         _validate_git_command(argv, base_dir=work, root_dir=root)
     return argv
 
 
-def run_dev_command(command: str, *, cwd: str = "", timeout_sec: int = 120) -> Dict[str, Any]:
+def run_dev_command(
+    command: str,
+    *,
+    cwd: str = "",
+    timeout_sec: int = 120,
+    allow_delete: bool = False,
+) -> Dict[str, Any]:
     root = ROOT_DIR.resolve()
-    work = (root / cwd).resolve() if str(cwd or "").strip() else root
-    if work != root and root not in work.parents:
-        raise ValueError("cwd 越界（必须在本工程目录内）")
-    argv = parse_dev_command(command, cwd=cwd)
+    desk = _desktop_dir()
+    cwd_s = str(cwd or "").strip()
+    if cwd_s.startswith(("\\\\?\\", "\\\\.\\")):
+        raise ValueError("非法的 cwd 路径前缀")
+    if not cwd_s:
+        work = root
+    else:
+        p_cwd = Path(cwd_s)
+        work = p_cwd.resolve() if p_cwd.is_absolute() else (root / cwd_s).resolve()
+        if any(_is_under_dir(work, sr) for sr in _system_forbidden_roots()):
+            raise ValueError("cwd 禁止指向系统关键目录")
+        if not (_is_under_dir(work, root) or _is_under_dir(work, desk)):
+            raise ValueError("cwd 越界（必须在本工程目录或用户桌面目录内）")
+    git_root = root if _is_under_dir(work, root) else desk
+    argv = parse_dev_command(command, base_dir=work, root_dir=git_root)
     timeout = max(5, min(600, int(timeout_sec or 120)))
     env = os.environ.copy()
+    env.pop("AUTOREGISTER_ALLOW_DELETE", None)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
+
+    exec_argv = list(argv)
+    prog_base = Path(argv[0]).name.lower()
+    if prog_base.endswith(".exe"):
+        prog_base = prog_base[:-4]
+    if prog_base in ("python", "python3", "py"):
+        py_mode, py_target, py_rest = _parse_python_dev_invocation(argv)
+        if py_mode == "other":
+            raise ValueError("不支持未受保护的 python 调用形态，请使用 `python -c`、`python <script.py>` 或 `python -m <module>`")
+        if py_mode in ("c", "file", "m"):
+            env["AUTOREGISTER_DEV_PROTECTED"] = json.dumps(
+                [str((root / rel).resolve()) for rel in _RUNTIME_PROTECTED_FILES],
+                ensure_ascii=False,
+            )
+            env["AUTOREGISTER_DEV_SYS_FORBIDDEN"] = json.dumps(
+                [str(r) for r in _system_forbidden_roots()],
+                ensure_ascii=False,
+            )
+            py_paths = [str(work)]
+            if str(root) not in py_paths:
+                py_paths.append(str(root))
+            if env.get("PYTHONPATH"):
+                py_paths.append(env["PYTHONPATH"])
+            env["AUTOREGISTER_PYTHONPATH"] = os.pathsep.join(py_paths)
+            env.pop("PYTHONPATH", None)
+            if allow_delete:
+                env["AUTOREGISTER_ALLOW_DELETE"] = "1"
+            guard_common = (
+                "import json,os,re,runpy,site,sys,urllib.parse\n"
+                "_ALLOW_DEL=os.environ.pop('AUTOREGISTER_ALLOW_DELETE','')=='1'\n"
+                "_EX_PP=[p for p in os.environ.pop('AUTOREGISTER_PYTHONPATH','').split(os.pathsep) if p]\n"
+                "def _strip_dev(s):\n"
+                " sb=s.replace('/','\\\\')\n"
+                " if sb.startswith('\\\\\\\\?\\\\UNC\\\\') or sb.startswith('\\\\\\\\?\\\\unc\\\\'): return '\\\\\\\\'+sb[8:]\n"
+                " if sb.startswith(('\\\\\\\\?\\\\','\\\\\\\\.\\\\')) and sb.lower()!='\\\\\\\\.\\\\nul': return sb[4:]\n"
+                " return s\n"
+                "def _nr(p): return os.path.normcase(os.path.abspath(_strip_dev(os.path.realpath(_strip_dev(p)))))\n"
+                "_PROT={_nr(p) for p in json.loads(os.environ.pop('AUTOREGISTER_DEV_PROTECTED','[]')) if p}\n"
+                "_SYS=[_nr(p) for p in json.loads(os.environ.pop('AUTOREGISTER_DEV_SYS_FORBIDDEN','[]')) if p]\n"
+                "_WF=getattr(os,'O_WRONLY',1)|getattr(os,'O_RDWR',2)|getattr(os,'O_CREAT',0)|getattr(os,'O_TRUNC',0)|getattr(os,'O_APPEND',0)\n"
+                "_DEL_RE=re.compile(r'(?:\\b(?:Remove-Item|Remove-ItemProperty|Clear-Content|DeleteFile[AW]?|RemoveDirectory[AW]?|unlinkSync|rmSync|rmdirSync)\\b|"
+                "\\[(?:System\\.)?IO\\.(?:File|Directory)\\]::Delete\\b|"
+                "(?<![A-Za-z0-9_.-])\\b(?:del|erase|rmdir|rd|rm|ri)(?:\\s+(?:--?[^\\s]*|/[A-Za-z]+|[^\\s-])|[\"/])|"
+                "\\brobocopy\\b[^\\r\\n]*?/mir\\b|"
+                "\\bgit\\s+(?:rm|clean|reset\\s+--hard|branch\\s+-[dD]|tag\\s+-d)\\b|"
+                "\\b(?:os\\.(?:remove|unlink|rmdir|removedirs)|shutil\\.rmtree)\\b|"
+                "\\.\\s*(?:unlink|rmdir)\\s*\\()',re.I)\n"
+                "_BAD_M=('ai_agent.py','dev_tools.py','net_guard.py','secrets.py','locks.py','failure_guard.py','agent_config.json','agent_guard_rules.json','agent_guard_rules_meta.json','sites/__init__.py','sites\\\\__init__.py','\\\\\\\\?\\\\','\\\\\\\\.\\\\','//?/','//./')\n"
+                "_CT=frozenset({'deletefilew','deletefilea','deletefiletransactedw','deletefiletransacteda',"
+                "'removedirectoryw','removedirectorya','removedirectorytransactedw','removedirectorytransacteda',"
+                "'shfileoperationw','shfileoperationa','ntdeletefile','zwdeletefile','setfileinformationbyhandle',"
+                "'ntsetinformationfile','zwsetinformationfile','movefilew','movefilea','movefileexw','movefileexa',"
+                "'replacefilew','replacefilea','createfilew','createfilea','ntcreatefile','zwcreatefile',"
+                "'remove','unlink','rmdir','_unlink','_wunlink','_rmdir','_wrmdir','unlinkat',"
+                "'getprocaddress','createprocessw','createprocessa','winexec','shellexecutew','shellexecutea','system','_wsystem','_popen','_wpopen'})\n"
+                "def _strip_uri(s):\n"
+                " t=s.strip()\n"
+                " if t.lower().startswith('file:'):\n"
+                "  t=t[5:]; q=t.find('?'); t=t[:q] if q>=0 else t; t=urllib.parse.unquote(t)\n"
+                "  if re.match(r'^/+[a-zA-Z]:',t): t=t.lstrip('/')\n"
+                " return t\n"
+                "def _is_atomic_tmp(src,dst):\n"
+                " s0=os.fsdecode(src) if isinstance(src,bytes) else str(src or '')\n"
+                " s1=os.fsdecode(dst) if isinstance(dst,bytes) else str(dst or '')\n"
+                " sn,dn=_nr(s0),_nr(s1)\n"
+                " if not sn or not dn or os.path.dirname(sn)!=os.path.dirname(dn): return False\n"
+                " b=os.path.basename(sn).lower()\n"
+                " return b.endswith(('.tmp','.bak','.part','.new')) or '.tmp.' in b\n"
+                "def _is_blk(raw):\n"
+                " if raw is None or isinstance(raw,int): return False\n"
+                " s=os.fsdecode(raw) if isinstance(raw,bytes) else str(raw)\n"
+                " st=s.strip(); sb=st.replace('/','\\\\')\n"
+                " if not st or st.lower() in ('nul','nul:','/dev/null','\\\\\\\\.\\\\nul'): return False\n"
+                " if sb.startswith(('\\\\\\\\?\\\\','\\\\\\\\.\\\\')) and sb.lower()!='\\\\\\\\.\\\\nul': return True\n"
+                " n=_nr(st)\n"
+                " if n in _PROT or ((os.sep+'agent_sessions'+os.sep) in n and (n.endswith(os.sep+'checkpoints') or (os.sep+'checkpoints'+os.sep) in n)): return True\n"
+                " return any(n==r or n.startswith(r+os.sep) for r in _SYS)\n"
+                "_SQ_BASE=None\n"
+                "def _inst_sq(conn,is_mem=False):\n"
+                " if conn is None or not hasattr(conn,'set_authorizer'): return\n"
+                " def _a(act,a1,a2,db,src):\n"
+                "  if act==24 and a1 and str(a1).strip() not in (':memory:',''):\n"
+                "   att=_strip_uri(str(a1))\n"
+                "   if _is_blk(att) or (not _ALLOW_DEL): return 1\n"
+                "  if (not _ALLOW_DEL) and (not is_mem) and act in (9,10,11,16,17): return 1\n"
+                "  return 0\n"
+                " try:\n"
+                "  if _SQ_BASE is not None: _SQ_BASE.set_authorizer(conn,_a)\n"
+                "  else: import sqlite3 as _sq; _sq.Connection.set_authorizer(conn,_a)\n"
+                " except Exception: pass\n"
+                "def _wrap_sq():\n"
+                " global _SQ_BASE\n"
+                " try: import sqlite3 as _sq, sqlite3.dbapi2 as _sq2\n"
+                " except Exception: return\n"
+                " _o=_sq.connect; _b=_sq.Connection; _SQ_BASE=_b\n"
+                " class _GC(_b):\n"
+                "  def set_authorizer(self,cb): raise PermissionError('[SANDBOX GUARD] 禁止覆盖 SQLite 安全授权器')\n"
+                " def _gc(*a,**kw):\n"
+                "  r=a[0] if a else kw.get('database',''); dp=_strip_uri(os.fsdecode(r) if isinstance(r,bytes) else str(r or ''))\n"
+                "  uf=kw.get('factory')\n"
+                "  if uf is None or uf is _b or uf is _GC: kw['factory']=_GC\n"
+                "  elif isinstance(uf,type) and issubclass(uf,_b):\n"
+                "   class _WU(uf):\n"
+                "    def set_authorizer(self,cb): raise PermissionError('[SANDBOX GUARD] 禁止覆盖 SQLite 安全授权器')\n"
+                "   kw['factory']=_WU\n"
+                "  else: kw['factory']=_GC\n"
+                "  c=_o(*a,**kw); _inst_sq(c,is_mem=(not dp or dp==':memory:')); return c\n"
+                " _sq.connect=_gc; _sq.Connection=_GC; _sq2.connect=_gc; _sq2.Connection=_GC; sys.modules.pop('_sqlite3',None)\n"
+                "def _h(ev,a):\n"
+                " if ev=='open':\n"
+                "  p,m,fl=a; w=(any(c in m for c in 'wax+') if isinstance(m,str) else (isinstance(fl,int) and bool(fl&_WF)))\n"
+                "  if w and _is_blk(p): raise PermissionError(f'[SANDBOX GUARD] 禁止改写受保护路径: {p}')\n"
+                " elif ev=='sqlite3.connect':\n"
+                "  db=_strip_uri(os.fsdecode(a[0]) if a and isinstance(a[0],bytes) else str(a[0] if a else ''))\n"
+                "  if db and db!=':memory:' and _is_blk(db): raise PermissionError(f'[SANDBOX GUARD] 禁止直连受保护 SQLite: {db}')\n"
+                " elif ev=='sqlite3.connect/handle' and a: _inst_sq(a[0],is_mem=False)\n"
+                " elif ev=='import' and a and str(a[0])=='_sqlite3': raise PermissionError('[SANDBOX GUARD] 禁止直接导入底层 _sqlite3')\n"
+                " elif ev in ('os.remove','os.unlink','os.rmdir','shutil.rmtree'):\n"
+                "  if a and _is_blk(a[0]): raise PermissionError(f'[SANDBOX GUARD] 禁止删除受保护路径: {a[0]}')\n"
+                "  if not _ALLOW_DEL: raise PermissionError(f'[DELETE GUARD] 禁止未经审批删除 ({ev}): {a[0] if a else \"\"}')\n"
+                " elif ev in ('os.truncate','os.chmod'):\n"
+                "  if a and _is_blk(a[0]): raise PermissionError(f'[SANDBOX GUARD] 禁止修改受保护路径 ({ev}): {a[0]}')\n"
+                "  if ev=='os.truncate' and a and (not _ALLOW_DEL): raise PermissionError(f'[DELETE GUARD] 禁止未经审批截断文件 ({ev}): {a[0]}')\n"
+                " elif ev in ('os.rename','shutil.move'):\n"
+                "  if len(a)>=2 and (_is_blk(a[0]) or _is_blk(a[1])): raise PermissionError('[SANDBOX GUARD] 禁止变更受保护路径')\n"
+                "  if (not _ALLOW_DEL) and len(a)>=2:\n"
+                "   ds=os.fsdecode(a[1]) if isinstance(a[1],bytes) else str(a[1] or '')\n"
+                "   if ds.strip().lower() in ('nul','nul:','/dev/null','\\\\\\\\.\\\\nul'): raise PermissionError('[DELETE GUARD] 禁止移入空设备')\n"
+                "   if os.path.lexists(_nr(ds)) and (not _is_atomic_tmp(a[0],a[1])): raise PermissionError(f'[DELETE GUARD] 禁止用 rename 覆盖已有文件: {ds}')\n"
+                " elif ev in ('shutil.copyfile','shutil.copytree','_winapi.CopyFile2','os.link','os.symlink'):\n"
+                "  if len(a)>=2 and (_is_blk(a[0]) or _is_blk(a[1])): raise PermissionError('[SANDBOX GUARD] 禁止变更受保护路径')\n"
+                " elif ev=='ctypes.dlsym' and len(a)>=2:\n"
+                "  if isinstance(a[1],int) or str(a[1]).lower() in _CT: raise PermissionError(f'[DELETE GUARD] 禁止通过 ctypes 调用底层文件/进程/删除 API ({a[1]})')\n"
+                " elif ev in ('os.system','os.spawn','os.exec','os.startfile','subprocess.Popen','_winapi.CreateProcess'):\n"
+                "  s=' '.join(' '.join(str(i) for i in x) if isinstance(x,(list,tuple)) else str(x) for x in a[:4])\n"
+                "  if any(m in s.lower() for m in _BAD_M): raise PermissionError(f'[SANDBOX GUARD] 禁止子进程触碰受保护文件 ({ev})')\n"
+                "  if (not _ALLOW_DEL) and _DEL_RE.search(s): raise PermissionError(f'[DELETE GUARD] 禁止未经审批执行删除命令 ({ev})')\n"
+                "_wrap_sq()\n"
+                "sys.addaudithook(_h)\n"
+                "try: site.main()\n"
+                "except Exception: pass\n"
+                "for _p in reversed(_EX_PP):\n"
+                " if _p and _p not in sys.path: sys.path.insert(0,_p)\n"
+            )
+            if py_mode == "c":
+                boot = guard_common + "_code=sys.argv[1]; sys.argv=['-c',*sys.argv[2:]]; exec(compile(_code,'<cmd>','exec'),{'__name__':'__main__'})\n"
+                exec_argv = [sys.executable, "-I", "-S", "-X", "utf8", "-B", "-u", "-c", boot, py_target, *py_rest]
+            elif py_mode == "m":
+                boot = guard_common + "_mod=sys.argv[1]; sys.argv=sys.argv[1:]; runpy.run_module(_mod,run_name='__main__',alter_sys=True)\n"
+                exec_argv = [sys.executable, "-I", "-S", "-X", "utf8", "-B", "-u", "-c", boot, py_target, *py_rest]
+            else:
+                boot = (
+                    guard_common
+                    + "_sp=sys.argv[1]; _sd=os.path.dirname(os.path.abspath(_sp))\n"
+                    + "if _sd and _sd not in sys.path: sys.path.insert(0,_sd)\n"
+                    + "sys.argv=sys.argv[1:]; runpy.run_path(_sp,run_name='__main__')\n"
+                )
+                exec_argv = [sys.executable, "-I", "-S", "-X", "utf8", "-B", "-u", "-c", boot, py_target, *py_rest]
+
     try:
-        proc = subprocess.run(argv, cwd=str(work), capture_output=True, text=True, encoding="utf-8",
+        proc = subprocess.run(exec_argv, cwd=str(work), capture_output=True, text=True, encoding="utf-8",
                               errors="replace", timeout=timeout, env=env,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except subprocess.TimeoutExpired:
@@ -616,14 +931,14 @@ def _fn(name: str, desc: str, props: Dict[str, Any], required: List[str]) -> Dic
 
 SCHEMAS: List[Dict[str, Any]] = [
     _fn("write_core_file", "受控写入工程源码/文档（core/*.py、tests/*.py、scripts/*.py、docs/*.md|json、"
-        "scratch/**、.github/workflows/*.yml、bin/*.ps1 与根级工程文件）；data/config/results 与核心安全模块"
-        "（core/ai_agent.py、core/dev_tools.py、core/net_guard.py、core/secrets.py、core/locks.py、core/failure_guard.py、core/__init__.py）永久禁写。"
+        "scratch/**、.github/workflows/*.yml、bin/*.ps1、根级工程文件）或用户桌面 Desktop 绝对路径文本文件；"
+        "data/config/results、系统关键目录与核心安全模块（core/ai_agent.py 等）永久禁写。"
         "写 .py 会先做语法编译校验，覆写既有文件前自动留 .bak。",
-        {"path": {"type": "string", "description": "相对工程根目录的路径"},
+        {"path": {"type": "string", "description": "相对工程根目录路径或用户桌面绝对路径"},
          "content": {"type": "string", "description": "完整文件内容"}}, ["path", "content"]),
-    _fn("patch_core_file", "对受控路径做定点文本替换（same whitelist as write_core_file），"
+    _fn("patch_core_file", "对受控路径（工程目录或用户桌面 Desktop 绝对路径）做定点文本替换，"
         "命中多处需 replace_all=true；改完会重新编译校验，语法错误直接拒绝。",
-        {"path": {"type": "string", "description": "相对工程根目录的路径"},
+        {"path": {"type": "string", "description": "相对工程根目录路径或用户桌面绝对路径"},
          "old_text": {"type": "string", "description": "要替换的原文"},
          "new_text": {"type": "string", "description": "替换后的文本"},
          "replace_all": {"type": "boolean", "description": "是否替换所有命中（默认 false）"}},
@@ -640,10 +955,10 @@ SCHEMAS: List[Dict[str, Any]] = [
          "limit": {"type": "integer", "description": "每页条数（1~200，默认 40）"},
          "keyword": {"type": "string", "description": "可选关键字过滤"}},
         ["session_id"]),
-    _fn("run_dev_command", "执行白名单裸命令：python/pytest/git/node/pnpm/npm/npx（禁止带路径可执行文件）。"
-        "不支持管道与重定向；git 全局参数走严格白名单且路径参数限制在工程目录内，禁止 push/remote/clean/reset/restore/branch -D/tag -d/checkout 覆写/switch -f/config 写入。",
+    _fn("run_dev_command", "执行白名单裸命令：python/pytest/git/node/pnpm/npm/npx（禁止带路径可执行文件；cwd 支持本工程目录或用户桌面目录）。"
+        "不支持管道与重定向；Python 执行内置运行时 DELETE GUARD，删除操作须经人工审批；git 禁止 push/remote/clean/reset/restore/rm/mv/apply/stash/worktree/checkout 覆写/config 写入。",
         {"command": {"type": "string", "description": "完整命令"},
-         "cwd": {"type": "string", "description": "相对工程根目录的工作目录（默认根目录）"},
+         "cwd": {"type": "string", "description": "相对工程根目录或用户桌面绝对路径的工作目录（默认根目录）"},
          "timeout_sec": {"type": "integer", "description": "超时秒数（5~600，默认 120）"}},
         ["command"]),
 ]
@@ -652,7 +967,7 @@ DEV_TOOL_NAMES = frozenset({"write_core_file", "patch_core_file", "append_ledger
                             "read_session_transcript", "run_dev_command"})
 
 
-def dispatch(name: str, args: Dict[str, Any]) -> tuple[bool, str]:
+def dispatch(name: str, args: Dict[str, Any], *, allow_delete: bool = False) -> tuple[bool, str]:
     """执行开发期工具，返回 (ok, json_text) 与 ai_agent 现有约定一致。"""
     a = args if isinstance(args, dict) else {}
     try:
@@ -669,7 +984,8 @@ def dispatch(name: str, args: Dict[str, Any]) -> tuple[bool, str]:
                                   keyword=str(a.get("keyword") or ""))
         elif name == "run_dev_command":
             res = run_dev_command(str(a.get("command") or ""), cwd=str(a.get("cwd") or ""),
-                                  timeout_sec=int(a.get("timeout_sec") or 120))
+                                  timeout_sec=int(a.get("timeout_sec") or 120),
+                                  allow_delete=bool(allow_delete))
         else:
             return False, f"未知开发工具: {name}"
     except ValueError as exc:

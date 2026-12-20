@@ -452,6 +452,311 @@ def _validate_https_api_base(raw: str, *, allow_empty: bool = False) -> str:
     return validate_public_http_url(clean, resolve_dns=False).rstrip("/")
 
 
+_TRACKING_QUERY_PARAMS = frozenset({
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+    "fbclid", "gclid", "mc_cid", "mc_eid", "ref_src",
+})
+_CARD_PREFIX_LABEL_RE = re.compile(
+    r"(?:卡号|银行卡|信用卡|虚拟卡|card\s*(?:no\.?|num(?:ber)?)?|pan)\s*[:：=]?",
+    re.I,
+)
+_CARD_EXP_LABEL_RE = re.compile(
+    r"(?:有效期|到期日?|exp(?:iry|iration)?(?:\s*date)?|valid\s*thru)\s*[:：=]?",
+    re.I,
+)
+_CARD_CVV_LABEL_RE = re.compile(r"(?:cvv2?|cvc2?|csc|security\s*code|安全码)\s*[:：=]?", re.I)
+_CARD_NUM_CAND_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?<![A-Za-z0-9]-)"
+    r"(\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{4}|\d{4}[ -]\d{6}[ -]\d{5}|\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{1,3}|\d{13,19})"
+    r"(?![A-Za-z0-9_])(?!-[A-Za-z])"
+)
+_SENSITIVE_ENV_KEY_RE = re.compile(
+    r"(?:^|_)(?:api_?key|key|secret|token|password|passwd|pwd|auth|cookie|bearer|credential|cvv|card|private)(?:$|_)",
+    re.I,
+)
+_SECRET_VALUE_PREFIX_RE = re.compile(
+    r"^(?:sk-|pk_|rk_|AIza|ghp_|gho_|github_pat_|xox[baprs]-|fc-|tvly-|jina_|apify_api_|CAP-|eyJ[A-Za-z0-9_-]{10,}\.)",
+    re.I,
+)
+_CARD_EXP_RE = re.compile(r"(?<!\d)(0?[1-9]|1[0-2])\s*[/\-]\s*(20\d{2}|\d{2})(?!\d)")
+_CARD_EXP_YM_RE = re.compile(r"(?<!\d)(20\d{2})\s*[/\-]\s*(0?[1-9]|1[0-2])(?!\d)")
+_LABELED_SERVICE_ALIASES: dict[str, str] = {
+    "firecrawl": "firecrawl",
+    "jina": "jina_reader",
+    "jina_reader": "jina_reader",
+    "scrapingbee": "scrapingbee",
+    "apify": "apify",
+    "tavily": "tavily",
+    "exa": "exa",
+    "serpapi": "serpapi",
+    "github": "github_api",
+    "github_api": "github_api",
+    "cloudflare": "cloudflare_api",
+    "cloudflare_api": "cloudflare_api",
+}
+_LABELED_CAPTCHA_ALIASES: dict[str, str] = {
+    "yescaptcha": "yescaptcha",
+    "2captcha": "2captcha",
+    "twocaptcha": "2captcha",
+    "capsolver": "capsolver",
+}
+_SERVICE_PRESET_BY_SLUG: dict[str, dict[str, str]] = {p["slug"]: p for p in SERVICE_PRESETS}
+
+
+def _luhn_check(digits: str) -> bool:
+    if not digits or not digits.isdigit() or not (13 <= len(digits) <= 19):
+        return False
+    total = 0
+    rev = digits[::-1]
+    for i, ch in enumerate(rev):
+        d = ord(ch) - 48
+        if i % 2 == 1:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    return (total % 10) == 0
+
+
+def _detect_card_brand(digits: str) -> str:
+    if digits.startswith("4"):
+        return "Visa"
+    if len(digits) >= 2 and digits[:2] in ("34", "37"):
+        return "Amex"
+    if len(digits) >= 4:
+        p2 = int(digits[:2])
+        p4 = int(digits[:4])
+        if 51 <= p2 <= 55 or 2221 <= p4 <= 2720:
+            return "Mastercard"
+        if p4 == 6011 or digits.startswith("65") or (644 <= int(digits[:3]) <= 649):
+            return "Discover"
+        if 3528 <= p4 <= 3589:
+            return "JCB"
+    if digits.startswith("62"):
+        return "UnionPay"
+    return "Card"
+
+
+def _mask_card_digits(digits: str) -> str:
+    if len(digits) <= 8:
+        return mask_secret(digits)
+    return f"{digits[:4]}****{digits[-4:]}"
+
+
+def _parse_card_line(line: str, *, strict_auto: bool = True) -> dict[str, Any] | None:
+    """解析并规范化卡片行，支持 `4242... | 12/28 | 123`、`----`、空格/逗号分隔与中文标签。"""
+    s = (line or "").strip()
+    if not s or "://" in s or "@" in s:
+        return None
+    if strict_auto and re.search(r"\b(?:sk-|fc-|tvly-|jina_|ghp_|github_pat_|apify_api_|cap-)", s, re.I):
+        return None
+    has_card_label = bool(
+        _CARD_PREFIX_LABEL_RE.search(s) or _CARD_EXP_LABEL_RE.search(s) or _CARD_CVV_LABEL_RE.search(s)
+    )
+    cleaned = _CARD_PREFIX_LABEL_RE.sub(" | ", s)
+    cleaned = _CARD_EXP_LABEL_RE.sub(" | ", cleaned)
+    cleaned = _CARD_CVV_LABEL_RE.sub(" | ", cleaned)
+
+    # 寻找首个 13~19 位卡号候选（绝不跨空白/----吞并后续有效期或 CVV）
+    card_digits = ""
+    card_span = (-1, -1)
+    for m in _CARD_NUM_CAND_RE.finditer(cleaned):
+        raw_seg = m.group(1)
+        digits = re.sub(r"\D", "", raw_seg)
+        if 13 <= len(digits) <= 19:
+            card_digits = digits
+            card_span = m.span(1)
+            break
+    if not card_digits:
+        return None
+
+    rest = (cleaned[: card_span[0]] + " | " + cleaned[card_span[1] :]).strip()
+    exp_mm = ""
+    exp_yy = ""
+    m_exp = _CARD_EXP_RE.search(rest)
+    if m_exp:
+        exp_mm = f"{int(m_exp.group(1)):02d}"
+        yr = m_exp.group(2)
+        exp_yy = yr[-2:]
+        rest = (rest[: m_exp.start()] + " | " + rest[m_exp.end() :]).strip()
+    else:
+        m_ym = _CARD_EXP_YM_RE.search(rest)
+        if m_ym:
+            exp_yy = m_ym.group(1)[-2:]
+            exp_mm = f"{int(m_ym.group(2)):02d}"
+            rest = (rest[: m_ym.start()] + " | " + rest[m_ym.end() :]).strip()
+
+    # 拆分剩余字段以提取分列年月（如 `| 12 | 2028 | 123`、`/12/28/123` 或中文逗号分隔）和 CVV
+    raw_tokens = [
+        t.strip().strip("-")
+        for t in re.split(r"(?:----|[\|,;/，；、\t]+|\s{2,}|\s+)", rest)
+        if t.strip().strip("-")
+    ]
+    leftover: list[str] = []
+    cvv = ""
+    i = 0
+    while i < len(raw_tokens):
+        tok = raw_tokens[i]
+        if (not exp_mm) and tok.isdigit() and 1 <= int(tok) <= 12 and len(tok) <= 2 and i + 1 < len(raw_tokens):
+            nxt = raw_tokens[i + 1]
+            if nxt.isdigit() and ((len(nxt) == 2 and int(nxt) >= 24) or (len(nxt) == 4 and 2024 <= int(nxt) <= 2099)):
+                exp_mm = f"{int(tok):02d}"
+                exp_yy = nxt[-2:]
+                i += 2
+                continue
+        if (not cvv) and tok.isdigit() and len(tok) in (3, 4):
+            cvv = tok
+            i += 1
+            continue
+        leftover.append(tok)
+        i += 1
+
+    luhn_ok = _luhn_check(card_digits)
+    has_exp = bool(exp_mm and exp_yy)
+    has_cvv = bool(cvv)
+    if strict_auto:
+        if not (has_exp and has_cvv) and not (has_card_label and (has_exp or has_cvv or luhn_ok)):
+            if not (luhn_ok and (has_exp or has_cvv) and len(card_digits) in (15, 16)):
+                return None
+
+    brand = _detect_card_brand(card_digits)
+    exp_str = f"{exp_mm}/{exp_yy}" if has_exp else ""
+    extra = " ".join(leftover).strip()[:160]
+    masked = _mask_card_digits(card_digits)
+    parts = [card_digits]
+    if exp_str:
+        parts.append(exp_str)
+    if cvv:
+        parts.append(cvv)
+    if extra:
+        parts.append(extra)
+    formatted_secret = " | ".join(parts)
+    display_key = f"{masked} | {exp_str}" if exp_str else masked
+    title = f"{brand} {masked}" + (f" ({exp_str})" if exp_str else "")
+    return {
+        "digits": card_digits,
+        "brand": brand,
+        "exp": exp_str,
+        "cvv": cvv,
+        "extra": extra,
+        "luhn_ok": luhn_ok,
+        "masked": masked,
+        "display_key": display_key,
+        "hint": display_key,
+        "title": title,
+        "formatted_secret": formatted_secret,
+        "fp": _secret_fingerprint(f"card:{card_digits}"),
+    }
+
+
+def _normalize_clean_link(raw: str) -> tuple[str, str]:
+    """清洗并标准化链接/主页 URL，返回 (normalized_value, inferred_category)。"""
+    s = (raw or "").strip().strip("<>\"'`").rstrip(".,;)")
+    if not s:
+        return "", "other"
+    low = s.lower()
+    if not low.startswith(("http://", "https://")):
+        if low.startswith("github.com/") or any(low.startswith(f"{sh}/") for sh in _SOCIAL_HOSTS):
+            s = "https://" + s
+            low = s.lower()
+    if low.startswith(("http://", "https://")):
+        parts = urlsplit(s)
+        scheme = parts.scheme.lower()
+        netloc = parts.netloc
+        path = parts.path
+        if path and path != "/" and path.endswith("/"):
+            path = path.rstrip("/")
+        q_pairs = [
+            (k, v)
+            for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+            if k.lower() not in _TRACKING_QUERY_PARAMS
+        ]
+        clean_q = urllib.parse.urlencode(q_pairs, doseq=True)
+        s = urllib.parse.urlunsplit((scheme, netloc, path, clean_q, ""))
+    return s, _infer_link_category(s)
+
+
+_MD_LINK_LINE_RE = re.compile(r"^\[([^\]]{1,80})\]\((https?://[^\s)]+)\)$")
+_BARE_EXP_LINE_RE = re.compile(r"^(?:0?[1-9]|1[0-2])\s*[/\-]\s*(?:20)?\d{2}$")
+_BARE_CVV_LINE_RE = re.compile(r"^\d{3,4}$")
+
+
+def _preprocess_ingest_lines(raw_text: str) -> list[str]:
+    """剥离 Markdown 围栏/列表符号/空行，展开 Markdown 链接，并将相邻的多行卡片属性块合并为单行以便统一解析。"""
+    text = (raw_text or "").replace("\ufeff", "").replace("\u200b", "").replace("\r\n", "\n").replace("\r", "\n")
+    cleaned_lines: list[str] = []
+    for raw_ln in text.splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln.startswith("```") or ln.startswith("#"):
+            continue
+        ln = re.sub(r"^(?:[-*•]+|\d+[.)、])\s+", "", ln).strip()
+        m_md = _MD_LINK_LINE_RE.match(ln)
+        if m_md:
+            ln = f"{m_md.group(2).strip()} | {m_md.group(1).strip()}"
+        if ln:
+            cleaned_lines.append(ln)
+
+    def _is_card_attr_line(cand: str) -> bool:
+        return bool(
+            _CARD_EXP_LABEL_RE.match(cand)
+            or _CARD_CVV_LABEL_RE.match(cand)
+            or _BARE_EXP_LINE_RE.match(cand)
+            or _BARE_CVV_LINE_RE.match(cand)
+            or re.match(r"^(?:持卡人|姓名|邮编|地址|zip|holder|name|billing)\s*[:：=]", cand, re.I)
+        )
+
+    # 将多行分列的单卡信息块（如 卡号: xxx / 有效期: 12/28 / CVV: 123 或纯数字分三行）折叠成单行
+    folded: list[str] = []
+    idx = 0
+    while idx < len(cleaned_lines):
+        cur = cleaned_lines[idx]
+        if _CARD_PREFIX_LABEL_RE.match(cur) or (
+            _CARD_NUM_CAND_RE.search(cur) and not _CARD_EXP_RE.search(cur) and idx + 1 < len(cleaned_lines)
+        ):
+            nxt = cleaned_lines[idx + 1] if idx + 1 < len(cleaned_lines) else ""
+            if _is_card_attr_line(nxt):
+                group = [cur]
+                j = idx + 1
+                while j < len(cleaned_lines) and j < idx + 5:
+                    cand = cleaned_lines[j]
+                    if _is_card_attr_line(cand):
+                        group.append(cand)
+                        j += 1
+                    else:
+                        break
+                folded.append(" | ".join(group))
+                idx = j
+                continue
+        folded.append(cur)
+        idx += 1
+    return folded
+
+
+def _compute_item_fingerprint(
+    kind: str,
+    account_or_key: str,
+    content: str,
+    secret_plain: str,
+    tags: list[str] | None = None,
+) -> str:
+    k = (kind or "text").strip().lower()
+    if k == "totp" and secret_plain:
+        try:
+            return _secret_fingerprint(f"totp:{_normalize_totp_base32(secret_plain)}")
+        except ValueError:
+            return _secret_fingerprint(f"totp:{secret_plain.strip()}")
+    if k == "account":
+        tag_lows = {t.lower() for t in (tags or [])}
+        if "card" in tag_lows or (secret_plain and _parse_card_line(secret_plain, strict_auto=True)):
+            parsed = _parse_card_line(secret_plain or account_or_key, strict_auto=False)
+            if parsed:
+                return parsed["fp"]
+        return _secret_fingerprint(f"account:{(account_or_key or '').strip().lower()}:{(secret_plain or '').strip()}")
+    if k == "kv":
+        return _secret_fingerprint(f"kv:{(account_or_key or '').strip().lower()}:{(content or '').strip()}")
+    return _secret_fingerprint(f"text:{(content or '').strip()}")
+
+
 def _infer_link_category(value: str) -> str:
     low = (value or "").strip().lower()
     if low.startswith(("http://", "https://")):
@@ -652,6 +957,7 @@ class ResourceVaultStore:
                     content TEXT NOT NULL DEFAULT '',
                     secret_enc TEXT NOT NULL DEFAULT '',
                     secret_hint TEXT NOT NULL DEFAULT '',
+                    secret_fp TEXT NOT NULL DEFAULT '',
                     allow_agent_read INTEGER NOT NULL DEFAULT 0,
                     tags_json TEXT NOT NULL DEFAULT '[]',
                     site_scope TEXT NOT NULL DEFAULT '*',
@@ -669,11 +975,17 @@ class ResourceVaultStore:
                 CREATE INDEX IF NOT EXISTS idx_items_kind ON reusable_items(kind, enabled);
                 """
             )
-            # 兼容既有旧库：补齐 captcha_providers.key_fp 列并回填单 Key 服务到 service_keys 池
+            # 兼容既有旧库：补齐 captcha_providers.key_fp 与 reusable_items.secret_fp 列并回填单 Key 服务到 service_keys 池
             cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(captcha_providers)").fetchall()}
             if "key_fp" not in cols:
                 try:
                     conn.execute("ALTER TABLE captcha_providers ADD COLUMN key_fp TEXT NOT NULL DEFAULT ''")
+                except sqlite3.OperationalError:
+                    pass
+            item_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(reusable_items)").fetchall()}
+            if "secret_fp" not in item_cols:
+                try:
+                    conn.execute("ALTER TABLE reusable_items ADD COLUMN secret_fp TEXT NOT NULL DEFAULT ''")
                 except sqlite3.OperationalError:
                     pass
             legacy_svcs = conn.execute(
@@ -2702,13 +3014,14 @@ class ResourceVaultStore:
                 new_id = f"itm_{secrets.token_hex(5)}"
                 sec_enc = protect_secret(clean_secret) if (eff_kind in ("account", "totp") and clean_secret) else ""
                 sec_hint = mask_secret(clean_secret) if (eff_kind in ("account", "totp") and clean_secret) else ""
+                sec_fp = _compute_item_fingerprint(eff_kind, clean_acct, clean_content, clean_secret, clean_tags)
                 conn.execute(
                     """
                     INSERT INTO reusable_items (
                         id, slug, kind, title, account_or_key, content,
-                        secret_enc, secret_hint, allow_agent_read, tags_json,
+                        secret_enc, secret_hint, secret_fp, allow_agent_read, tags_json,
                         site_scope, enabled, note, use_count, last_used_at, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
                     """,
                     (
                         new_id,
@@ -2719,6 +3032,7 @@ class ResourceVaultStore:
                         clean_content,
                         sec_enc,
                         sec_hint,
+                        sec_fp,
                         1 if (eff_kind == "account" and allow_agent_read) else 0,
                         json.dumps(clean_tags, ensure_ascii=False),
                         eff_scope,
@@ -2734,6 +3048,7 @@ class ResourceVaultStore:
                 same_kind = str(existing["kind"] or "") == eff_kind
                 if eff_kind in ("text", "kv") and not clean_content:
                     raise ValueError("文本/字段资料内容不能为空")
+                sec_fp = str(existing["secret_fp"] or "")
                 if eff_kind in ("account", "totp"):
                     is_fresh_secret = bool(
                         clean_secret
@@ -2744,12 +3059,19 @@ class ResourceVaultStore:
                         eff_sec = _normalize_totp_base32(clean_secret) if eff_kind == "totp" else clean_secret
                         sec_enc = protect_secret(eff_sec)
                         sec_hint = mask_secret(eff_sec)
+                        sec_fp = _compute_item_fingerprint(eff_kind, clean_acct, clean_content, eff_sec, clean_tags)
                     elif same_kind:
                         sec_enc = str(existing["secret_enc"] or "")
                         sec_hint = str(existing["secret_hint"] or "")
+                        try:
+                            raw_prev = unprotect_secret(sec_enc) if sec_enc else ""
+                        except Exception:
+                            raw_prev = ""
+                        sec_fp = _compute_item_fingerprint(eff_kind, clean_acct, clean_content, raw_prev, clean_tags)
                     else:
                         sec_enc = ""
                         sec_hint = ""
+                        sec_fp = _compute_item_fingerprint(eff_kind, clean_acct, clean_content, "", clean_tags)
                     if eff_kind == "totp" and not sec_enc:
                         raise ValueError("2FA 条目必须填写 Base32 密钥或 otpauth:// 链接")
                     if eff_kind == "account" and not clean_acct and not sec_enc:
@@ -2757,11 +3079,12 @@ class ResourceVaultStore:
                 else:
                     sec_enc = ""
                     sec_hint = ""
+                    sec_fp = _compute_item_fingerprint(eff_kind, clean_acct, clean_content, "", clean_tags)
                 conn.execute(
                     """
                     UPDATE reusable_items
                     SET slug = ?, kind = ?, title = ?, account_or_key = ?, content = ?,
-                        secret_enc = ?, secret_hint = ?, allow_agent_read = ?, tags_json = ?,
+                        secret_enc = ?, secret_hint = ?, secret_fp = ?, allow_agent_read = ?, tags_json = ?,
                         site_scope = ?, enabled = ?, note = ?, updated_at = ?
                     WHERE id = ?
                     """,
@@ -2773,6 +3096,7 @@ class ResourceVaultStore:
                         clean_content,
                         sec_enc,
                         sec_hint,
+                        sec_fp,
                         1 if (eff_kind == "account" and allow_agent_read) else 0,
                         json.dumps(clean_tags, ensure_ascii=False),
                         eff_scope,
@@ -2996,6 +3320,847 @@ class ResourceVaultStore:
                     out["secret_protected"] = True
                     out["hint"] = "该凭据默认保护，未开启「允许 Agent 读取明文」；如需直接读取请由用户在素材库手动授权。"
         return out
+
+    # ------------------------------------------------------------------
+    # 5.5 会话自动投喂清洗、先对比去重、整理入库与可选重探 (ingest_materials)
+    # ------------------------------------------------------------------
+
+    def _classify_ingest_line(
+        self,
+        line: str,
+        *,
+        target_section: str,
+        provider: str,
+        service_slug: str,
+        existing_service_slugs: set[str],
+    ) -> dict[str, Any]:
+        """将清洗后的单行素材归类并格式化，返回内部候选记录（不落库）。"""
+        sec = target_section
+        raw = line.strip()
+        if not raw or len(raw) > _MAX_SECRET_LEN:
+            return {"section": "invalid", "reason": "空行或超过长度上限"}
+
+        # 显式指定板块优先
+        if sec == "card":
+            parsed = _parse_card_line(raw, strict_auto=False)
+            if not parsed:
+                return {"section": "invalid", "reason": "未识别到 13~19 位有效卡号"}
+            return {"section": "card", **parsed}
+
+        if sec == "captcha":
+            prov = (provider or "yescaptcha").strip().lower()
+            prov = _LABELED_CAPTCHA_ALIASES.get(prov, prov)
+            if prov not in CAPTCHA_PROVIDER_PRESETS:
+                prov = "yescaptcha"
+            lbl = ""
+            val = raw
+            if "----" in raw:
+                val, lbl = [p.strip() for p in raw.split("----", 1)]
+            elif "|" in raw:
+                val, lbl = [p.strip() for p in raw.split("|", 1)]
+            elif ":" in raw and raw.split(":", 1)[0].strip().lower() in _LABELED_CAPTCHA_ALIASES:
+                p_head, val = [p.strip() for p in raw.split(":", 1)]
+                prov = _LABELED_CAPTCHA_ALIASES[p_head.lower()]
+            if not val or any(ch in val for ch in ("\r", "\n", "\x00")):
+                return {"section": "invalid", "reason": "验证服务 Key 非法"}
+            return {
+                "section": "captcha",
+                "provider": prov,
+                "key": val,
+                "label": lbl[:80],
+                "hint": mask_secret(val),
+                "fp": _secret_fingerprint(val),
+            }
+
+        if sec == "service":
+            slug = _normalize_slug(service_slug, "svc") if service_slug.strip() else ""
+            lbl = ""
+            val = raw
+            if "----" in raw:
+                p0, p1 = [p.strip() for p in raw.split("----", 1)]
+                if not slug and (p0.lower() in _LABELED_SERVICE_ALIASES or p0.lower() in existing_service_slugs):
+                    slug = _LABELED_SERVICE_ALIASES.get(p0.lower(), p0.lower())
+                    val = p1
+                else:
+                    val, lbl = p0, p1
+            elif "|" in raw:
+                p0, p1 = [p.strip() for p in raw.split("|", 1)]
+                if not slug and (p0.lower() in _LABELED_SERVICE_ALIASES or p0.lower() in existing_service_slugs):
+                    slug = _LABELED_SERVICE_ALIASES.get(p0.lower(), p0.lower())
+                    val = p1
+                else:
+                    val, lbl = p0, p1
+            elif ":" in raw:
+                p0, p1 = [p.strip() for p in raw.split(":", 1)]
+                if p0.lower() in _LABELED_SERVICE_ALIASES or p0.lower() in existing_service_slugs:
+                    slug = _LABELED_SERVICE_ALIASES.get(p0.lower(), p0.lower())
+                    val = p1
+            if not slug:
+                slug = self._infer_service_slug_from_key(val)
+            if not slug:
+                return {"section": "invalid", "reason": "无法识别外部接口归属，请指定 service_slug"}
+            if not val or any(ch in val for ch in ("\r", "\n", "\x00")):
+                return {"section": "invalid", "reason": "外部接口 Key 非法"}
+            return {
+                "section": "service",
+                "service_slug": slug,
+                "key": val,
+                "label": lbl[:80],
+                "hint": mask_secret(val),
+                "fp": _secret_fingerprint(val),
+            }
+
+        if sec == "link":
+            lbl = ""
+            val_raw = raw
+            if "----" in raw:
+                val_raw, lbl = [p.strip() for p in raw.split("----", 1)]
+            elif "|" in raw:
+                val_raw, lbl = [p.strip() for p in raw.split("|", 1)]
+            norm_val, cat = _normalize_clean_link(val_raw)
+            if not norm_val or len(norm_val) > 2048:
+                return {"section": "invalid", "reason": "链接内容为空或超长"}
+            return {"section": "link", "category": cat, "value": norm_val, "label": lbl[:120], "hint": norm_val[:96]}
+
+        if sec == "totp":
+            parts = [p.strip() for p in (raw.split("----") if "----" in raw else raw.split("|"))]
+            title, acct, secret_raw = "", "", ""
+            if len(parts) >= 3:
+                title, acct, secret_raw = parts[0], parts[1], parts[2]
+            elif len(parts) == 2:
+                title, secret_raw = parts[0], parts[1]
+            else:
+                secret_raw = re.sub(r"^(?:2fa|totp|otp)\s*[:：=]\s*", "", parts[0], flags=re.I).strip()
+                if secret_raw.lower().startswith("otpauth://"):
+                    parsed_u = urllib.parse.urlparse(secret_raw)
+                    lbl_u = urllib.parse.unquote(parsed_u.path.lstrip("/"))
+                    title = lbl_u[:80] or "2FA"
+                    acct = lbl_u.split(":", 1)[1] if ":" in lbl_u else ""
+            try:
+                norm_b32 = _normalize_totp_base32(secret_raw)
+            except ValueError as exc:
+                return {"section": "invalid", "reason": str(exc)}
+            return {
+                "section": "totp",
+                "title": (title or acct or f"2FA {mask_secret(norm_b32)}")[:100],
+                "account_or_key": acct[:200],
+                "secret": norm_b32,
+                "hint": mask_secret(norm_b32),
+                "fp": _secret_fingerprint(f"totp:{norm_b32}"),
+            }
+
+        if sec == "account":
+            parts = [p.strip() for p in (raw.split("----") if "----" in raw else raw.split("|"))]
+            if len(parts) >= 3:
+                title, acct, pwd = parts[0], parts[1], parts[2]
+            elif len(parts) == 2:
+                acct, pwd = parts[0], parts[1]
+                title = acct[:80]
+            else:
+                acct, pwd, title = parts[0], "", parts[0][:80]
+            if not acct and not pwd:
+                return {"section": "invalid", "reason": "账号内容为空"}
+            return {
+                "section": "account",
+                "title": title[:100],
+                "account_or_key": acct[:200],
+                "secret": pwd,
+                "hint": f"{acct[:40]} | {mask_secret(pwd)}" if pwd else acct[:60],
+                "fp": _secret_fingerprint(f"account:{acct.lower()}:{pwd}"),
+            }
+
+        if sec == "kv":
+            if "----" in raw:
+                k_name, k_val = [p.strip() for p in raw.split("----", 1)]
+            elif "|" in raw:
+                k_name, k_val = [p.strip() for p in raw.split("|", 1)]
+            elif "=" in raw:
+                k_name, k_val = [p.strip() for p in raw.split("=", 1)]
+            elif ":" in raw:
+                k_name, k_val = [p.strip() for p in raw.split(":", 1)]
+            else:
+                return {"section": "invalid", "reason": "KV 格式需包含 = / : / | / ---- 分隔符"}
+            if not k_name or not k_val:
+                return {"section": "invalid", "reason": "KV 键或值为空"}
+            return {
+                "section": "kv",
+                "title": k_name[:80],
+                "account_or_key": k_name[:200],
+                "content": k_val[:8000],
+                "hint": f"{k_name[:40]}={k_val[:40]}",
+                "fp": _secret_fingerprint(f"kv:{k_name.lower()}:{k_val}"),
+            }
+
+        if sec == "text":
+            parts = [p.strip() for p in (raw.split("----") if "----" in raw else raw.split("|"))]
+            title, content = (parts[0], parts[1]) if len(parts) >= 2 else (raw[:36], raw)
+            if not content:
+                return {"section": "invalid", "reason": "文本内容为空"}
+            return {
+                "section": "text",
+                "title": title[:100],
+                "content": content[:8000],
+                "hint": content[:64],
+                "fp": _secret_fingerprint(f"text:{content}"),
+            }
+
+        # --- auto 模式自动判型（显式标签/知名 Key 前缀/调用方上下文优先于卡片启发式，防误判）---
+        # 1) otpauth:// 或显式 2FA/TOTP 前缀
+        if raw.lower().startswith("otpauth://") or re.match(r"^(?:2fa|totp)\s*[:：=|]", raw, re.I):
+            return self._classify_ingest_line(
+                raw,
+                target_section="totp",
+                provider=provider,
+                service_slug=service_slug,
+                existing_service_slugs=existing_service_slugs,
+            )
+
+        # 2) 带显式前缀标签的验证服务 / 外部接口 Key（如 `yescaptcha: xxx` / `firecrawl | fc-xxx` / `exa: xxx`）
+        m_lbl = re.match(r"^([a-zA-Z0-9_-]{2,24})\s*(?:[:：=]|----|\|)\s*(.+)$", raw)
+        if m_lbl:
+            head_low = m_lbl.group(1).strip().lower()
+            tail_val = m_lbl.group(2).strip()
+            if head_low in _LABELED_CAPTCHA_ALIASES and tail_val and "://" not in tail_val:
+                return self._classify_ingest_line(
+                    tail_val,
+                    target_section="captcha",
+                    provider=_LABELED_CAPTCHA_ALIASES[head_low],
+                    service_slug="",
+                    existing_service_slugs=existing_service_slugs,
+                )
+            if (head_low in _LABELED_SERVICE_ALIASES or head_low in existing_service_slugs) and tail_val and "://" not in tail_val:
+                return self._classify_ingest_line(
+                    tail_val,
+                    target_section="service",
+                    provider="",
+                    service_slug=_LABELED_SERVICE_ALIASES.get(head_low, head_low),
+                    existing_service_slugs=existing_service_slugs,
+                )
+
+        # 3) 知名 Key 前缀自动归入验证服务或外部接口多 Key 池
+        key_only = raw.split("----", 1)[0].split("|", 1)[0].strip()
+        if key_only.upper().startswith("CAP-") and len(key_only) >= 20:
+            return self._classify_ingest_line(
+                raw,
+                target_section="captcha",
+                provider="capsolver",
+                service_slug="",
+                existing_service_slugs=existing_service_slugs,
+            )
+        inferred_svc = self._infer_service_slug_from_key(key_only)
+        if inferred_svc:
+            return self._classify_ingest_line(
+                raw,
+                target_section="service",
+                provider="",
+                service_slug=inferred_svc,
+                existing_service_slugs=existing_service_slugs,
+            )
+
+        # 4) 调用方显式指定 provider / service_slug 上下文优先于卡片启发式
+        if provider.strip():
+            return self._classify_ingest_line(
+                raw,
+                target_section="captcha",
+                provider=provider,
+                service_slug="",
+                existing_service_slugs=existing_service_slugs,
+            )
+        if service_slug.strip():
+            return self._classify_ingest_line(
+                raw,
+                target_section="service",
+                provider="",
+                service_slug=service_slug,
+                existing_service_slugs=existing_service_slugs,
+            )
+
+        # 5) 虚拟卡 / 银行卡（含卡号+有效期/CVV 或标准 Luhn 卡段）
+        parsed_card = _parse_card_line(raw, strict_auto=True)
+        if parsed_card is not None:
+            return {"section": "card", **parsed_card}
+
+        # 6) URL / GitHub / 社交主页链接
+        low = raw.lower()
+        if (
+            low.startswith(("http://", "https://"))
+            or low.startswith("github.com/")
+            or any(low.startswith(f"{sh}/") for sh in _SOCIAL_HOSTS)
+        ):
+            return self._classify_ingest_line(
+                raw,
+                target_section="link",
+                provider="",
+                service_slug="",
+                existing_service_slugs=existing_service_slugs,
+            )
+
+        # 7) 邮箱账号凭据（email----password 或 email | password）
+        if ("----" in raw or "|" in raw) and "@" in raw.split("----", 1)[0].split("|", 1)[0]:
+            return self._classify_ingest_line(
+                raw,
+                target_section="account",
+                provider="",
+                service_slug="",
+                existing_service_slugs=existing_service_slugs,
+            )
+
+        # 8) .env 风格 KEY=VAL 智能分流：严禁把敏感 API Key / TOTP / Secret 明文落入 unencrypted kv
+        if "=" in raw:
+            k_left, v_raw = raw.split("=", 1)
+            k_left = k_left.strip()
+            v_right = v_raw.strip().strip("\"'")
+            if k_left and re.fullmatch(r"[A-Za-z0-9_.\-]{2,48}", k_left) and v_right:
+                k_low = k_left.lower()
+                # 8a) 命中已知外部接口 Key 前缀 -> 直接加密入外部接口池
+                env_svc = self._infer_service_slug_from_key(v_right)
+                if env_svc:
+                    return self._classify_ingest_line(
+                        f"{v_right} | {k_left}",
+                        target_section="service",
+                        provider="",
+                        service_slug=env_svc,
+                        existing_service_slugs=existing_service_slugs,
+                    )
+                # 8b) 命中验证服务环境变量名或 CAP- 前缀 -> 直接加密入验证服务
+                if v_right.upper().startswith("CAP-") and len(v_right) >= 20:
+                    return self._classify_ingest_line(
+                        f"{v_right} | {k_left}",
+                        target_section="captcha",
+                        provider="capsolver",
+                        service_slug="",
+                        existing_service_slugs=existing_service_slugs,
+                    )
+                for calias, cprov in _LABELED_CAPTCHA_ALIASES.items():
+                    if calias in k_low:
+                        return self._classify_ingest_line(
+                            f"{v_right} | {k_left}",
+                            target_section="captcha",
+                            provider=cprov,
+                            service_slug="",
+                            existing_service_slugs=existing_service_slugs,
+                        )
+                # 8c) 命中 TOTP/2FA 环境变量 -> 直接加密入 2FA
+                if any(tok in k_low for tok in ("totp", "2fa", "otp_secret")):
+                    totp_rec = self._classify_ingest_line(
+                        f"{k_left} | {v_right}",
+                        target_section="totp",
+                        provider="",
+                        service_slug="",
+                        existing_service_slugs=existing_service_slugs,
+                    )
+                    if totp_rec["section"] == "totp":
+                        return totp_rec
+                # 8d) 其它疑似敏感密钥/令牌环境变量 -> 拒绝明文入 KV，要求显式指定加密板块
+                if _SENSITIVE_ENV_KEY_RE.search(k_left) or _SECRET_VALUE_PREFIX_RE.match(v_right):
+                    return {
+                        "section": "invalid",
+                        "reason": f"检测到疑似敏感环境变量 ({k_left})，为防明文落入 KV 已拒绝；请明确指定 target_section（如 service/captcha/totp/account）",
+                    }
+                return self._classify_ingest_line(
+                    raw,
+                    target_section="kv",
+                    provider="",
+                    service_slug="",
+                    existing_service_slugs=existing_service_slugs,
+                )
+
+        return {"section": "invalid", "reason": "无法自动判型，请明确指定 target_section（如 captcha/service/card/link/account/text）"}
+
+    @staticmethod
+    def _infer_service_slug_from_key(key: str) -> str:
+        k = (key or "").strip()
+        if len(k) < 12 or " " in k or "://" in k:
+            return ""
+        if k.startswith("fc-"):
+            return "firecrawl"
+        if k.startswith("jina_"):
+            return "jina_reader"
+        if k.startswith("tvly-"):
+            return "tavily"
+        if k.startswith(("ghp_", "github_pat_")):
+            return "github_api"
+        if k.startswith("apify_api_"):
+            return "apify"
+        return ""
+
+    def ingest_materials(
+        self,
+        raw_text: str = "",
+        *,
+        target_section: str = "auto",
+        provider: str = "",
+        service_slug: str = "",
+        service_name: str = "",
+        base_url: str = "",
+        auth_type: str = "bearer",
+        auth_param: str = "Authorization",
+        tags: Any = None,
+        site_scope: str = "*",
+        note: str = "",
+        allow_agent_read: bool | None = None,
+        dry_run: bool = False,
+        probe: bool = False,
+        probe_existing: bool = False,
+    ) -> dict[str, Any]:
+        """会话自动素材入库闭环：先与素材库已有数据比对去重 → 挑出新增项清洗排版 → 加密落库 → 可选在线重探。
+
+        全程返回脱敏统计与摘要，绝不在结果中回显任何明文卡号、CVV、API Key 或 TOTP 种子。
+        """
+        sec = (target_section or "auto").strip().lower()
+        allowed_secs = frozenset({"auto", "captcha", "service", "link", "card", "totp", "account", "kv", "text"})
+        if sec not in allowed_secs:
+            raise ValueError(f"不支持的 target_section: {target_section!r}（支持: {', '.join(sorted(allowed_secs))}）")
+
+        text_in = str(raw_text or "")
+        if len(text_in) > _MAX_BATCH_TEXT_CHARS:
+            raise ValueError(f"投喂内容超过大小上限 ({_MAX_BATCH_TEXT_CHARS} 字符)")
+
+        folded_lines = _preprocess_ingest_lines(text_in) if text_in.strip() else []
+        if len(folded_lines) > _MAX_BATCH_LINES:
+            raise ValueError(f"单次最多处理 {_MAX_BATCH_LINES} 条素材，当前 {len(folded_lines)} 条")
+
+        clean_tags = _normalize_tags(tags)
+        eff_scope = _normalize_site_scope(site_scope)
+        clean_note = (note or "").strip()[:300]
+        eff_base_url = _validate_https_api_base(base_url, allow_empty=True) if base_url.strip() else ""
+
+        # Step 1: 读取素材库既有指纹索引（先比对，再挑新；dry_run=True 时纯只读不写库）
+        existing_cap_fps: dict[str, set[str]] = {}
+        existing_svc_by_slug: dict[str, str] = {}
+        existing_svc_key_fps: dict[str, set[str]] = {}
+        existing_links: set[tuple[str, str]] = set()
+        existing_item_fps: set[str] = set()
+
+        with self._lock, self._conn(write=(not dry_run)) as conn:
+            for r in conn.execute("SELECT id, provider, key_fp, api_key_enc FROM captcha_providers").fetchall():
+                prov_k = str(r["provider"] or "").lower()
+                fp = str(r["key_fp"] or "")
+                if not fp and r["api_key_enc"]:
+                    try:
+                        fp = _secret_fingerprint(unprotect_secret(str(r["api_key_enc"])))
+                        if not dry_run:
+                            conn.execute("UPDATE captcha_providers SET key_fp = ? WHERE id = ?", (fp, str(r["id"])))
+                    except Exception:
+                        pass
+                if fp:
+                    existing_cap_fps.setdefault(prov_k, set()).add(fp)
+
+            for r in conn.execute("SELECT id, slug FROM external_services").fetchall():
+                existing_svc_by_slug[str(r["slug"]).lower()] = str(r["id"])
+
+            for r in conn.execute("SELECT service_id, key_fp FROM service_keys").fetchall():
+                if r["key_fp"]:
+                    existing_svc_key_fps.setdefault(str(r["service_id"]), set()).add(str(r["key_fp"]))
+
+            for r in conn.execute("SELECT category, value FROM link_pools").fetchall():
+                existing_links.add((str(r["category"]).lower(), str(r["value"])))
+
+            for r in conn.execute(
+                "SELECT id, kind, account_or_key, content, secret_enc, secret_fp, tags_json FROM reusable_items"
+            ).fetchall():
+                fp = str(r["secret_fp"] or "")
+                if not fp:
+                    raw_s = ""
+                    if r["secret_enc"]:
+                        try:
+                            raw_s = unprotect_secret(str(r["secret_enc"]))
+                        except Exception:
+                            raw_s = ""
+                    fp = _compute_item_fingerprint(
+                        str(r["kind"] or "text"),
+                        str(r["account_or_key"] or ""),
+                        str(r["content"] or ""),
+                        raw_s,
+                        _safe_json_loads_list(r["tags_json"]),
+                    )
+                    if fp and not dry_run:
+                        conn.execute("UPDATE reusable_items SET secret_fp = ? WHERE id = ?", (fp, str(r["id"])))
+                if fp:
+                    existing_item_fps.add(fp)
+
+        # Step 2: 清洗分类 + 与库内及批内双层比对去重
+        existing_slug_set = set(existing_svc_by_slug.keys())
+        to_add: list[dict[str, Any]] = []
+        duplicate_items: list[dict[str, Any]] = []
+        invalid_items: list[dict[str, Any]] = []
+        by_section: dict[str, dict[str, int]] = {}
+
+        def _bump(s_name: str, field: str) -> None:
+            b = by_section.setdefault(s_name, {"added": 0, "duplicate": 0, "invalid": 0})
+            b[field] = int(b.get(field, 0)) + 1
+
+        batch_cap_fps: dict[str, set[str]] = {}
+        batch_svc_fps: dict[str, set[str]] = {}
+        batch_links: set[tuple[str, str]] = set()
+        batch_item_fps: set[str] = set()
+
+        for idx, line in enumerate(folded_lines, 1):
+            rec = self._classify_ingest_line(
+                line,
+                target_section=sec,
+                provider=provider,
+                service_slug=service_slug,
+                existing_service_slugs=existing_slug_set,
+            )
+            rsec = rec["section"]
+            if rsec == "invalid":
+                invalid_items.append({"line": idx, "reason": rec.get("reason", "格式无法识别")})
+                _bump("invalid", "invalid")
+                continue
+
+            if rsec == "captcha":
+                prov_k = rec["provider"]
+                fp = rec["fp"]
+                if prov_k == "custom" and not eff_base_url:
+                    invalid_items.append({"line": idx, "reason": "自定义验证服务缺少 HTTPS base_url"})
+                    _bump("captcha", "invalid")
+                    continue
+                if fp in existing_cap_fps.get(prov_k, set()) or fp in batch_cap_fps.get(prov_k, set()):
+                    duplicate_items.append({"section": "captcha", "provider": prov_k, "hint": rec["hint"], "reason": "已存在相同验证服务 Key"})
+                    _bump("captcha", "duplicate")
+                    continue
+                batch_cap_fps.setdefault(prov_k, set()).add(fp)
+                to_add.append(rec)
+
+            elif rsec == "service":
+                sslug = rec["service_slug"].lower()
+                fp = rec["fp"]
+                sid = existing_svc_by_slug.get(sslug, "")
+                if (sid and fp in existing_svc_key_fps.get(sid, set())) or fp in batch_svc_fps.get(sslug, set()):
+                    duplicate_items.append({"section": "service", "service": sslug, "hint": rec["hint"], "reason": "该接口 Key 池已存在相同密钥"})
+                    _bump("service", "duplicate")
+                    continue
+                if not sid and sslug not in _SERVICE_PRESET_BY_SLUG and not eff_base_url:
+                    invalid_items.append({"line": idx, "reason": f"未知外部接口 {sslug}，新建自定义接口请提供 HTTPS base_url"})
+                    _bump("service", "invalid")
+                    continue
+                batch_svc_fps.setdefault(sslug, set()).add(fp)
+                to_add.append(rec)
+
+            elif rsec == "link":
+                lk = (rec["category"], rec["value"])
+                if lk in existing_links or lk in batch_links:
+                    duplicate_items.append({"section": "link", "category": rec["category"], "hint": rec["hint"], "reason": "链接池已存在相同条目"})
+                    _bump("link", "duplicate")
+                    continue
+                batch_links.add(lk)
+                to_add.append(rec)
+
+            else:
+                fp = rec["fp"]
+                if fp in existing_item_fps or fp in batch_item_fps:
+                    duplicate_items.append({"section": rsec, "hint": rec.get("hint") or rec.get("display_key") or "", "reason": "常用资料库已存在相同条目"})
+                    _bump(rsec, "duplicate")
+                    continue
+                batch_item_fps.add(fp)
+                to_add.append(rec)
+
+        # Step 3: 写入新增项（dry_run=True 时仅预览不写库）
+        added_items: list[dict[str, Any]] = []
+        new_cap_ids: list[str] = []
+        new_svc_keys_by_sid: dict[str, list[str]] = {}
+        sid_to_slug: dict[str, str] = {v: k for k, v in existing_svc_by_slug.items()}
+        new_totp_slugs: list[str] = []
+
+        if dry_run:
+            for rec in to_add:
+                rsec = rec["section"]
+                _bump(rsec, "added")
+                preview_entry: dict[str, Any] = {"section": rsec, "hint": rec.get("hint") or rec.get("display_key") or ""}
+                if rsec == "card":
+                    preview_entry["title"] = rec["title"]
+                    preview_entry["luhn_ok"] = rec["luhn_ok"]
+                elif rsec == "captcha":
+                    preview_entry["provider"] = rec["provider"]
+                elif rsec == "service":
+                    preview_entry["service"] = rec["service_slug"]
+                elif rsec == "link":
+                    preview_entry["category"] = rec["category"]
+                added_items.append(preview_entry)
+        else:
+            now = _now_ts()
+            with self._lock, self._conn(write=True) as conn:
+                for rec in to_add:
+                    rsec = rec["section"]
+                    if rsec == "captcha":
+                        prov = rec["provider"]
+                        preset = CAPTCHA_PROVIDER_PRESETS[prov]
+                        eff_api_base = eff_base_url or preset["default_base"]
+                        if not eff_api_base:
+                            invalid_items.append({"reason": "自定义验证服务缺少 HTTPS base_url"})
+                            _bump("captcha", "invalid")
+                            continue
+                        cur_cnt = conn.execute(
+                            "SELECT COUNT(*) FROM captcha_providers WHERE provider = ?", (prov,)
+                        ).fetchone()[0]
+                        has_def = bool(
+                            conn.execute(
+                                "SELECT 1 FROM captcha_providers WHERE is_default = 1 AND enabled = 1 LIMIT 1"
+                            ).fetchone()
+                        )
+                        new_id = f"cap_{secrets.token_hex(5)}"
+                        disp_name = rec["label"] or f"{preset['label']} #{cur_cnt + 1}"
+                        conn.execute(
+                            """
+                            INSERT INTO captcha_providers (
+                                id, provider, name, api_base, api_key_enc, api_key_hint, key_fp,
+                                enabled, is_default, balance, currency, last_checked_at,
+                                last_error, note, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, NULL, ?, 0, '', ?, ?, ?)
+                            """,
+                            (
+                                new_id,
+                                prov,
+                                disp_name[:80],
+                                eff_api_base,
+                                protect_secret(rec["key"]),
+                                rec["hint"],
+                                rec["fp"],
+                                0 if has_def else 1,
+                                preset["currency"],
+                                clean_note or rec["label"],
+                                now,
+                                now,
+                            ),
+                        )
+                        new_cap_ids.append(new_id)
+                        _bump("captcha", "added")
+                        added_items.append({"section": "captcha", "id": new_id, "provider": prov, "name": disp_name[:80], "hint": rec["hint"]})
+
+                    elif rsec == "service":
+                        sslug = rec["service_slug"].lower()
+                        sid = existing_svc_by_slug.get(sslug, "")
+                        if not sid:
+                            preset = _SERVICE_PRESET_BY_SLUG.get(sslug)
+                            if preset:
+                                s_name = service_name.strip()[:80] or preset["name"]
+                                s_cat = preset["category"]
+                                s_base = eff_base_url or preset["base_url"]
+                                s_auth = preset["auth_type"]
+                                s_param = preset["auth_param"]
+                                s_note = clean_note or preset["note"]
+                            else:
+                                s_name = service_name.strip()[:80] or sslug
+                                s_cat = "other"
+                                s_base = eff_base_url
+                                s_auth = auth_type if auth_type in SERVICE_AUTH_TYPES else "bearer"
+                                s_param = auth_param or "Authorization"
+                                s_note = clean_note
+                            sid = f"svc_{secrets.token_hex(5)}"
+                            conn.execute(
+                                """
+                                INSERT INTO external_services (
+                                    id, slug, name, category, base_url, auth_type, auth_param,
+                                    secret_enc, secret_hint, extra_headers_json, tags_json,
+                                    site_scope, enabled, note, use_count, last_used_at, created_at, updated_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, '', '', '{}', ?, ?, 1, ?, 0, 0, ?, ?)
+                                """,
+                                (
+                                    sid,
+                                    sslug,
+                                    s_name,
+                                    s_cat,
+                                    s_base,
+                                    s_auth,
+                                    s_param,
+                                    json.dumps(_normalize_tags([*clean_tags, "auto_ingest"]), ensure_ascii=False),
+                                    eff_scope,
+                                    s_note[:400],
+                                    now,
+                                    now,
+                                ),
+                            )
+                            existing_svc_by_slug[sslug] = sid
+                            sid_to_slug[sid] = sslug
+
+                        kid = f"sky_{secrets.token_hex(5)}"
+                        conn.execute(
+                            """
+                            INSERT INTO service_keys (
+                                id, service_id, key_enc, key_hint, key_fp, label,
+                                status, cooldown_until, use_count, fail_count, last_used_at,
+                                last_error, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, 'active', 0, 0, 0, 0, '', ?, ?)
+                            """,
+                            (
+                                kid,
+                                sid,
+                                protect_secret(rec["key"]),
+                                rec["hint"],
+                                rec["fp"],
+                                (rec["label"] or clean_note)[:80],
+                                now,
+                                now,
+                            ),
+                        )
+                        self._sync_service_primary_secret(conn, sid)
+                        new_svc_keys_by_sid.setdefault(sid, []).append(kid)
+                        _bump("service", "added")
+                        added_items.append({"section": "service", "service": sslug, "key_id": kid, "hint": rec["hint"]})
+
+                    elif rsec == "link":
+                        new_id = f"lnk_{secrets.token_hex(5)}"
+                        conn.execute(
+                            """
+                            INSERT INTO link_pools (
+                                id, category, value, label, tags_json, site_scope, status,
+                                use_count, last_used_at, last_used_site, used_sites_json,
+                                note, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, 'active', 0, 0, '', '[]', ?, ?, ?)
+                            """,
+                            (
+                                new_id,
+                                rec["category"],
+                                rec["value"],
+                                rec["label"],
+                                json.dumps(_normalize_tags([*clean_tags, "auto_ingest"]), ensure_ascii=False),
+                                eff_scope,
+                                clean_note,
+                                now,
+                                now,
+                            ),
+                        )
+                        _bump("link", "added")
+                        added_items.append({"section": "link", "id": new_id, "category": rec["category"], "value": rec["value"]})
+
+                    else:
+                        item_kind = "account" if rsec == "card" else rsec
+                        item_tags = _normalize_tags(
+                            [*clean_tags, "card", rec["brand"].lower(), "auto_ingest"]
+                            if rsec == "card"
+                            else [*clean_tags, "auto_ingest"]
+                        )
+                        eff_allow_read = (
+                            bool(allow_agent_read)
+                            if allow_agent_read is not None
+                            else (rsec == "card")
+                        )
+                        raw_title = rec["title"]
+                        raw_acct = rec["display_key"] if rsec == "card" else rec.get("account_or_key", "")
+                        raw_content = rec.get("content", "") if item_kind in ("text", "kv") else ""
+                        raw_sec = rec["formatted_secret"] if rsec == "card" else rec.get("secret", "")
+                        sec_enc = protect_secret(raw_sec) if (item_kind in ("account", "totp") and raw_sec) else ""
+                        sec_hint = rec["masked"] if rsec == "card" else (mask_secret(raw_sec) if raw_sec else "")
+                        item_note = clean_note
+                        if rsec == "card":
+                            luhn_tag = "Luhn校验通过" if rec["luhn_ok"] else "非标准Luhn"
+                            item_note = f"{rec['brand']} · {luhn_tag}" + (f" · {clean_note}" if clean_note else "")
+
+                        base_slug = _normalize_slug(
+                            f"{rec['brand']}_{rec['digits'][:4]}_{rec['digits'][-4:]}" if rsec == "card" else raw_title,
+                            item_kind,
+                        )
+                        cand_slug = base_slug
+                        suf = 2
+                        while conn.execute("SELECT 1 FROM reusable_items WHERE slug = ?", (cand_slug,)).fetchone():
+                            cand_slug = f"{base_slug[:42]}_{suf}"
+                            suf += 1
+
+                        new_id = f"itm_{secrets.token_hex(5)}"
+                        conn.execute(
+                            """
+                            INSERT INTO reusable_items (
+                                id, slug, kind, title, account_or_key, content,
+                                secret_enc, secret_hint, secret_fp, allow_agent_read, tags_json,
+                                site_scope, enabled, note, use_count, last_used_at, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 0, 0, ?, ?)
+                            """,
+                            (
+                                new_id,
+                                cand_slug,
+                                item_kind,
+                                raw_title[:100],
+                                raw_acct[:200],
+                                raw_content[:8000],
+                                sec_enc,
+                                sec_hint,
+                                rec["fp"],
+                                1 if (item_kind == "account" and eff_allow_read) else 0,
+                                json.dumps(item_tags, ensure_ascii=False),
+                                eff_scope,
+                                item_note[:400],
+                                now,
+                                now,
+                            ),
+                        )
+                        if rsec == "totp":
+                            new_totp_slugs.append(cand_slug)
+                        _bump(rsec, "added")
+                        entry_summary: dict[str, Any] = {
+                            "section": rsec,
+                            "id": new_id,
+                            "slug": cand_slug,
+                            "title": raw_title[:100],
+                            "hint": rec["display_key"] if rsec == "card" else rec["hint"],
+                        }
+                        if rsec == "card":
+                            entry_summary["brand"] = rec["brand"]
+                            entry_summary["luhn_ok"] = rec["luhn_ok"]
+                            entry_summary["allow_agent_read"] = eff_allow_read
+                        added_items.append(entry_summary)
+
+        # Step 4: 可选重新探测（全局单次外发探测预算严格 <= 15 把 / 4 并发，全程零明文）
+        probe_summary: dict[str, Any] = {}
+        if probe and not dry_run:
+            probe_budget = 15
+            cap_probe_ids = new_cap_ids[:probe_budget]
+            if not cap_probe_ids and (probe_existing or (not folded_lines and sec in ("auto", "captcha"))):
+                cap_probe_ids = [c["id"] for c in self.list_captcha_providers() if c["enabled"]][:probe_budget]
+            if cap_probe_ids:
+                probe_summary["captcha"] = self.batch_check_captcha_balances(cap_probe_ids, max_workers=4)
+                probe_budget = max(0, probe_budget - len(cap_probe_ids))
+
+            svc_probes: dict[str, Any] = {}
+            if probe_budget > 0 and new_svc_keys_by_sid:
+                for sid, kids in new_svc_keys_by_sid.items():
+                    if probe_budget <= 0:
+                        break
+                    sliced = kids[:probe_budget]
+                    if not sliced:
+                        continue
+                    label_slug = sid_to_slug.get(sid, sid)
+                    svc_probes[label_slug] = self.batch_test_service_keys(sid, key_ids=sliced, max_workers=4)
+                    probe_budget = max(0, probe_budget - len(sliced))
+            elif probe_budget > 0 and (probe_existing or (not folded_lines and sec == "service" and service_slug.strip())):
+                raw_s_low = service_slug.strip().lower()
+                alias_slug = _LABELED_SERVICE_ALIASES.get(raw_s_low, raw_s_low)
+                target_slug = _normalize_slug(alias_slug, "svc") if alias_slug else ""
+                if target_slug and target_slug in existing_svc_by_slug:
+                    tsid = existing_svc_by_slug[target_slug]
+                    active_kids = [
+                        k["id"] for k in self.list_service_keys(tsid) if k.get("status") != "disabled"
+                    ][:probe_budget]
+                    if active_kids:
+                        svc_probes[target_slug] = self.batch_test_service_keys(tsid, key_ids=active_kids, max_workers=4)
+                        probe_budget = max(0, probe_budget - len(active_kids))
+            if svc_probes:
+                probe_summary["services"] = svc_probes
+
+            if new_totp_slugs:
+                totp_checks: list[dict[str, Any]] = []
+                for tslug in new_totp_slugs[:15]:
+                    try:
+                        tc = self.get_item_totp(tslug)
+                        totp_checks.append({"slug": tslug, "ok": True, "remaining": tc["remaining"]})
+                    except Exception as exc:
+                        totp_checks.append({"slug": tslug, "ok": False, "error": sanitize_error_text(str(exc), 160)})
+                probe_summary["totp"] = totp_checks
+
+        return {
+            "ok": True,
+            "dry_run": bool(dry_run),
+            "compared_total": len(folded_lines),
+            "added_count": len(added_items),
+            "duplicate_count": len(duplicate_items),
+            "invalid_count": len(invalid_items),
+            "by_section": by_section,
+            "added_items": added_items[:50],
+            "duplicate_items": duplicate_items[:50],
+            "invalid_items": invalid_items[:20],
+            "probe_summary": probe_summary,
+            "summary": self.get_summary(),
+        }
 
     # ------------------------------------------------------------------
     # 5. Agent 只读全景检索（零明文密钥）

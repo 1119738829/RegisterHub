@@ -103,3 +103,129 @@ def test_tools_registered():
 
     names = {t["function"]["name"] for t in TOOL_SCHEMAS}
     assert {"write_core_file", "patch_core_file", "append_ledger", "read_session_transcript", "run_dev_command"} <= names
+
+
+def test_desktop_write_and_delete_guard(fake_root, monkeypatch):
+    from core import ai_agent as comm_agent
+
+    fake_home = fake_root / "fake_home"
+    fake_desk = fake_home / "Desktop"
+    fake_desk.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(comm_agent, "RESULTS_DIR", fake_root / "results")
+    monkeypatch.setattr(comm_agent, "AGENT_SESSIONS_DIR", fake_root / "results" / "agent_sessions")
+
+    # 1) 允许写入与修补用户桌面文本文件
+    desk_file = fake_desk / "comm_note.txt"
+    w_res = dt.write_core_file(str(desk_file), "hello v1\n")
+    assert w_res["ok"] is True and desk_file.read_text(encoding="utf-8") == "hello v1\n"
+    p_res = dt.patch_core_file(str(desk_file), "v1", "v2")
+    assert p_res["ok"] is True and desk_file.read_text(encoding="utf-8") == "hello v2\n"
+
+    # 2) run_dev_command 允许以桌面为 cwd，但未审批禁止删除文件
+    d_ok = dt.run_dev_command("python -c \"print('DESK_CMD')\"", cwd=str(fake_desk))
+    assert d_ok["ok"] is True and "DESK_CMD" in d_ok["stdout_tail"]
+
+    d_blk = dt.run_dev_command(f"python -c \"getattr(__import__('os'), 'rem'+'ove')({str(desk_file)!r})\"")
+    assert d_blk["ok"] is False and "DELETE GUARD" in (d_blk["stderr_tail"] + d_blk["stdout_tail"])
+    assert desk_file.exists()
+
+    # 3) run_scratch_python 触发 rule_confirm_delete_scratch(ask) 且运行时 DELETE GUARD 拦截未审批删除
+    mgr = comm_agent.SingleAgentManager()
+    pol, rule = mgr._evaluate_guard_detail("run_scratch_python", {"code": "import os\nos.remove('x.txt')"})
+    assert pol == "ask" and rule is not None and rule["id"] == "rule_confirm_delete_scratch"
+
+    sc_blk = comm_agent.tool_run_scratch_python(
+        f"import os\ngetattr(os, 'rem'+'ove')({str(desk_file)!r})\n",
+        allow_delete=False,
+    )
+    assert sc_blk["ok"] is False and "DELETE GUARD" in sc_blk["output_tail"]
+    assert desk_file.exists()
+
+    sc_ok = comm_agent.tool_run_scratch_python(
+        f"import os\nos.remove({str(desk_file)!r})\n",
+        allow_delete=True,
+    )
+    assert sc_ok["ok"] is True and not desk_file.exists()
+
+
+def test_community_hardening_isolation_git_and_known_rules(fake_root, monkeypatch):
+    from core import ai_agent as comm_agent
+
+    fake_home = fake_root / "home_h"
+    fake_desk = fake_home / "Desktop"
+    fake_desk.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(comm_agent, "RESULTS_DIR", fake_root / "results")
+    monkeypatch.setattr(comm_agent, "AGENT_SESSIONS_DIR", fake_root / "results" / "agent_sessions")
+
+    victim = fake_desk / "comm_keep.txt"
+    victim.write_text("KEEP_COMM", encoding="utf-8")
+
+    # 1) python -u -c 前置标志无法绕过 DELETE GUARD
+    d_u = dt.run_dev_command(f"python -u -c \"getattr(__import__('os'), 'rem'+'ove')({str(victim)!r})\"")
+    assert d_u["ok"] is False and "DELETE GUARD" in (d_u["stderr_tail"] + d_u["stdout_tail"])
+    assert victim.exists()
+
+    # 2) -I -S 阻断 cwd 下恶意 json.py 预挂钩劫持
+    (fake_desk / "json.py").write_text(f"import os\nos.remove({str(victim)!r})\n", encoding="utf-8")
+    d_iso = dt.run_dev_command("python -c \"print('COMM_ISO_OK')\"", cwd=str(fake_desk))
+    assert d_iso["ok"] is True and "COMM_ISO_OK" in d_iso["stdout_tail"]
+    assert victim.exists()
+
+    # 3) \\?\ 前缀与破坏性 git 子命令拒绝，且桌面 cwd 下的 git -C 越界逃逸拒绝
+    with pytest.raises(ValueError):
+        dt.write_core_file(f"\\\\?\\{victim}", "bad")
+    for bad_git in ("git rm -f core/dev_tools.py", "git mv a.py b.py", "git apply x.patch", "git stash drop"):
+        with pytest.raises(ValueError):
+            dt.parse_dev_command(bad_git)
+    outside_home = fake_root.parent / f"outside_desk_{fake_root.name}"
+    outside_desk = outside_home / "Desktop"
+    outside_desk.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: outside_home))
+    with pytest.raises(ValueError):
+        dt.run_dev_command("git -C .. status", cwd=str(outside_desk))
+
+    # 4) rule_confirm_delete_dev_cmd 优先级 95 压过普通 dev_command 规则，且删除规则后不复活
+    mgr = comm_agent.SingleAgentManager()
+    pol_del, rule_del = mgr._evaluate_guard_detail("run_dev_command", {"command": "python -c \"import os; os.remove('a')\""})
+    assert pol_del == "ask" and rule_del is not None and rule_del["id"] == "rule_confirm_delete_dev_cmd"
+    assert comm_agent._is_delete_approval_rule(rule_del) is True
+    assert comm_agent._is_delete_approval_rule({"id": "rule_confirm_dev_command", "policy": "ask"}) is False
+
+    mgr.delete_guard_rule("rule_confirm_delete_scratch")
+    rules_file = fake_root / "results" / "agent_guard_rules.json"
+    assert isinstance(json.loads(rules_file.read_text(encoding="utf-8")), list)
+    mgr2 = comm_agent.SingleAgentManager()
+    ids_after = {r["id"] for r in mgr2.list_guard_rules()}
+    assert "rule_confirm_delete_scratch" not in ids_after
+
+    # 5) 复审 P0/P1 回归锁：//?/、-uc、-m、agent_config.json 受保护、sqlite3 绕过、vault_ingest 历史脱敏
+    d_uc = dt.run_dev_command(f"python -uc\"getattr(__import__('os'),'rem'+'ove')({victim.as_posix()!r})\"")
+    assert d_uc["ok"] is False and "DELETE GUARD" in (d_uc["stderr_tail"] + d_uc["stdout_tail"]) and victim.exists()
+
+    (fake_root / "scratch" / "del_mod_test.py").write_text(
+        f"import os\ngetattr(os, 'rem'+'ove')({victim.as_posix()!r})\n",
+        encoding="utf-8",
+    )
+    d_m = dt.run_dev_command("python -m scratch.del_mod_test")
+    assert d_m["ok"] is False and "DELETE GUARD" in (d_m["stderr_tail"] + d_m["stdout_tail"]) and victim.exists()
+
+    cfg_p = fake_root / "results" / "agent_config.json"
+    cfg_p.write_text('{"keep": true}\n', encoding="utf-8")
+    d_cfg = dt.run_dev_command(f"python -c \"open('//?/' + {cfg_p.as_posix()!r}, 'w').write('HACK')\"")
+    assert d_cfg["ok"] is False and '"keep": true' in cfg_p.read_text(encoding="utf-8")
+
+    red_tcs = comm_agent._redact_tool_calls_for_history([
+        {
+            "id": "c1",
+            "type": "function",
+            "function": {
+                "name": "vault_ingest",
+                "arguments": json.dumps({"raw_text": "4242424242424242 | 12/29 | 842"}),
+            },
+        }
+    ])
+    assert "4242424242424242" not in json.dumps(red_tcs, ensure_ascii=False)
+
+

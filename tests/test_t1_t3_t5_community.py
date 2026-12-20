@@ -195,8 +195,8 @@ def test_pure_stdlib_ast_gate_and_zero_private_markers() -> None:
         for needle in forbidden:
             assert needle not in text, f"Forbidden private marker {needle!r} leaked into {rel}"
 
-    # Tool count invariant: Community Edition keeps strictly 28 tools (incl. 4 resource vault tools)
-    assert len(ai_agent.TOOL_SCHEMAS) == 28
+    # Tool count invariant: Community Edition keeps strictly 29 tools (incl. 5 resource vault tools)
+    assert len(ai_agent.TOOL_SCHEMAS) == 29
 
 
 # =========================================================================

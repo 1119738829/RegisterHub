@@ -10,7 +10,7 @@ Strictly single-thread safe for Community Edition:
   - Step-level adapter checkpoints with one-click restore, persistent Guard Rules
     with human-in-the-loop approval gates, follow-up queue, `/goal` mode, and
     streaming `/btw` side questions.
-  - Exposes 28 pure-Community tools via Function Calling (zero private leaks).
+  - Exposes 29 pure-Community tools via Function Calling (zero private leaks).
 """
 
 from __future__ import annotations
@@ -223,8 +223,9 @@ _EXECUTION_DISCIPLINE_DIRECTIVE = (
 
 _VAULT_USAGE_DIRECTIVE = (
     "\n\n### 可复用素材库调用约定\n"
-    "- 当目标站表单需要 GitHub 主页、个人网站、社交主页、邀请码、通用简介/固定字段或 2FA 动态口令时，优先调用 `vault_list` / `vault_pick_link` / `vault_get_item` 直接从用户已预置的「素材库」提取，避免重复向用户索要。\n"
-    "- 需要借助外部爬虫/搜索/平台 API（如 Firecrawl、Jina、Tavily、GitHub API）获取信息时，先查 `vault_list(section=\"services\")` 再用 `vault_call_service` 发起同源受控调用（执行层自动注入密钥，严禁索要或输出真实明文密钥）。"
+    "- **主动比对清洗入库（自动化行为）**：凡用户在会话中丢来虚拟卡/测试卡、打码 Key（YesCaptcha/2Captcha/CapSolver）、爬虫/搜索/平台 API Key、GitHub/个人主页/邀请码、2FA 密钥或可复用账号/文本资料，**无需等用户提醒**，立刻主动调用 `vault_ingest` 执行「先与素材库已有记录比对去重 → 仅挑出之前没有的新增项清洗排版 → 加密保存 → 按需 `probe=true` 重新探测余额或连通性」，并用 1 句话汇报脱敏差量（比对总数/新增/重复跳过/探测结果；绝不回显明文卡号、CVV 或密钥）。\n"
+    "- **跨站优先复用**：当目标站表单需要虚拟卡、GitHub 主页、个人网站、社交主页、邀请码、通用简介/固定字段或 2FA 动态口令时，优先调用 `vault_list` / `vault_pick_link` / `vault_get_item` 直接从用户已预置的「素材库」提取，避免重复向用户索要。\n"
+    "- **受控外部接口调用**：需要借助外部爬虫/搜索/平台 API（如 Firecrawl、Jina、Tavily、GitHub API）获取信息时，先查 `vault_list(section=\"services\")` 再用 `vault_call_service` 发起同源受控调用（执行层自动注入密钥，严禁索要或输出真实明文密钥）。"
 )
 
 TOOL_META: Dict[str, Dict[str, str]] = {
@@ -256,6 +257,7 @@ TOOL_META: Dict[str, Dict[str, str]] = {
     "vault_pick_link": {"label": "抽取素材库链接", "risk": "write", "category": "vault"},
     "vault_get_item": {"label": "读取素材库资料", "risk": "read", "category": "vault"},
     "vault_call_service": {"label": "调用素材库外部接口", "risk": "exec", "category": "vault"},
+    "vault_ingest": {"label": "自动比对清洗并入库素材", "risk": "write", "category": "vault"},
 }
 
 TOOL_SCHEMAS: List[Dict[str, Any]] = [
@@ -391,13 +393,13 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "run_scratch_python",
-            "description": "在当前会话隔离 scratch/ 目录下运行短时 Python 诊断脚本（1~45s 超时，适合探测接口响应、验证正则或调试解码逻辑，绝不修改核心文件）。",
+            "description": "在当前会话隔离 scratch/ 目录下运行 Python 诊断/运维/桌面读写脚本（1~300s 超时，适合探测接口响应、处理数据或写入桌面；核心安全文件永久禁改，删除操作须经人工审批）。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "code": {"type": "string", "description": "要执行的 Python 诊断代码"},
                     "filename": {"type": "string", "description": "可选脚本文件名（如 probe_api.py）"},
-                    "timeout_sec": {"type": "integer", "description": "超时秒数（默认 20，范围 1..45）"},
+                    "timeout_sec": {"type": "integer", "description": "超时秒数（默认 45，范围 1..300）"},
                 },
                 "required": ["code"],
             },
@@ -690,6 +692,35 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
                     "timeout": {"type": "number", "description": "超时秒数（3~60，默认 25）"},
                 },
                 "required": ["service"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "vault_ingest",
+            "description": "当用户在对话中丢来虚拟卡/测试卡、打码 Key、外部 API Key、主页链接、邀请码、2FA 密钥或可复用账号/文本时，自动执行「先与素材库已有记录比对去重 → 仅挑出新增项清洗排版 → 加密保存 → 可选 probe=true 重探余额/连通性」闭环，全程返回脱敏差量统计（零明文回显）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "raw_text": {"type": "string", "description": "用户提供的原始单条或批量文本（支持混合类型、Markdown 列表/代码块及多行卡片块；留空配合 probe=true 可重探既有条目）"},
+                    "target_section": {
+                        "type": "string",
+                        "enum": ["auto", "card", "captcha", "service", "link", "totp", "account", "kv", "text"],
+                        "description": "目标板块（默认 auto 自动识别归类）",
+                    },
+                    "provider": {"type": "string", "description": "验证服务商（yescaptcha / 2captcha / capsolver / custom）"},
+                    "service_slug": {"type": "string", "description": "外部接口 slug（如 firecrawl / jina_reader / tavily / exa / github_api 或自定义）"},
+                    "service_name": {"type": "string", "description": "可选：新建自定义外部接口时的显示名称"},
+                    "base_url": {"type": "string", "description": "可选：新建自定义外部接口或 custom 验证服务时的 HTTPS Base URL"},
+                    "tags": {"type": "string", "description": "可选：附加标签（逗号分隔）"},
+                    "site_scope": {"type": "string", "description": "可选：适用站点范围（默认 * 全站复用）"},
+                    "note": {"type": "string", "description": "可选：备注说明"},
+                    "allow_agent_read": {"type": "boolean", "description": "可选：对 card/account 是否允许后续通过 vault_get_item 读取（card 默认 true，普通 account 默认 false）"},
+                    "dry_run": {"type": "boolean", "description": "可选：仅对比预览新增与重复项而不落库（默认 false）"},
+                    "probe": {"type": "boolean", "description": "可选：入库后是否立即对新增验证服务 Key/外部接口 Key/2FA 重新探测可用性（默认 false）"},
+                    "probe_existing": {"type": "boolean", "description": "可选：无新增时是否重探该板块既有条目（默认 false）"},
+                },
             },
         },
     },
@@ -1796,29 +1827,46 @@ def tool_read_core_file(
     end_line: Optional[int] = None,
     query: str = "",
 ) -> Dict[str, Any]:
-    """Tool: Whitelisted read-only viewer for Community framework source files."""
-    clean_rel = str(rel_path or "").strip().replace("\\", "/").lstrip("/")
-    if not clean_rel or ".." in clean_rel or ":" in clean_rel:
+    """Tool: Whitelisted read-only viewer for Community framework source files & user Desktop text files."""
+    raw_in = str(rel_path or "").strip()
+    if not raw_in or "\x00" in raw_in or raw_in.startswith(("\\\\?\\", "\\\\.\\")):
         return {"ok": False, "error": f"非法路径: {rel_path!r}"}
+    p_in = Path(raw_in)
+    if p_in.is_absolute():
+        if ".." in raw_in.replace("\\", "/").split("/"):
+            return {"ok": False, "error": f"非法路径: {rel_path!r}"}
+        target = p_in.resolve()
+        desk = _dev_tools._desktop_dir()
+        if not _dev_tools._is_under_dir(target, desk) or target == desk:
+            return {"ok": False, "error": f"绝对路径仅允许只读访问用户桌面目录: {rel_path!r}"}
+        if target.suffix.lower() in _dev_tools._BINARY_FORBIDDEN_WRITE_EXTS:
+            return {"ok": False, "error": f"禁止以文本工具读取二进制/数据库文件: {rel_path!r}"}
+        if not target.is_file():
+            return {"ok": False, "error": f"文件不存在: {rel_path}"}
+        clean_rel = str(target).replace("\\", "/")
+    else:
+        clean_rel = raw_in.replace("\\", "/").lstrip("/")
+        if not clean_rel or ".." in clean_rel or ":" in clean_rel:
+            return {"ok": False, "error": f"非法路径: {rel_path!r}"}
 
-    allowed_exact = {"main.py", "README.md", "sites/_template.py", "web/server.py", "web/studio_bridge.py"}
-    is_allowed = (
-        clean_rel in allowed_exact
-        or (clean_rel.startswith("core/") and clean_rel.endswith(".py") and clean_rel.count("/") == 1)
-    )
-    if not is_allowed:
-        return {
-            "ok": False,
-            "error": (
-                f"路径不在只读白名单中: {clean_rel!r}（仅允许 core/*.py、sites/_template.py、"
-                "main.py、README.md、web/server.py、web/studio_bridge.py）"
-            ),
-        }
+        allowed_exact = {"main.py", "README.md", "sites/_template.py", "web/server.py", "web/studio_bridge.py"}
+        is_allowed = (
+            clean_rel in allowed_exact
+            or (clean_rel.startswith("core/") and clean_rel.endswith(".py") and clean_rel.count("/") == 1)
+        )
+        if not is_allowed:
+            return {
+                "ok": False,
+                "error": (
+                    f"路径不在只读白名单中: {clean_rel!r}（仅允许 core/*.py、sites/_template.py、"
+                    "main.py、README.md、web/server.py、web/studio_bridge.py 或用户桌面文本文件）"
+                ),
+            }
 
-    root_resolved = ROOT_DIR.resolve()
-    target = (root_resolved / clean_rel).resolve()
-    if root_resolved not in target.parents or not target.is_file():
-        return {"ok": False, "error": f"文件不存在: {clean_rel}"}
+        root_resolved = ROOT_DIR.resolve()
+        target = (root_resolved / clean_rel).resolve()
+        if root_resolved not in target.parents or not target.is_file():
+            return {"ok": False, "error": f"文件不存在: {clean_rel}"}
 
     lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
     total = len(lines)
@@ -1858,13 +1906,300 @@ def tool_read_core_file(
     }
 
 
+_TOOL_EXEC_CTX = threading.local()
+
+_COMM_DELETE_PRIMITIVE_PATTERN = (
+    r"(?:\b(?:os\.(?:remove|unlink|rmdir|removedirs)|shutil\.rmtree|send2trash|"
+    r"DeleteFile[AW]?|RemoveDirectory[AW]?|Remove-Item|Remove-ItemProperty|Clear-Content|"
+    r"unlinkSync|rmSync|rmdirSync)\b"
+    r"|\[(?:System\.)?IO\.(?:File|Directory)\]::Delete\b"
+    r"|\.\s*(?:unlink|rmdir)\s*\("
+    r"|(?<![A-Za-z0-9_.-])\b(?:rm|del|erase|rmdir|rd|ri)(?:\s+(?:--?[^\s]*|/[A-Za-z]+|[^\s-])|[\"/])"
+    r"|\bgit\s+(?:rm|clean|reset\s+--hard)\b"
+    r"|\b(?:DROP\s+(?:TABLE|DATABASE|INDEX|VIEW)|DELETE\s+FROM|TRUNCATE\s+TABLE)\b)"
+)
+
+
+def _is_delete_approval_rule(rule: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(rule, dict):
+        return False
+    rid = str(rule.get("id") or "").strip().lower()
+    return rid.startswith("rule_confirm_delete")
+
+
+_COMM_SCRATCH_DELETE_GUARD_BOOTSTRAP = r"""
+import json, os, re, runpy, site, sys, urllib.parse
+
+_SCRATCH_RAW = os.environ.pop("AUTOREGISTER_SCRATCH_DIR", "").strip()
+_SCRATCH_NORM = os.path.normcase(os.path.abspath(os.path.realpath(_SCRATCH_RAW))) if _SCRATCH_RAW else ""
+_ALLOW_DELETE = os.environ.pop("AUTOREGISTER_ALLOW_DELETE", "") == "1"
+_EXTRA_PYPATH = [p for p in os.environ.pop("AUTOREGISTER_PYTHONPATH", "").split(os.pathsep) if p]
+_PROTECTED_FILES = {
+    os.path.normcase(os.path.abspath(os.path.realpath(p)))
+    for p in json.loads(os.environ.pop("AUTOREGISTER_PROTECTED_FILES", "[]"))
+    if p
+}
+_SYSTEM_FORBIDDEN_ROOTS = [
+    os.path.normcase(os.path.abspath(os.path.realpath(p)))
+    for p in json.loads(os.environ.pop("AUTOREGISTER_SYSTEM_FORBIDDEN_ROOTS", "[]"))
+    if p
+]
+_DELETE_CMD_RE = re.compile(
+    r"(?:\b(?:Remove-Item|Remove-ItemProperty|Clear-Content|DeleteFile[AW]?|RemoveDirectory[AW]?|unlinkSync|rmSync|rmdirSync)\b"
+    r"|\[(?:System\.)?IO\.(?:File|Directory)\]::Delete\b"
+    r"|(?<![A-Za-z0-9_.-])\b(?:del|erase|rmdir|rd|rm|ri)(?:\s+(?:--?[^\s]*|/[A-Za-z]+|[^\s-])|[\"/])"
+    r"|\brobocopy\b[^\r\n]*?/mir\b"
+    r"|\bgit\s+(?:rm|clean|reset\s+--hard|branch\s+-[dD]|tag\s+-d)\b"
+    r"|\b(?:os\.(?:remove|unlink|rmdir|removedirs)|shutil\.rmtree)\b"
+    r"|\.\s*(?:unlink|rmdir)\s*\()",
+    re.I,
+)
+_FORBIDDEN_CMD_MARKERS = (
+    "ai_agent.py", "dev_tools.py", "net_guard.py", "secrets.py",
+    "locks.py", "failure_guard.py", "agent_config.json",
+    "agent_guard_rules.json", "agent_guard_rules_meta.json",
+    "sites/__init__.py", "sites\\__init__.py",
+    "\\\\?\\", "\\\\.\\", "//?/", "//./",
+)
+_CTYPES_DELETE_SYMS = frozenset({
+    "deletefilew", "deletefilea", "deletefiletransactedw", "deletefiletransacteda",
+    "removedirectoryw", "removedirectorya", "removedirectorytransactedw", "removedirectorytransacteda",
+    "shfileoperationw", "shfileoperationa", "ntdeletefile", "zwdeletefile",
+    "setfileinformationbyhandle", "ntsetinformationfile", "zwsetinformationfile",
+    "movefilew", "movefilea", "movefileexw", "movefileexa", "replacefilew", "replacefilea",
+    "createfilew", "createfilea", "ntcreatefile", "zwcreatefile",
+    "remove", "unlink", "rmdir", "_unlink", "_wunlink", "_rmdir", "_wrmdir", "unlinkat",
+    "getprocaddress", "createprocessw", "createprocessa", "winexec",
+    "shellexecutew", "shellexecutea", "system", "_wsystem", "_popen", "_wpopen",
+})
+_WRITE_FLAGS = (
+    getattr(os, "O_WRONLY", 1) | getattr(os, "O_RDWR", 2)
+    | getattr(os, "O_CREAT", 0) | getattr(os, "O_TRUNC", 0) | getattr(os, "O_APPEND", 0)
+)
+_DELETE_HINT = "[DELETE GUARD] 禁止擅自删除沙箱外文件/目录/数据库记录；删除操作必须先获得用户审批。"
+
+def _coerce(raw):
+    if raw is None or isinstance(raw, int):
+        return None
+    if isinstance(raw, bytes):
+        return os.fsdecode(raw)
+    try:
+        return os.fspath(raw)
+    except TypeError:
+        return str(raw)
+
+def _strip_dev(s):
+    sb = s.replace("/", "\\")
+    if sb.startswith("\\\\?\\UNC\\") or sb.startswith("\\\\?\\unc\\"):
+        return "\\\\" + sb[8:]
+    if sb.startswith("\\\\?\\") or sb.startswith("\\\\.\\"):
+        if sb.lower() == "\\\\.\\nul":
+            return sb
+        return sb[4:]
+    return s
+
+def _has_dev_prefix(raw):
+    s = (_coerce(raw) or "").strip()
+    sb = s.replace("/", "\\")
+    return sb.startswith(("\\\\?\\", "\\\\.\\")) and sb.lower() != "\\\\.\\nul"
+
+def _strip_uri(s):
+    t = s.strip()
+    if t.lower().startswith("file:"):
+        t = t[5:]
+        q = t.find("?")
+        if q >= 0:
+            t = t[:q]
+        t = urllib.parse.unquote(t)
+        if re.match(r"^/+[a-zA-Z]:", t):
+            t = t.lstrip("/")
+    return t
+
+def _is_devnull(s):
+    return s.strip().lower() in ("nul", "nul:", "/dev/null", "\\\\.\\nul", os.devnull.lower())
+
+def _norm(raw):
+    s = _coerce(raw)
+    if s is None or not s.strip():
+        return ""
+    return os.path.normcase(os.path.abspath(_strip_dev(os.path.realpath(_strip_dev(s)))))
+
+def _in_scratch(raw):
+    n = _norm(raw)
+    return bool(_SCRATCH_NORM and n and (n == _SCRATCH_NORM or n.startswith(_SCRATCH_NORM + os.sep)))
+
+def _is_checkpoint_path(n):
+    return (os.sep + "agent_sessions" + os.sep) in n and (
+        n.endswith(os.sep + "checkpoints") or (os.sep + "checkpoints" + os.sep) in n
+    )
+
+def _is_protected(raw):
+    s = _coerce(raw)
+    if s is None or not s.strip() or _is_devnull(s):
+        return False
+    if _has_dev_prefix(s):
+        return True
+    n = _norm(s)
+    if n in _PROTECTED_FILES or _is_checkpoint_path(n):
+        return True
+    return any(n == r or n.startswith(r + os.sep) for r in _SYSTEM_FORBIDDEN_ROOTS)
+
+def _is_atomic_tmp_replace(src_raw, dst_raw):
+    sn = _norm(src_raw)
+    dn = _norm(dst_raw)
+    if not sn or not dn or os.path.dirname(sn) != os.path.dirname(dn):
+        return False
+    base = os.path.basename(sn).lower()
+    return base.endswith((".tmp", ".bak", ".part", ".new")) or ".tmp." in base
+
+def _cmd_text(args):
+    parts = []
+    for x in args[:4]:
+        if isinstance(x, (list, tuple)):
+            parts.extend(str(it) for it in x)
+        elif x is not None:
+            parts.append(str(x))
+    return " ".join(parts)
+
+_SQ_BASE = None
+
+def _install_sql_auth(conn, is_sc=False):
+    if conn is None or not hasattr(conn, "set_authorizer"):
+        return
+    def _auth(action, arg1, arg2, dbname, source):
+        if action == 24 and arg1 and str(arg1).strip() not in (":memory:", ""):
+            att = _strip_uri(str(arg1))
+            if _is_protected(att):
+                return 1
+            if (not _ALLOW_DELETE) and (not _in_scratch(att)):
+                return 1
+        if (not _ALLOW_DELETE) and (not is_sc) and action in (9, 10, 11, 16, 17):
+            return 1
+        return 0
+    try:
+        if _SQ_BASE is not None:
+            _SQ_BASE.set_authorizer(conn, _auth)
+        else:
+            import sqlite3 as _sq
+            _sq.Connection.set_authorizer(conn, _auth)
+    except Exception:
+        pass
+
+def _wrap_sqlite():
+    global _SQ_BASE
+    try:
+        import sqlite3 as _sq
+        import sqlite3.dbapi2 as _sq2
+    except Exception:
+        return
+    _orig = _sq.connect
+    _base = _sq.Connection
+    _SQ_BASE = _base
+    class _GC(_base):
+        def set_authorizer(self, cb):
+            raise PermissionError("[SANDBOX GUARD] 禁止覆盖 SQLite 安全授权器")
+    def _gc(*a, **kw):
+        raw = a[0] if a else kw.get("database", "")
+        db_p = _strip_uri(_coerce(raw) or "")
+        is_sc = (not db_p) or (db_p == ":memory:") or _in_scratch(db_p)
+        uf = kw.get("factory")
+        if uf is None or uf is _base or uf is _GC:
+            kw["factory"] = _GC
+        elif isinstance(uf, type) and issubclass(uf, _base):
+            class _WU(uf):
+                def set_authorizer(self, cb):
+                    raise PermissionError("[SANDBOX GUARD] 禁止覆盖 SQLite 安全授权器")
+            kw["factory"] = _WU
+        else:
+            kw["factory"] = _GC
+        conn = _orig(*a, **kw)
+        _install_sql_auth(conn, is_sc=is_sc)
+        return conn
+    _sq.connect = _gc
+    _sq.Connection = _GC
+    _sq2.connect = _gc
+    _sq2.Connection = _GC
+    sys.modules.pop("_sqlite3", None)
+
+def _hook(ev, args):
+    if ev == "open":
+        p, m, fl = args
+        w = any(c in m for c in "wax+") if isinstance(m, str) else (isinstance(fl, int) and bool(fl & _WRITE_FLAGS))
+        if w and _is_protected(p):
+            raise PermissionError(f"[SANDBOX GUARD] 禁止改写受保护核心或系统路径: {p}")
+    elif ev == "sqlite3.connect":
+        db = _strip_uri(_coerce(args[0]) or "") if args else ""
+        if db and db != ":memory:" and _is_protected(db):
+            raise PermissionError(f"[SANDBOX GUARD] 禁止直连受保护 SQLite: {db}")
+    elif ev == "sqlite3.connect/handle":
+        if args:
+            _install_sql_auth(args[0], is_sc=False)
+    elif ev in ("os.remove", "os.unlink", "os.rmdir", "shutil.rmtree"):
+        if args:
+            if _is_protected(args[0]):
+                raise PermissionError(f"[SANDBOX GUARD] 禁止删除受保护路径 ({ev}): {args[0]}")
+            if (not _ALLOW_DELETE) and (not _in_scratch(args[0])):
+                raise PermissionError(f"{_DELETE_HINT} ({ev}): {args[0]}")
+    elif ev in ("os.truncate", "os.chmod"):
+        if args and _is_protected(args[0]):
+            raise PermissionError(f"[SANDBOX GUARD] 禁止修改受保护路径 ({ev}): {args[0]}")
+        if ev == "os.truncate" and args and (not _ALLOW_DELETE) and (not _in_scratch(args[0])):
+            raise PermissionError(f"{_DELETE_HINT} ({ev}): {args[0]}")
+    elif ev in ("os.rename", "shutil.move"):
+        if len(args) >= 2:
+            if _is_protected(args[0]) or _is_protected(args[1]):
+                raise PermissionError(f"[SANDBOX GUARD] 禁止变更受保护路径 ({ev})")
+            if not _ALLOW_DELETE:
+                dst_s = _coerce(args[1]) or ""
+                if (not _in_scratch(args[0])) and (_in_scratch(args[1]) or _is_devnull(dst_s)):
+                    raise PermissionError(f"{_DELETE_HINT} 禁止将外部文件移入临时目录或空设备 ({ev})")
+                if (not _in_scratch(args[1])) and os.path.lexists(_norm(args[1])) and (not _is_atomic_tmp_replace(args[0], args[1])):
+                    raise PermissionError(f"{_DELETE_HINT} 禁止用 rename/move 覆盖已有外部文件 ({ev}): {dst_s}")
+    elif ev in ("shutil.copyfile", "shutil.copytree", "_winapi.CopyFile2", "os.link", "os.symlink"):
+        if len(args) >= 2 and (_is_protected(args[0]) or _is_protected(args[1])):
+            raise PermissionError(f"[SANDBOX GUARD] 禁止变更受保护路径 ({ev})")
+    elif ev == "import":
+        if args and str(args[0]) == "_sqlite3":
+            raise PermissionError("[SANDBOX GUARD] 禁止直接导入底层 _sqlite3 绕过安全授权器")
+    elif ev == "ctypes.dlsym":
+        if len(args) >= 2:
+            sym = args[1]
+            if isinstance(sym, int) or str(sym or "").strip().lower() in _CTYPES_DELETE_SYMS:
+                raise PermissionError(f"{_DELETE_HINT} 禁止通过 ctypes 调用底层文件/进程/删除 API ({sym})")
+    elif ev in ("os.system", "os.spawn", "os.exec", "os.startfile", "subprocess.Popen", "_winapi.CreateProcess"):
+        joined = _cmd_text(args)
+        jlow = joined.lower()
+        if any(m in jlow for m in _FORBIDDEN_CMD_MARKERS):
+            raise PermissionError(f"[SANDBOX GUARD] 禁止通过子进程触碰受保护核心文件 ({ev})")
+        if (not _ALLOW_DELETE) and joined and _DELETE_CMD_RE.search(joined):
+            raise PermissionError(f"{_DELETE_HINT} ({ev}): {joined[:200]}")
+
+_wrap_sqlite()
+sys.addaudithook(_hook)
+try:
+    site.main()
+except Exception:
+    pass
+for _ep in reversed(_EXTRA_PYPATH):
+    if _ep and _ep not in sys.path:
+        sys.path.insert(0, _ep)
+_script = sys.argv[1]
+_sdir = os.path.dirname(os.path.abspath(_script))
+if _sdir and _sdir not in sys.path:
+    sys.path.insert(0, _sdir)
+sys.argv = [_script]
+runpy.run_path(_script, run_name="__main__")
+""".strip()
+
+
 def tool_run_scratch_python(
     code: str,
     *,
     filename: str = "",
-    timeout_sec: int = 20,
+    timeout_sec: int = 45,
     session: Optional["AgentSession"] = None,
     stop_ev: Optional[threading.Event] = None,
+    allow_delete: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Tool: Run an isolated short diagnostic Python script in AGENT_SESSIONS_DIR/<sid>/scratch/."""
     src = str(code or "")
@@ -1885,26 +2220,52 @@ def tool_run_scratch_python(
 
     scratch_dir = (AGENT_SESSIONS_DIR / sid / "scratch").resolve()
     scratch_dir.mkdir(parents=True, exist_ok=True)
+    scratch_tmp_dir = (scratch_dir / "_tmp").resolve()
+    scratch_tmp_dir.mkdir(parents=True, exist_ok=True)
     script_path = (scratch_dir / safe_fn).resolve()
     if script_path.parent != scratch_dir:
         return {"ok": False, "error": "非法脚本文件名"}
     script_path.write_text(src if src.endswith("\n") else (src + "\n"), encoding="utf-8")
 
     try:
-        eff_timeout = max(1, min(45, int(timeout_sec or 20)))
+        eff_timeout = max(1, min(300, int(timeout_sec or 45)))
     except (TypeError, ValueError):
-        eff_timeout = 20
+        eff_timeout = 45
 
     def _should_stop() -> bool:
         if stop_ev is not None:
             return stop_ev.is_set()
         return bool(session is not None and session.is_stop_requested())
 
+    eff_allow_delete = (
+        bool(allow_delete)
+        if allow_delete is not None
+        else bool(getattr(_TOOL_EXEC_CTX, "allow_delete", False))
+    )
     env = os.environ.copy()
+    env.pop("AUTOREGISTER_ALLOW_DELETE", None)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
+    env["TMP"] = str(scratch_tmp_dir)
+    env["TEMP"] = str(scratch_tmp_dir)
+    env["TMPDIR"] = str(scratch_tmp_dir)
+    env["AUTOREGISTER_SCRATCH_DIR"] = str(scratch_dir)
+    env["AUTOREGISTER_PROTECTED_FILES"] = json.dumps(
+        [str((ROOT_DIR / rel).resolve()) for rel in _dev_tools._RUNTIME_PROTECTED_FILES],
+        ensure_ascii=False,
+    )
+    sys_dirs = [
+        os.environ.get("WINDIR") or r"C:\Windows",
+        os.environ.get("PROGRAMFILES") or r"C:\Program Files",
+        os.environ.get("PROGRAMFILES(X86)") or r"C:\Program Files (x86)",
+        os.environ.get("PROGRAMDATA") or r"C:\ProgramData",
+    ]
+    env["AUTOREGISTER_SYSTEM_FORBIDDEN_ROOTS"] = json.dumps([d for d in sys_dirs if d], ensure_ascii=False)
+    if eff_allow_delete:
+        env["AUTOREGISTER_ALLOW_DELETE"] = "1"
     existing_pp = env.get("PYTHONPATH") or ""
-    env["PYTHONPATH"] = f"{ROOT_DIR}{os.pathsep}{existing_pp}" if existing_pp else str(ROOT_DIR)
+    env["AUTOREGISTER_PYTHONPATH"] = f"{ROOT_DIR}{os.pathsep}{existing_pp}" if existing_pp else str(ROOT_DIR)
+    env.pop("PYTHONPATH", None)
 
     t0 = time.time()
     popen_kwargs: Dict[str, Any] = {
@@ -1921,7 +2282,7 @@ def tool_run_scratch_python(
     else:
         popen_kwargs["start_new_session"] = True
     proc = subprocess.Popen(
-        [sys.executable, "-u", str(script_path)],
+        [sys.executable, "-I", "-S", "-X", "utf8", "-B", "-u", "-c", _COMM_SCRATCH_DELETE_GUARD_BOOTSTRAP, str(script_path)],
         **popen_kwargs,
     )
     if session is not None:
@@ -4452,7 +4813,8 @@ def _execute_tool_call(
     stop_ev: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
     if name in _dev_tools.DEV_TOOL_NAMES:
-        _ok, _payload = _dev_tools.dispatch(name, args)
+        allow_del = bool(getattr(_TOOL_EXEC_CTX, "allow_delete", False))
+        _ok, _payload = _dev_tools.dispatch(name, args, allow_delete=allow_del)
         return {"ok": bool(_ok), "tool": name, "result": _payload} if _ok else {"ok": False, "tool": name, "error": _payload}
     if name == "probe_url":
         return tool_probe_url(
@@ -4495,7 +4857,7 @@ def _execute_tool_call(
         return tool_run_scratch_python(
             str(args.get("code") or ""),
             filename=str(args.get("filename") or ""),
-            timeout_sec=int(args.get("timeout_sec") or 20),
+            timeout_sec=int(args.get("timeout_sec") or 45),
             session=session,
             stop_ev=stop_ev,
         )
@@ -4583,7 +4945,7 @@ def _execute_tool_call(
         session.emit("plan", steps=steps, plan_steps=plan_steps)
         session.persist()
         return {"ok": True, "plan": steps}
-    if name in ("vault_list", "vault_pick_link", "vault_get_item", "vault_call_service"):
+    if name in ("vault_list", "vault_pick_link", "vault_get_item", "vault_call_service", "vault_ingest"):
         from core.resource_vault import get_resource_vault
         from core.secrets import sanitize_error_text
 
@@ -4643,6 +5005,24 @@ def _execute_tool_call(
                     body=str(args["body"]) if args.get("body") is not None else None,
                     timeout=max(3.0, min(60.0, t_sec)),
                     max_bytes=32768,
+                )
+            if name == "vault_ingest":
+                raw_ar = args.get("allow_agent_read")
+                eff_ar = None if raw_ar is None else _comm_bool(raw_ar, False)
+                return store.ingest_materials(
+                    str(args.get("raw_text") or ""),
+                    target_section=str(args.get("target_section") or "auto"),
+                    provider=str(args.get("provider") or ""),
+                    service_slug=str(args.get("service_slug") or ""),
+                    service_name=str(args.get("service_name") or ""),
+                    base_url=str(args.get("base_url") or ""),
+                    tags=args.get("tags"),
+                    site_scope=str(args.get("site_scope") or "*"),
+                    note=str(args.get("note") or ""),
+                    allow_agent_read=eff_ar,
+                    dry_run=_comm_bool(args.get("dry_run"), False),
+                    probe=_comm_bool(args.get("probe"), False),
+                    probe_existing=_comm_bool(args.get("probe_existing"), False),
                 )
         except (KeyError, ValueError) as exc:
             msg = str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
@@ -4712,6 +5092,34 @@ def _guard_rules_file() -> Path:
     return RESULTS_DIR / "agent_guard_rules.json"
 
 
+def _guard_rules_meta_file() -> Path:
+    return RESULTS_DIR / "agent_guard_rules_meta.json"
+
+
+def _load_known_guard_rule_ids_unlocked() -> set[str]:
+    mp = _guard_rules_meta_file()
+    if not mp.is_file():
+        return set()
+    try:
+        data = json.loads(mp.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("known_guard_rules"), list):
+            return {str(x).strip() for x in data["known_guard_rules"] if str(x).strip()}
+    except Exception:
+        pass
+    return set()
+
+
+def _save_known_guard_rule_ids_unlocked(known_ids: set[str]) -> None:
+    mp = _guard_rules_meta_file()
+    mp.parent.mkdir(parents=True, exist_ok=True)
+    tmp = mp.with_suffix(".json.tmp")
+    tmp.write_text(
+        json.dumps({"known_guard_rules": sorted(known_ids)}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(tmp, mp)
+
+
 def _default_guard_rules() -> List[Dict[str, Any]]:
     return [
         {
@@ -4722,6 +5130,26 @@ def _default_guard_rules() -> List[Dict[str, Any]]:
             "pattern": r"""["']api_key["']\s*[:=]\s*["'](Active|OK|placeholder)["']""",
             "policy": "deny",
             "priority": 100,
+            "enabled": True,
+        },
+        {
+            "id": "rule_confirm_delete_scratch",
+            "name": "禁止擅自删除文件/目录/数据（临时脚本需审批）",
+            "description": "run_scratch_python 包含文件、目录或数据库删除操作前必须经用户批准。",
+            "tool": "run_scratch_python",
+            "pattern": _COMM_DELETE_PRIMITIVE_PATTERN,
+            "policy": "ask",
+            "priority": 95,
+            "enabled": True,
+        },
+        {
+            "id": "rule_confirm_delete_dev_cmd",
+            "name": "禁止擅自删除文件/目录（开发命令需审批）",
+            "description": "run_dev_command 包含删除指令前必须经用户批准（普通开发命令审批不会解锁删除权）。",
+            "tool": "run_dev_command",
+            "pattern": _COMM_DELETE_PRIMITIVE_PATTERN,
+            "policy": "ask",
+            "priority": 95,
             "enabled": True,
         },
         {
@@ -4780,7 +5208,7 @@ def _normalize_guard_rule(raw: Dict[str, Any]) -> Dict[str, Any]:
         "name": str(raw.get("name") or "未命名规则").strip()[:100],
         "description": str(raw.get("description") or "").strip()[:300],
         "tool": str(raw.get("tool") or "*").strip() or "*",
-        "pattern": str(raw.get("pattern") or ".*").strip()[:300],
+        "pattern": str(raw.get("pattern") or ".*").strip()[:600],
         "policy": policy,
         "priority": prio,
         "enabled": bool(raw.get("enabled", True)),
@@ -4788,6 +5216,8 @@ def _normalize_guard_rule(raw: Dict[str, Any]) -> Dict[str, Any]:
 
 
 _MIGRATED_DEFAULT_ASK_IDS: Tuple[str, ...] = (
+    "rule_confirm_delete_scratch",
+    "rule_confirm_delete_dev_cmd",
     "rule_confirm_dev_command",
     "rule_confirm_core_write",
     "rule_confirm_core_patch",
@@ -4804,16 +5234,23 @@ def _load_guard_rules_unlocked(*, migrate: bool = True) -> List[Dict[str, Any]]:
             rules = [_normalize_guard_rule(r) for r in data if isinstance(r, dict)]
             if migrate:
                 existing_ids = {r["id"] for r in rules}
+                known_ids = _load_known_guard_rule_ids_unlocked()
                 defaults_by_id = {r["id"]: r for r in _default_guard_rules()}
                 added = False
                 for rid in _MIGRATED_DEFAULT_ASK_IDS:
-                    if rid not in existing_ids and rid in defaults_by_id:
+                    if rid not in existing_ids and rid not in known_ids and rid in defaults_by_id:
                         rules.append(dict(defaults_by_id[rid]))
                         existing_ids.add(rid)
                         added = True
+                new_known = known_ids | existing_ids | set(_MIGRATED_DEFAULT_ASK_IDS)
                 if added:
                     try:
                         _save_guard_rules_unlocked(rules)
+                    except Exception:
+                        pass
+                if added or new_known != known_ids:
+                    try:
+                        _save_known_guard_rule_ids_unlocked(new_known)
                     except Exception:
                         pass
             return rules
@@ -4910,7 +5347,7 @@ _BUILTIN_HARD_DENY_RULES: Tuple[Dict[str, Any], ...] = (
         "description": "禁止 run_scratch_python / run_dev_command 直接篡改 sites/__init__.py、agent_guard_rules.json 或安全核心模块。",
         "tools": ("run_scratch_python", "run_dev_command"),
         "pattern": (
-            r"""(?:sites[/\\]+__init__\.py|agent_guard_rules\.json|"""
+            r"""(?:sites[/\\]+__init__\.py|agent_guard_rules(?:_meta)?\.json|agent_config\.json|"""
             r"""core[/\\]+(?:ai_agent|dev_tools|net_guard|secrets|locks|failure_guard|__init__)\.py)"""
         ),
         "policy": "deny",
@@ -4956,6 +5393,12 @@ def _redact_tool_args_for_event(fn_name: str, args: Dict[str, Any]) -> Dict[str,
         if "proxy" in redacted and isinstance(redacted["proxy"], str) and redacted["proxy"].strip():
             redacted["proxy"] = mask_proxy_url(redacted["proxy"])
         return redacted
+    if fn_name == "vault_ingest":
+        redacted = dict(args)
+        if "raw_text" in redacted and isinstance(redacted["raw_text"], str) and redacted["raw_text"].strip():
+            lines = [ln for ln in redacted["raw_text"].splitlines() if ln.strip() and not ln.strip().startswith("#")]
+            redacted["raw_text"] = f"[已脱敏：共 {len(lines)} 行素材投喂]"
+        return redacted
     if fn_name not in ("manage_builtin_mail", "manage_builtin_proxies"):
         return dict(args)
     from core.secrets import mask_proxy_url, mask_secret_url
@@ -4969,6 +5412,31 @@ def _redact_tool_args_for_event(fn_name: str, args: Dict[str, Any]) -> Dict[str,
     if "url" in redacted and isinstance(redacted["url"], str) and redacted["url"].strip():
         redacted["url"] = mask_secret_url(redacted["url"])
     return redacted
+
+
+def _redact_tool_calls_for_history(tool_calls: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """对落盘至 sess.messages 的 OpenAI 风格 tool_calls 中的 vault_ingest.raw_text 脱敏。"""
+    out: List[Dict[str, Any]] = []
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function")
+        if isinstance(fn, dict) and str(fn.get("name") or "").strip() == "vault_ingest":
+            raw_a = fn.get("arguments")
+            try:
+                parsed = json.loads(raw_a) if isinstance(raw_a, str) else (dict(raw_a) if isinstance(raw_a, dict) else None)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict):
+                safe_args = _redact_tool_args_for_event("vault_ingest", parsed)
+                tc_copy = dict(tc)
+                fn_copy = dict(fn)
+                fn_copy["arguments"] = json.dumps(safe_args, ensure_ascii=False)
+                tc_copy["function"] = fn_copy
+                out.append(tc_copy)
+                continue
+        out.append(tc)
+    return out
 
 
 class _SideSessionProxy:
@@ -5078,6 +5546,8 @@ class SingleAgentManager:
         pattern = str(data.get("pattern") or "").strip()
         if not name or not pattern:
             raise ValueError("规则名称与匹配正则不能为空")
+        if len(pattern) > 600:
+            raise ValueError("正则表达式长度超过 600 字符上限")
         try:
             re.compile(pattern)
         except re.error as e:
@@ -5091,6 +5561,11 @@ class SingleAgentManager:
             else:
                 rules.append(rule)
             _save_guard_rules_unlocked(rules)
+            known_ids = _load_known_guard_rule_ids_unlocked() | {r["id"] for r in rules}
+            try:
+                _save_known_guard_rule_ids_unlocked(known_ids)
+            except Exception:
+                pass
         return {"ok": True, "rule": rule, "guard_rules": rules}
 
     def delete_guard_rule(self, rule_id: str) -> Dict[str, Any]:
@@ -5102,6 +5577,11 @@ class SingleAgentManager:
             if len(rules) == before:
                 raise KeyError(f"未找到拦截规则: {rid}")
             _save_guard_rules_unlocked(rules)
+            known_ids = _load_known_guard_rule_ids_unlocked() | {r["id"] for r in rules} | {rid}
+            try:
+                _save_known_guard_rule_ids_unlocked(known_ids)
+            except Exception:
+                pass
         return {"ok": True, "deleted": rid, "guard_rules": rules}
 
     def _evaluate_guard_detail(self, tool_name: str, args: Dict[str, Any]) -> Tuple[str, Optional[Dict[str, Any]]]:
@@ -7308,6 +7788,8 @@ class SingleAgentManager:
                                 "error": f"工具 {fn_name} 命中人工审批规则「{rule_name}」，旁路模式不支持挂起审批，已拦截",
                             }
                         else:
+                            prev_side_ad = getattr(_TOOL_EXEC_CTX, "allow_delete", False)
+                            _TOOL_EXEC_CTX.allow_delete = False
                             try:
                                 tool_res = _execute_tool_call_guarded(
                                     fn_name,
@@ -7317,6 +7799,8 @@ class SingleAgentManager:
                                 )
                             except Exception as te:
                                 tool_res = {"ok": False, "error": f"工具执行异常: {te}"}
+                            finally:
+                                _TOOL_EXEC_CTX.allow_delete = prev_side_ad
 
                     dur_ms = round((time.perf_counter() - t_tool) * 1000.0, 1)
                     if eff_stop_ev.is_set():
@@ -7811,7 +8295,7 @@ class SingleAgentManager:
             raw_enabled is None
             or any(
                 t in set(raw_enabled)
-                for t in ("vault_list", "vault_pick_link", "vault_get_item", "vault_call_service")
+                for t in ("vault_list", "vault_pick_link", "vault_get_item", "vault_call_service", "vault_ingest")
             )
         )
         if "可复用素材库调用约定" not in base and has_vault_tool:
@@ -8185,7 +8669,7 @@ class SingleAgentManager:
                 assistant_record: Dict[str, Any] = {"role": "assistant", "content": content or None}
                 if tool_calls:
                     tool_calls = _normalize_tool_calls_for_history(tool_calls)
-                    assistant_record["tool_calls"] = tool_calls
+                    assistant_record["tool_calls"] = _redact_tool_calls_for_history(tool_calls)
                     if thinking:
                         cleaned_thinking = strip_degenerate_thinking_tags(thinking)
                         if cleaned_thinking:
@@ -8366,6 +8850,7 @@ class SingleAgentManager:
                         "clean_args": clean_args,
                         "parse_err": parse_err,
                         "guard_policy": guard_policy,
+                        "matched_rule": matched_rule,
                         "rule_name": rule_name,
                         "safe_event_args": safe_event_args,
                     })
@@ -8458,40 +8943,49 @@ class SingleAgentManager:
                                     "请精读上一次报错根因并实质性修改代码/参数，或切换替代工具。"
                                 ),
                             }
-                        elif m["guard_policy"] == "deny":
-                            tool_res = {
-                                "ok": False,
-                                "blocked_by_guard": True,
-                                "rule": m["rule_name"],
-                                "error": f"被安全拦截规则「{m['rule_name']}」拒绝执行",
-                            }
                         else:
-                            approved = True
-                            if m["guard_policy"] == "ask":
-                                approved, was_stopped = _wait_for_approval(fn_name, m["rule_name"], m["safe_event_args"])
-                                if was_stopped:
-                                    return False, {"ok": False, "stopped": True, "error": "已手动停止"}
-                                if not approved:
-                                    tool_res = {
-                                        "ok": False,
-                                        "rejected_by_user": True,
-                                        "rule": m["rule_name"],
-                                        "error": f"人工审批未通过或超时（规则：{m['rule_name']}）",
-                                    }
-                            if approved:
-                                if _exec_supports_defer_observe:
-                                    exec_salt = _code_salt(fn_name, clean_args)
-                                    with dag_lock:
-                                        deferred_observe_info[spec.index] = (clean_args, exec_salt)
-                                try:
+                            cur_policy, cur_rule = self._evaluate_guard_detail(fn_name, clean_args)
+                            cur_rule_name = str(cur_rule.get("name") or cur_rule.get("id") or "") if cur_rule else ""
+                            if cur_policy == "deny":
+                                tool_res = {
+                                    "ok": False,
+                                    "blocked_by_guard": True,
+                                    "rule": cur_rule_name,
+                                    "error": f"被安全拦截规则「{cur_rule_name}」拒绝执行",
+                                }
+                            else:
+                                approved = True
+                                if cur_policy == "ask":
+                                    approved, was_stopped = _wait_for_approval(fn_name, cur_rule_name, m["safe_event_args"])
+                                    if was_stopped:
+                                        return False, {"ok": False, "stopped": True, "error": "已手动停止"}
+                                    if not approved:
+                                        tool_res = {
+                                            "ok": False,
+                                            "rejected_by_user": True,
+                                            "rule": cur_rule_name,
+                                            "error": f"人工审批未通过或超时（规则：{cur_rule_name}）",
+                                        }
+                                if approved:
                                     if _exec_supports_defer_observe:
-                                        tool_res = _execute_tool_call_guarded(
-                                            fn_name, clean_args, sess, stop_ev=stop_ev, defer_observe=True
-                                        )
-                                    else:
-                                        tool_res = _execute_tool_call_guarded(fn_name, clean_args, sess, stop_ev=stop_ev)
-                                except Exception as te:
-                                    tool_res = {"ok": False, "error": f"工具执行异常: {te}"}
+                                        exec_salt = _code_salt(fn_name, clean_args)
+                                        with dag_lock:
+                                            deferred_observe_info[spec.index] = (clean_args, exec_salt)
+                                    prev_ad = getattr(_TOOL_EXEC_CTX, "allow_delete", False)
+                                    _TOOL_EXEC_CTX.allow_delete = (
+                                        cur_policy == "ask" and _is_delete_approval_rule(cur_rule)
+                                    )
+                                    try:
+                                        if _exec_supports_defer_observe:
+                                            tool_res = _execute_tool_call_guarded(
+                                                fn_name, clean_args, sess, stop_ev=stop_ev, defer_observe=True
+                                            )
+                                        else:
+                                            tool_res = _execute_tool_call_guarded(fn_name, clean_args, sess, stop_ev=stop_ev)
+                                    except Exception as te:
+                                        tool_res = {"ok": False, "error": f"工具执行异常: {te}"}
+                                    finally:
+                                        _TOOL_EXEC_CTX.allow_delete = prev_ad
                         ok_flag = bool(tool_res.get("ok", True)) if isinstance(tool_res, dict) else True
                         return ok_flag, tool_res if isinstance(tool_res, dict) else {"ok": ok_flag, "result": tool_res}
 
@@ -8677,10 +9171,16 @@ class SingleAgentManager:
                                             "error": f"人工审批未通过或超时（规则：{rule_name}）",
                                         }
                                 if approved:
+                                    prev_ad_s = getattr(_TOOL_EXEC_CTX, "allow_delete", False)
+                                    _TOOL_EXEC_CTX.allow_delete = (
+                                        guard_policy == "ask" and _is_delete_approval_rule(m.get("matched_rule"))
+                                    )
                                     try:
                                         tool_res = _execute_tool_call_guarded(fn_name, clean_args, sess, stop_ev=stop_ev)
                                     except Exception as te:
                                         tool_res = {"ok": False, "error": f"工具执行异常: {te}"}
+                                    finally:
+                                        _TOOL_EXEC_CTX.allow_delete = prev_ad_s
                         finally:
                             sess.clear_active_tool(stop_ev=stop_ev)
                         dur_ms = round((time.perf_counter() - t_tool) * 1000, 1)
