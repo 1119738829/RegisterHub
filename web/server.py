@@ -2426,7 +2426,7 @@ def start_server(host: str = "127.0.0.1", port: int = 18886, open_browser: bool 
     print(f"  RegisterHub Lite Workbench -> {base_url}")
     print("  Open-Source Single-Thread Edition (Press Ctrl+C to stop)")
     if not os.environ.get("REGISTERHUB_NO_BANNER", "").strip():
-        print("  Community & Pro: QQ Group 1130324020 | Discord https://discord.gg/USnVJ9YQX")
+        print("  Community & Pro: QQ Group 1130324020 | Discord https://discord.gg/6PrcSSQBUr")
         print("  GitHub (Star!):  https://github.com/waw666waw666/RegisterHub")
     print("=" * 68, flush=True)
     if open_browser:
