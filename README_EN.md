@@ -14,7 +14,7 @@
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v1.7.0-0969da.svg?style=flat-square" alt="Release"></a>
   <a href="https://waw666waw666.github.io/registerhub-demo/"><img src="https://img.shields.io/badge/Live%20Demo-Interactive%20Workbench-10b981.svg?style=flat-square" alt="Live Demo"></a>
   <a href="#community--support"><img src="https://img.shields.io/badge/QQ%20Group-1130324020-12B7F5.svg?style=flat-square&logo=tencentqq&logoColor=white" alt="QQ Group"></a>
-  <a href="https://discord.gg/USnVJ9YQX"><img src="https://img.shields.io/badge/Discord-Join%20Community-5865F2.svg?style=flat-square&logo=discord&logoColor=white" alt="Discord"></a>
+  <a href="https://discord.gg/6PrcSSQBUr"><img src="https://img.shields.io/badge/Discord-Join%20Community-5865F2.svg?style=flat-square&logo=discord&logoColor=white" alt="Discord"></a>
 </p>
 
 <p align="center">
@@ -258,7 +258,7 @@ The open-source Community Edition includes the full zero-dependency Studio UI, a
 | **Multi-Auth Patterns & Onboarding** | ✅ 3 clean reference targets (+ 6 standalone OSS repos) | ✅ **3 core auth patterns (REST / OpenCV slider / Clerk OTP) + `_template.py` starter** |
 
 > Personal workflows and single-thread development are fully covered by this free open-source edition. For **AutoRegister Pro** demos, licensing, or team deployment, join our community:  
-> **QQ Group: `1130324020`** ｜ **Discord: [Join Community](https://discord.gg/USnVJ9YQX)**
+> **QQ Group: `1130324020`** ｜ **Discord: [Join Community](https://discord.gg/6PrcSSQBUr)**
 
 ---
 
@@ -297,7 +297,7 @@ pytest tests/ -q                                    # Run 280 automated tests
 If you find RegisterHub useful, please give the repo a **Star** and join our developer community for adapter tips, protocol engineering discussions, and **AutoRegister Pro** updates:
 
 - **QQ Group**: `1130324020`
-- **Discord**: [https://discord.gg/USnVJ9YQX](https://discord.gg/USnVJ9YQX)
+- **Discord**: [https://discord.gg/6PrcSSQBUr](https://discord.gg/6PrcSSQBUr)
 - **Live Interactive Demo**: [https://waw666waw666.github.io/registerhub-demo/](https://waw666waw666.github.io/registerhub-demo/)
 
 **Free captcha ticketing & post-run health check (v1.5.2+)**: `core/ticket.py` grabs a Turnstile token / `cf_clearance` with a real browser and replays it over pure protocol; each run writes `results/metrics.jsonl` with `attempt` / `wait_mail` stages and appends `results/batch_summary.jsonl`. Enabling `proxy.residential_only` refuses to fall back to datacenter IPs.
