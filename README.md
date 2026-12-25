@@ -47,6 +47,18 @@
 
 <p align="center"><a href="https://proxylane.dev/go/registerhub" target="_blank" rel="noopener noreferrer">ProxyLane</a> 已内置于「内置代理池 ➔ 动态住宅网关」预设，首次购买输入优惠码 <code>REGHUB20</code> 享 8 折。</p>
 
+<p align="center">
+  <a href="https://dashboard.eleproxy.com/login/register?icode=355845" target="_blank" rel="noopener noreferrer">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/sponsor-eleproxy-zh-dark.png">
+      <img alt="ELEproxy：7200 万住宅 IP / 1800 万移动 IP，单价低至 0.35 美元/GB，注册领取免费流量" src="docs/assets/sponsor-eleproxy-zh-light.png" width="100%">
+    </picture>
+  </a>
+</p>
+
+<p align="center"><a href="https://dashboard.eleproxy.com/login/register?icode=355845" target="_blank" rel="noopener noreferrer">ELEproxy</a> 提供 7200 万住宅 IP 与 1800 万移动 IP，单价低至 0.35 美元/GB，注册领取免费流量。</p>
+
+
 ---
 
 ## 为什么选择 RegisterHub？
