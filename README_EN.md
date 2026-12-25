@@ -47,6 +47,18 @@
 
 <p align="center"><a href="https://proxylane.dev/go/registerhub-en" target="_blank" rel="noopener noreferrer">ProxyLane</a> is a built-in preset in Built-in Proxy Pool ➔ residential gateway. Use code <code>REGHUB20</code> for 20% off your first order.</p>
 
+<p align="center">
+  <a href="https://dashboard.eleproxy.com/login/register?icode=355845" target="_blank" rel="noopener noreferrer">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/sponsor-eleproxy-en-dark.png">
+      <img alt="ELEproxy: 72M residential IPs / 18M mobile IPs from $0.35/GB, sign up for free traffic" src="docs/assets/sponsor-eleproxy-en-light.png" width="100%">
+    </picture>
+  </a>
+</p>
+
+<p align="center"><a href="https://dashboard.eleproxy.com/login/register?icode=355845" target="_blank" rel="noopener noreferrer">ELEproxy</a> offers 72M residential IPs and 18M mobile IPs from $0.35/GB. Sign up to claim free traffic.</p>
+
+
 ---
 
 ## Why RegisterHub?
