@@ -466,6 +466,26 @@ def enrich_agent_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
     out.setdefault("steps_count", int(out.get("steps") or out.get("steps_count") or 0))
     out.setdefault("queued_count", len(out.get("queued_messages") or []))
     out.setdefault("goal_active", False)
+
+    # 首条事件从 0 开始，空会话用 -1。超出浏览器安全整数范围的序号不能用于续读。
+    last_seq = out.get("last_seq")
+    if type(last_seq) is not int or not -1 <= last_seq < 2**53:
+        next_seq = out.get("next_seq")
+        last_seq = next_seq - 1 if type(next_seq) is int and 0 <= next_seq < 2**53 else -1
+    for key in ("events", "ui_events"):
+        events = out.get(key)
+        if isinstance(events, list):
+            for event in events:
+                seq = event.get("seq") if isinstance(event, dict) else None
+                if type(seq) is int and last_seq < seq < 2**53:
+                    last_seq = seq
+    out["last_seq"] = last_seq
+
+    goal = out.get("goal_state")
+    if (out.get("status") == "done" and isinstance(goal, dict)
+            and not out["goal_active"] and not goal.get("active")
+            and goal.get("status") in ("achieved", "blocked", "limit_reached", "stopped")):
+        out["goal_status"] = goal["status"]
     return out
 
 
@@ -477,15 +497,26 @@ def enrich_agent_detail(detail: Dict[str, Any]) -> Dict[str, Any]:
     messages: List[Dict[str, Any]] = []
     tool_by_call: Dict[str, Dict[str, Any]] = {}
     approval_by_id: Dict[str, Dict[str, Any]] = {}
-    max_seq = -1
+    approval_conflicts: set[str] = set()
+    approval_states = {
+        "approved": "approved", "rejected": "rejected", "cancelled": "cancelled", "canceled": "cancelled",
+        "timeout": "timeout", "timed_out": "timeout", "expired": "timeout",
+    }
 
-    for src in (raw_events, raw_ui_events):
-        for ev in src:
-            if not isinstance(ev, dict):
-                continue
-            seq = ev.get("seq")
-            if isinstance(seq, int) and not isinstance(seq, bool) and seq > max_seq:
-                max_seq = seq
+    def merge_approval(aid: str, state: str, fields: Dict[str, Any]) -> None:
+        # 历史重放允许时间戳不同；请求身份或明确决议冲突后，后续事件无法证明哪条才是真的。
+        item = approval_by_id[aid]
+        previous = approval_states.get(item["status"])
+        incoming = approval_states.get(state)
+        if (any(k in fields and fields[k] != item[k] for k in ("tool_name", "rule_name", "tool_args"))
+                or (previous and incoming and previous != incoming)):
+            approval_conflicts.add(aid)
+        if aid in approval_conflicts:
+            item["status"] = "unknown"
+        elif incoming:
+            item["status"] = state
+        elif not previous and state != "pending":
+            item["status"] = "unknown"
 
     if raw_ui_events:
         seq_map: Dict[int, Dict[str, Any]] = {}
@@ -586,7 +617,13 @@ def enrich_agent_detail(detail: Dict[str, Any]) -> Dict[str, Any]:
                     notice_entry["status_code"] = sc_val
                 messages.append(notice_entry)
         elif et == "approval_required":
-            aid = str(ev.get("approval_id") or f"app_{idx}")
+            # 缺失审批标识的旧记录仅供查阅，不能用消息序号代替真实请求。
+            aid = ev.get("approval_id")
+            if not isinstance(aid, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", aid):
+                aid = ""
+            state = str(ev.get("status", "pending")).strip().lower()
+            if not aid or (state != "pending" and state not in approval_states):
+                state = "unknown"
             app_msg = {
                 "id": aid,
                 "approval_id": aid,
@@ -594,15 +631,20 @@ def enrich_agent_detail(detail: Dict[str, Any]) -> Dict[str, Any]:
                 "tool_name": str(ev.get("tool_name") or ""),
                 "rule_name": str(ev.get("rule_name") or ""),
                 "tool_args": ev.get("tool_args") if isinstance(ev.get("tool_args"), dict) else {},
-                "status": str(ev.get("status") or "pending"),
+                "status": state,
                 "ts": ts,
             }
-            approval_by_id[aid] = app_msg
+            if aid:
+                if aid in approval_by_id:
+                    merge_approval(aid, state, app_msg)
+                    continue
+                approval_by_id[aid] = app_msg
             messages.append(app_msg)
         elif et == "approval_resolved":
-            aid = str(ev.get("approval_id") or "")
-            if aid and aid in approval_by_id:
-                approval_by_id[aid]["status"] = str(ev.get("status") or "rejected")
+            aid = ev.get("approval_id")
+            if isinstance(aid, str) and aid in approval_by_id:
+                state = str(ev.get("status") or "").strip().lower()
+                merge_approval(aid, state if state in approval_states else "unknown", ev)
         elif et == "tool_start":
             cid = str(ev.get("call_id") or f"tc_{idx}")
             entry = {
@@ -676,9 +718,6 @@ def enrich_agent_detail(detail: Dict[str, Any]) -> Dict[str, Any]:
     last_ttft_ms = float(out.get("last_ttft_ms") or 0.0)
     out["messages"] = messages
     out["plan_steps"] = plan_steps
-    raw_next_seq = out.get("next_seq")
-    next_based = (int(raw_next_seq) - 1) if (raw_next_seq is not None and int(raw_next_seq) > 0) else -1
-    out["last_seq"] = max(max_seq, next_based)
     out.setdefault("side_questions", [])
     out.setdefault("uploads", [])
     out.setdefault("queued_messages", [])
