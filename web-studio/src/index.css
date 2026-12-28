@@ -1,0 +1,1081 @@
+@import "tailwindcss";
+@custom-variant dark (&:is(.dark, .dark *));
+
+@theme {
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", monospace;
+}
+
+@layer base {
+  /* =========================================================================
+   * 全局柔和语义色（抑制 Tailwind v4 默认 P3 荧光绿/红/黄眩光，清晰温润不晃眼）
+   * ========================================================================= */
+  :root {
+    --color-emerald-50: #eef8f2;
+    --color-emerald-200: #bfe6d0;
+    --color-emerald-500: #278f60;
+    --color-emerald-600: #1f7850;
+    --color-emerald-700: #196140;
+
+    --color-amber-50: #fbf5e9;
+    --color-amber-200: #edd8a6;
+    --color-amber-500: #c48520;
+    --color-amber-600: #a86f16;
+    --color-amber-700: #875811;
+
+    --color-rose-50: #fbf0f2;
+    --color-rose-200: #efc2ca;
+    --color-rose-500: #c9485b;
+    --color-rose-600: #b0384a;
+    --color-rose-700: #912c3c;
+
+    --color-blue-500: #386ec9;
+    --color-blue-600: #2b59ad;
+    --color-sky-50: #eef5fb;
+    --color-sky-200: #bfe0f5;
+    --color-sky-500: #2884ba;
+    --color-sky-600: #1f72a3;
+    --color-sky-700: #185c85;
+
+    --color-cyan-50: #edf8fa;
+    --color-cyan-200: #bce3eb;
+    --color-cyan-500: #248699;
+    --color-cyan-600: #1c6f80;
+    --color-cyan-700: #165966;
+
+    --color-indigo-50: #f0f2fb;
+    --color-indigo-200: #c8d0f2;
+    --color-indigo-500: #4c5ec4;
+    --color-indigo-600: #3d4ead;
+    --color-indigo-700: #303e8f;
+
+    --color-violet-50: #f3f0fb;
+    --color-violet-200: #d4c8f2;
+    --color-violet-500: #6d52c4;
+    --color-violet-600: #5b41ad;
+    --color-violet-700: #49338f;
+
+    --color-purple-50: #f6f0fb;
+    --color-purple-200: #dec8f2;
+    --color-purple-500: #7f52c4;
+    --color-purple-600: #6c41ad;
+    --color-purple-700: #57338f;
+  }
+
+  .dark {
+    --color-emerald-300: #74c49c;
+    --color-emerald-400: #56b386;
+    --color-emerald-500: #3d996d;
+    --color-emerald-800: #204d38;
+    --color-emerald-950: #14261e;
+
+    --color-amber-300: #dbbd7d;
+    --color-amber-400: #cfa85c;
+    --color-amber-500: #bd9342;
+    --color-amber-800: #523f1d;
+    --color-amber-950: #261f13;
+
+    --color-rose-300: #e3939f;
+    --color-rose-400: #da7886;
+    --color-rose-500: #c25968;
+    --color-rose-800: #54262f;
+    --color-rose-950: #28151a;
+
+    --color-blue-300: #8ab0e6;
+    --color-blue-400: #6c99d9;
+    --color-blue-500: #5381c4;
+    --color-blue-800: #243b5c;
+    --color-blue-950: #152030;
+
+    --color-sky-300: #7ebde0;
+    --color-sky-400: #5ea6cf;
+    --color-sky-500: #498fb8;
+    --color-sky-800: #204157;
+    --color-sky-950: #14222d;
+
+    --color-cyan-300: #7ec7d6;
+    --color-cyan-400: #5cb0c2;
+    --color-cyan-500: #4696a8;
+    --color-cyan-800: #1f454f;
+    --color-cyan-950: #13252b;
+
+    --color-indigo-300: #9daae6;
+    --color-indigo-400: #8090d9;
+    --color-indigo-500: #6677c4;
+    --color-indigo-800: #2b345c;
+    --color-indigo-950: #171c30;
+
+    --color-violet-300: #b39de0;
+    --color-violet-400: #9c81d6;
+    --color-violet-500: #8568c4;
+    --color-violet-800: #3b2d59;
+    --color-violet-950: #1e172d;
+
+    --color-purple-300: #c19de0;
+    --color-purple-400: #ad81d6;
+    --color-purple-500: #9668c4;
+    --color-purple-800: #432d59;
+    --color-purple-950: #22172d;
+  }
+
+  /* =========================================================================
+   * Preset 1 (DEFAULT): graphite · 碳素灰 (黄金 10:1 柔光炭绒，清晰不晃眼)
+   * ========================================================================= */
+  :root,
+  html[data-palette="graphite"] {
+    --bg-canvas: #ededf0;
+    --bg-mantle: #e5e5e9;
+    --bg-surface: #f7f7f9;
+    --bg-muted: #dfdfe5;
+    --bg-elevated: #f9f9fb;
+    --bg-selected: #dcdce3;
+    --border-hairline: #dcdce2;
+    --border-strong: #c6c6cf;
+    --text-primary: #1f1f24;
+    --text-secondary: #555560;
+    --text-muted: #767682;
+
+    --accent-solid: #2b2b31;
+    --accent-solid-hover: #383840;
+    --accent-fg: #f7f7f9;
+    --accent-soft: rgba(31, 31, 36, 0.08);
+    --accent-text: #1f1f24;
+    --accent-bar: #2b2b31;
+    --accent-border: #52525c;
+
+    --user-bubble-bg: #e3e3e9;
+    --user-bubble-fg: #1f1f24;
+    --user-bubble-border: #ceced8;
+    --assistant-bubble-bg: #f1f1f4;
+
+    --tool-title: #27272d;
+    --tool-pending-bg: #eaeaef;
+    --tool-success-bg: #eaf5ee;
+    --tool-error-bg: #faedef;
+
+    --chart-1: #32323a;
+    --chart-2: #4375c4;
+    --chart-3: #2a8f63;
+    --chart-4: #7c5ec9;
+    --chart-5: #c48825;
+    --chart-6: #6c7482;
+
+    --table-cell-py: 0.625rem;
+    --table-head-py: 0.625rem;
+
+    --color-zinc-50: #f5f5f7;
+    --color-zinc-100: #ebebef;
+    --color-zinc-200: #dcdce2;
+    --color-zinc-300: #c6c6cf;
+    --color-zinc-400: #9696a1;
+    --color-zinc-500: #71717b;
+    --color-zinc-600: #52525c;
+    --color-zinc-700: #3d3d45;
+    --color-zinc-800: #29292f;
+    --color-zinc-900: #1f1f24;
+    --color-zinc-950: #151518;
+  }
+
+  .dark,
+  html.dark[data-palette="graphite"] {
+    --bg-canvas: #151518;
+    --bg-mantle: #1a1a1e;
+    --bg-surface: #202025;
+    --bg-muted: #2c2c33;
+    --bg-elevated: #26262c;
+    --bg-selected: #2f2f37;
+    --border-hairline: #2e2e36;
+    --border-strong: #40404b;
+    --text-primary: #d6d7dc;
+    --text-secondary: #9899a3;
+    --text-muted: #6e6f78;
+
+    --accent-solid: #cbccd2;
+    --accent-solid-hover: #dadbe0;
+    --accent-fg: #151518;
+    --accent-soft: rgba(214, 215, 220, 0.09);
+    --accent-text: #e0e1e6;
+    --accent-bar: #cbccd2;
+    --accent-border: #7c7d87;
+
+    --user-bubble-bg: #2a2a31;
+    --user-bubble-fg: #dcdde2;
+    --user-bubble-border: #3b3b45;
+    --assistant-bubble-bg: #1a1a1e;
+
+    --tool-title: #d6d7dc;
+    --tool-pending-bg: #1c1c21;
+    --tool-success-bg: #16261f;
+    --tool-error-bg: #28181d;
+
+    --chart-1: #bfc1c9;
+    --chart-2: #5c8ed1;
+    --chart-3: #46a378;
+    --chart-4: #9277cf;
+    --chart-5: #c99642;
+    --chart-6: #6c6e78;
+
+    --color-zinc-950: #151518;
+    --color-zinc-900: #202025;
+    --color-zinc-800: #2c2c33;
+    --color-zinc-700: #3e3e48;
+    --color-zinc-600: #555562;
+    --color-zinc-500: #6e6f78;
+    --color-zinc-400: #9899a3;
+    --color-zinc-300: #bdbec7;
+    --color-zinc-200: #ccced6;
+    --color-zinc-100: #d6d7dc;
+    --color-zinc-50: #e2e3e8;
+  }
+
+  /* =========================================================================
+   * Preset 2: nord · 极地冰蓝 (柔和冷岩炭底 + 雾光冰川青，不灰不晃眼)
+   * ========================================================================= */
+  html[data-palette="nord"]:not(.dark) {
+    --bg-canvas: #eaeff5;
+    --bg-mantle: #e1e8f0;
+    --bg-surface: #f6f8fb;
+    --bg-muted: #d8e1ec;
+    --bg-elevated: #f9fbfd;
+    --bg-selected: #d1ddeb;
+    --border-hairline: #d3dde9;
+    --border-strong: #b8c7da;
+    --text-primary: #1d2633;
+    --text-secondary: #4c596b;
+    --text-muted: #6c7a8c;
+
+    --accent-solid: #2b79a6;
+    --accent-solid-hover: #22668f;
+    --accent-fg: #f6f8fb;
+    --accent-soft: rgba(43, 121, 166, 0.10);
+    --accent-text: #22668f;
+    --accent-bar: #2b79a6;
+    --accent-border: #2b79a6;
+
+    --user-bubble-bg: #deebf5;
+    --user-bubble-fg: #1d2633;
+    --user-bubble-border: #c1d7ea;
+    --assistant-bubble-bg: #eef3f8;
+
+    --tool-title: #22668f;
+    --tool-pending-bg: #e7eef5;
+    --tool-success-bg: #eaf5ef;
+    --tool-error-bg: #f9ecee;
+
+    --chart-1: #2b79a6;
+    --chart-2: #3b8ec2;
+    --chart-3: #2a9689;
+    --chart-4: #369469;
+    --chart-5: #c48b2b;
+    --chart-6: #746cc4;
+
+    --color-zinc-50: #f3f6fa;
+    --color-zinc-100: #e5ecf3;
+    --color-zinc-200: #d3dde9;
+    --color-zinc-300: #b8c7da;
+    --color-zinc-400: #8d9db2;
+    --color-zinc-500: #6c7a8c;
+    --color-zinc-600: #4c596b;
+    --color-zinc-700: #384454;
+    --color-zinc-800: #26303d;
+    --color-zinc-900: #1d2633;
+    --color-zinc-950: #141920;
+  }
+
+  html.dark[data-palette="nord"] {
+    --bg-canvas: #141920;
+    --bg-mantle: #192029;
+    --bg-surface: #1f2732;
+    --bg-muted: #2b3646;
+    --bg-elevated: #252f3d;
+    --bg-selected: #2e3b4c;
+    --border-hairline: #2d3a4a;
+    --border-strong: #3f5066;
+    --text-primary: #d4dce6;
+    --text-secondary: #96a6b8;
+    --text-muted: #6c7d91;
+
+    --accent-solid: #66aec4;
+    --accent-solid-hover: #78bbd0;
+    --accent-fg: #111820;
+    --accent-soft: rgba(102, 174, 196, 0.13);
+    --accent-text: #7bbbd0;
+    --accent-bar: #66aec4;
+    --accent-border: #66aec4;
+
+    --user-bubble-bg: #243344;
+    --user-bubble-fg: #dae2ec;
+    --user-bubble-border: #374d66;
+    --assistant-bubble-bg: #192029;
+
+    --tool-title: #7bbbd0;
+    --tool-pending-bg: #1b232d;
+    --tool-success-bg: #162822;
+    --tool-error-bg: #2b1a21;
+
+    --chart-1: #66aec4;
+    --chart-2: #5d8fd1;
+    --chart-3: #49aba0;
+    --chart-4: #4ca67b;
+    --chart-5: #cc9b49;
+    --chart-6: #9882c9;
+
+    --color-zinc-950: #141920;
+    --color-zinc-900: #1f2732;
+    --color-zinc-800: #2b3646;
+    --color-zinc-700: #3f5066;
+    --color-zinc-600: #556982;
+    --color-zinc-500: #6c7d91;
+    --color-zinc-400: #96a6b8;
+    --color-zinc-300: #b8c6d6;
+    --color-zinc-200: #c8d3e0;
+    --color-zinc-100: #d4dce6;
+    --color-zinc-50: #e1e8f0;
+  }
+
+  /* =========================================================================
+   * Preset 3: everforest · 森系青苔 (温润松林炭底 + 柔白字，既无黄雾也不刺眼)
+   * ========================================================================= */
+  html[data-palette="everforest"]:not(.dark) {
+    --bg-canvas: #ebf1ee;
+    --bg-mantle: #e1ebe5;
+    --bg-surface: #f6f9f7;
+    --bg-muted: #d7e4dc;
+    --bg-elevated: #f9fcfa;
+    --bg-selected: #cfe0d6;
+    --border-hairline: #d1e0d7;
+    --border-strong: #b4cbbd;
+    --text-primary: #1c2621;
+    --text-secondary: #4a5c52;
+    --text-muted: #6c7f74;
+
+    --accent-solid: #288a60;
+    --accent-solid-hover: #20734f;
+    --accent-fg: #f6f9f7;
+    --accent-soft: rgba(40, 138, 96, 0.10);
+    --accent-text: #1f704d;
+    --accent-bar: #288a60;
+    --accent-border: #288a60;
+
+    --user-bubble-bg: #deede4;
+    --user-bubble-fg: #1c2621;
+    --user-bubble-border: #bed9c9;
+    --assistant-bubble-bg: #eef4f0;
+
+    --tool-title: #1f704d;
+    --tool-pending-bg: #e7f0ea;
+    --tool-success-bg: #e9f5ee;
+    --tool-error-bg: #f9ecee;
+
+    --chart-1: #288a60;
+    --chart-2: #2f88b8;
+    --chart-3: #6e9e2d;
+    --chart-4: #c48b25;
+    --chart-5: #cf6d32;
+    --chart-6: #bf588b;
+
+    --color-zinc-50: #f3f7f5;
+    --color-zinc-100: #e5eee9;
+    --color-zinc-200: #d1e0d7;
+    --color-zinc-300: #b4cbbd;
+    --color-zinc-400: #8ba194;
+    --color-zinc-500: #6c7f74;
+    --color-zinc-600: #4a5c52;
+    --color-zinc-700: #35453c;
+    --color-zinc-800: #25322b;
+    --color-zinc-900: #1c2621;
+    --color-zinc-950: #141a18;
+  }
+
+  html.dark[data-palette="everforest"] {
+    --bg-canvas: #141a18;
+    --bg-mantle: #19211e;
+    --bg-surface: #1f2925;
+    --bg-muted: #2b3833;
+    --bg-elevated: #25312c;
+    --bg-selected: #2f3e38;
+    --border-hairline: #2d3b35;
+    --border-strong: #3f534a;
+    --text-primary: #d3ddd8;
+    --text-secondary: #95a89f;
+    --text-muted: #6b7f75;
+
+    --accent-solid: #56ad80;
+    --accent-solid-hover: #67ba8f;
+    --accent-fg: #101a15;
+    --accent-soft: rgba(86, 173, 128, 0.13);
+    --accent-text: #6bba91;
+    --accent-bar: #56ad80;
+    --accent-border: #56ad80;
+
+    --user-bubble-bg: #23362e;
+    --user-bubble-fg: #dae3de;
+    --user-bubble-border: #365246;
+    --assistant-bubble-bg: #19211e;
+
+    --tool-title: #6bba91;
+    --tool-pending-bg: #1b2420;
+    --tool-success-bg: #162820;
+    --tool-error-bg: #2b1a1f;
+
+    --chart-1: #56ad80;
+    --chart-2: #529ec4;
+    --chart-3: #85b34c;
+    --chart-4: #cca04b;
+    --chart-5: #cf7f53;
+    --chart-6: #c4789c;
+
+    --color-zinc-950: #141a18;
+    --color-zinc-900: #1f2925;
+    --color-zinc-800: #2b3833;
+    --color-zinc-700: #3f534a;
+    --color-zinc-600: #546c62;
+    --color-zinc-500: #6b7f75;
+    --color-zinc-400: #95a89f;
+    --color-zinc-300: #b7c9c0;
+    --color-zinc-200: #c6d4cd;
+    --color-zinc-100: #d3ddd8;
+    --color-zinc-50: #e0eae5;
+  }
+
+  /* =========================================================================
+   * Preset 4: sakura · 樱花柔粉 (丝绒暗夜 + 雾樱柔粉，温和护眼)
+   * ========================================================================= */
+  html[data-palette="sakura"]:not(.dark) {
+    --bg-canvas: #f5edf0;
+    --bg-mantle: #eee3e8;
+    --bg-surface: #fbf7f9;
+    --bg-muted: #e8dae0;
+    --bg-elevated: #fdfbfc;
+    --bg-selected: #e3d1d9;
+    --border-hairline: #e4d3db;
+    --border-strong: #d1bac5;
+    --text-primary: #261b22;
+    --text-secondary: #614d59;
+    --text-muted: #8a7582;
+
+    --accent-solid: #c9537d;
+    --accent-solid-hover: #b5436c;
+    --accent-fg: #fbf7f9;
+    --accent-soft: rgba(201, 83, 125, 0.10);
+    --accent-text: #b34069;
+    --accent-bar: #c9537d;
+    --accent-border: #c9537d;
+
+    --user-bubble-bg: #f2dfe7;
+    --user-bubble-fg: #261b22;
+    --user-bubble-border: #e3c3d1;
+    --assistant-bubble-bg: #f4ebf0;
+
+    --tool-title: #b34069;
+    --tool-pending-bg: #f1e6eb;
+    --tool-success-bg: #eaf5ef;
+    --tool-error-bg: #faecee;
+
+    --chart-1: #c9537d;
+    --chart-2: #cf638b;
+    --chart-3: #388cb5;
+    --chart-4: #8265ba;
+    --chart-5: #c98a2c;
+    --chart-6: #329169;
+
+    --color-zinc-50: #f9f4f6;
+    --color-zinc-100: #f0e6ea;
+    --color-zinc-200: #e4d3db;
+    --color-zinc-300: #d1bac5;
+    --color-zinc-400: #ad95a1;
+    --color-zinc-500: #8a7582;
+    --color-zinc-600: #614d59;
+    --color-zinc-700: #4a3843;
+    --color-zinc-800: #34252e;
+    --color-zinc-900: #261b22;
+    --color-zinc-950: #16131b;
+  }
+
+  html.dark[data-palette="sakura"] {
+    --bg-canvas: #16131b;
+    --bg-mantle: #1c1822;
+    --bg-surface: #221d2a;
+    --bg-muted: #30283b;
+    --bg-elevated: #292333;
+    --bg-selected: #352c42;
+    --border-hairline: #322a3e;
+    --border-strong: #473c58;
+    --text-primary: #ddd5db;
+    --text-secondary: #a89cb5;
+    --text-muted: #796e87;
+
+    --accent-solid: #d986a3;
+    --accent-solid-hover: #e398b2;
+    --accent-fg: #1a1016;
+    --accent-soft: rgba(217, 134, 163, 0.13);
+    --accent-text: #e096b0;
+    --accent-bar: #d986a3;
+    --accent-border: #d986a3;
+
+    --user-bubble-bg: #322439;
+    --user-bubble-fg: #e3dbe0;
+    --user-bubble-border: #4d3857;
+    --assistant-bubble-bg: #1c1822;
+
+    --tool-title: #e096b0;
+    --tool-pending-bg: #1e1926;
+    --tool-success-bg: #172722;
+    --tool-error-bg: #2c1923;
+
+    --chart-1: #d986a3;
+    --chart-2: #d46c84;
+    --chart-3: #5aa3c9;
+    --chart-4: #a580cf;
+    --chart-5: #cca04e;
+    --chart-6: #4ca67d;
+
+    --color-zinc-950: #16131b;
+    --color-zinc-900: #221d2a;
+    --color-zinc-800: #30283b;
+    --color-zinc-700: #473c58;
+    --color-zinc-600: #5e5173;
+    --color-zinc-500: #796e87;
+    --color-zinc-400: #a89cb5;
+    --color-zinc-300: #c5bacf;
+    --color-zinc-200: #d2c8d6;
+    --color-zinc-100: #ddd5db;
+    --color-zinc-50: #e8e1e6;
+  }
+
+  /* =========================================================================
+   * Preset 5: tokyo · 东京夜幕 (柔和靛夜底 + 雾光矢车菊蓝)
+   * ========================================================================= */
+  html[data-palette="tokyo"]:not(.dark) {
+    --bg-canvas: #eceef5;
+    --bg-mantle: #e3e6f0;
+    --bg-surface: #f7f8fc;
+    --bg-muted: #dadfeb;
+    --bg-elevated: #fafbfe;
+    --bg-selected: #d2d8e8;
+    --border-hairline: #d4daea;
+    --border-strong: #b9c2da;
+    --text-primary: #1d2130;
+    --text-secondary: #4e556e;
+    --text-muted: #707894;
+
+    --accent-solid: #3668c9;
+    --accent-solid-hover: #2a56b0;
+    --accent-fg: #f7f8fc;
+    --accent-soft: rgba(54, 104, 201, 0.10);
+    --accent-text: #2a56b0;
+    --accent-bar: #3668c9;
+    --accent-border: #3668c9;
+
+    --user-bubble-bg: #dfe6f7;
+    --user-bubble-fg: #1d2130;
+    --user-bubble-border: #c2d0f0;
+    --assistant-bubble-bg: #eff1f8;
+
+    --tool-title: #2a56b0;
+    --tool-pending-bg: #e8ebf4;
+    --tool-success-bg: #eaf5ef;
+    --tool-error-bg: #faecee;
+
+    --chart-1: #3668c9;
+    --chart-2: #2f8ab8;
+    --chart-3: #2e9469;
+    --chart-4: #7e5ec9;
+    --chart-5: #c48a29;
+    --chart-6: #c94c6a;
+
+    --color-zinc-50: #f4f5fa;
+    --color-zinc-100: #e7eaf3;
+    --color-zinc-200: #d4daea;
+    --color-zinc-300: #b9c2da;
+    --color-zinc-400: #9099b5;
+    --color-zinc-500: #707894;
+    --color-zinc-600: #4e556e;
+    --color-zinc-700: #393f54;
+    --color-zinc-800: #262b3b;
+    --color-zinc-900: #1d2130;
+    --color-zinc-950: #141620;
+  }
+
+  html.dark[data-palette="tokyo"] {
+    --bg-canvas: #141620;
+    --bg-mantle: #191c28;
+    --bg-surface: #1f2332;
+    --bg-muted: #2b3146;
+    --bg-elevated: #252a3c;
+    --bg-selected: #2f364d;
+    --border-hairline: #2d3449;
+    --border-strong: #404966;
+    --text-primary: #d4d9e8;
+    --text-secondary: #959eb8;
+    --text-muted: #69728f;
+
+    --accent-solid: #698fd9;
+    --accent-solid-hover: #7c9fe3;
+    --accent-fg: #111522;
+    --accent-soft: rgba(105, 143, 217, 0.14);
+    --accent-text: #7fa0e3;
+    --accent-bar: #698fd9;
+    --accent-border: #698fd9;
+
+    --user-bubble-bg: #232c45;
+    --user-bubble-fg: #dce0ed;
+    --user-bubble-border: #37466b;
+    --assistant-bubble-bg: #191c28;
+
+    --tool-title: #7fa0e3;
+    --tool-pending-bg: #1b1f2d;
+    --tool-success-bg: #162722;
+    --tool-error-bg: #2b1922;
+
+    --chart-1: #698fd9;
+    --chart-2: #55a3cc;
+    --chart-3: #4aa89b;
+    --chart-4: #4ea67a;
+    --chart-5: #cc9c4b;
+    --chart-6: #a380cf;
+
+    --color-zinc-950: #141620;
+    --color-zinc-900: #1f2332;
+    --color-zinc-800: #2b3146;
+    --color-zinc-700: #404966;
+    --color-zinc-600: #556082;
+    --color-zinc-500: #69728f;
+    --color-zinc-400: #959eb8;
+    --color-zinc-300: #b8c0d9;
+    --color-zinc-200: #c7cde0;
+    --color-zinc-100: #d4d9e8;
+    --color-zinc-50: #e1e5f2;
+  }
+
+  /* =========================================================================
+   * Preset 6: mocha · 摩卡柔紫 (柔和摩卡炭底 + 丝绒薰衣草紫)
+   * ========================================================================= */
+  html[data-palette="mocha"]:not(.dark) {
+    --bg-canvas: #efedf5;
+    --bg-mantle: #e6e3f0;
+    --bg-surface: #f8f7fc;
+    --bg-muted: #dedae9;
+    --bg-elevated: #fbfafe;
+    --bg-selected: #d6d0e6;
+    --border-hairline: #d8d3e6;
+    --border-strong: #c0b9d4;
+    --text-primary: #201d2e;
+    --text-secondary: #544f69;
+    --text-muted: #79748f;
+
+    --accent-solid: #7647c9;
+    --accent-solid-hover: #6538b5;
+    --accent-fg: #f8f7fc;
+    --accent-soft: rgba(118, 71, 201, 0.10);
+    --accent-text: #6538b5;
+    --accent-bar: #7647c9;
+    --accent-border: #7647c9;
+
+    --user-bubble-bg: #e8e1f7;
+    --user-bubble-fg: #201d2e;
+    --user-bubble-border: #cfc2ed;
+    --assistant-bubble-bg: #f1eff8;
+
+    --tool-title: #6538b5;
+    --tool-pending-bg: #eae7f4;
+    --tool-success-bg: #eaf5ef;
+    --tool-error-bg: #faecee;
+
+    --chart-1: #7647c9;
+    --chart-2: #4172c9;
+    --chart-3: #2a95ad;
+    --chart-4: #309468;
+    --chart-5: #c48a27;
+    --chart-6: #c45488;
+
+    --color-zinc-50: #f5f4fa;
+    --color-zinc-100: #eae7f3;
+    --color-zinc-200: #d8d3e6;
+    --color-zinc-300: #c0b9d4;
+    --color-zinc-400: #9993b2;
+    --color-zinc-500: #79748f;
+    --color-zinc-600: #544f69;
+    --color-zinc-700: #3d394f;
+    --color-zinc-800: #292638;
+    --color-zinc-900: #201d2e;
+    --color-zinc-950: #15151f;
+  }
+
+  html.dark[data-palette="mocha"] {
+    --bg-canvas: #15151f;
+    --bg-mantle: #1a1a26;
+    --bg-surface: #20202f;
+    --bg-muted: #2d2d41;
+    --bg-elevated: #262637;
+    --bg-selected: #323248;
+    --border-hairline: #2f2f44;
+    --border-strong: #43435e;
+    --text-primary: #d8d6e6;
+    --text-secondary: #9d99b5;
+    --text-muted: #706d87;
+
+    --accent-solid: #a886db;
+    --accent-solid-hover: #b698e3;
+    --accent-fg: #151121;
+    --accent-soft: rgba(168, 134, 219, 0.14);
+    --accent-text: #b799e3;
+    --accent-bar: #a886db;
+    --accent-border: #a886db;
+
+    --user-bubble-bg: #29253d;
+    --user-bubble-fg: #dfdde9;
+    --user-bubble-border: #433c63;
+    --assistant-bubble-bg: #1a1a26;
+
+    --tool-title: #b799e3;
+    --tool-pending-bg: #1d1d2b;
+    --tool-success-bg: #162721;
+    --tool-error-bg: #2b1922;
+
+    --chart-1: #a886db;
+    --chart-2: #5f8fd4;
+    --chart-3: #52a6c9;
+    --chart-4: #4da67b;
+    --chart-5: #cca04e;
+    --chart-6: #cc769e;
+
+    --color-zinc-950: #15151f;
+    --color-zinc-900: #20202f;
+    --color-zinc-800: #2d2d41;
+    --color-zinc-700: #43435e;
+    --color-zinc-600: #595778;
+    --color-zinc-500: #706d87;
+    --color-zinc-400: #9d99b5;
+    --color-zinc-300: #bfbcd4;
+    --color-zinc-200: #ccc9de;
+    --color-zinc-100: #d8d6e6;
+    --color-zinc-50: #e4e2f0;
+  }
+
+  html[data-density="compact"] {
+    --table-cell-py: 0.375rem;
+    --table-head-py: 0.45rem;
+  }
+
+  html, body, #root {
+    height: 100%;
+    overflow: hidden;
+  }
+
+  html, body {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-font-smoothing: antialiased;
+  }
+
+  code, pre, .font-mono {
+    font-family: var(--font-mono);
+  }
+
+  input:focus,
+  textarea:focus,
+  select:focus,
+  button:focus,
+  a:focus,
+  [role="button"]:focus,
+  [tabindex]:focus {
+    outline: none;
+  }
+
+  input:focus-visible,
+  textarea:focus-visible,
+  select:focus-visible {
+    outline: none;
+    border-color: var(--accent-border);
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  [role="button"]:focus-visible,
+  [tabindex]:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-border) 48%, transparent);
+  }
+
+  input[type="number"]::-webkit-inner-spin-button,
+  input[type="number"]::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+
+  input[type="number"] {
+    -moz-appearance: textfield;
+    appearance: textfield;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* 精致细滚动条 */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(113, 113, 122, 0.25);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(113, 113, 122, 0.45);
+}
+
+/* cmdk 样式微调 */
+[cmdk-group-heading] {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  padding: 6px 10px 4px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+[cmdk-item][data-selected="true"] {
+  background-color: var(--bg-muted);
+  color: var(--text-primary);
+}
+
+@keyframes slotPopIn {
+  from {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.layout-slot-motion {
+  will-change: left, top, width, height;
+  animation: slotPopIn 0.3s cubic-bezier(0.22, 1, 0.36, 1) both;
+  transition:
+    left 0.38s cubic-bezier(0.22, 1, 0.36, 1),
+    top 0.38s cubic-bezier(0.22, 1, 0.36, 1),
+    width 0.38s cubic-bezier(0.22, 1, 0.36, 1),
+    height 0.38s cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 0.18s ease,
+    box-shadow 0.2s ease;
+}
+
+/* 主题切换瞬间抑制闪烁 */
+.disable-transitions,
+.disable-transitions *,
+.disable-transitions *::before,
+.disable-transitions *::after {
+  transition: none !important;
+}
+
+/* 稳定滚动容器（防滚动条出现时水平抖动；仅阻断水平回弹，允许垂直滚轮无缝向上链式传递） */
+.stream-scroller {
+  scrollbar-gutter: stable;
+  overscroll-behavior-x: contain;
+  overscroll-behavior-y: auto;
+}
+
+/* 全局表格密度变量绑定 */
+.studio-table th {
+  padding-top: var(--table-head-py);
+  padding-bottom: var(--table-head-py);
+}
+.studio-table td {
+  padding-top: var(--table-cell-py);
+  padding-bottom: var(--table-cell-py);
+}
+
+/* 列表底部柔和渐隐（防止末行被硬裁剪） */
+.fade-bottom-mask {
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 22px), transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 22px), transparent 100%);
+}
+
+/* 克制微动效（纯透明度切页，杜绝根节点 transform 引起子像素跳动） */
+@keyframes animViewIn {
+  from {
+    opacity: 0.76;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes animPop {
+  from {
+    opacity: 0;
+    transform: scale(0.96) translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes animPopUp {
+  from {
+    opacity: 0;
+    transform: scale(0.96) translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes animPopOut {
+  from {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.96) translateY(-2px);
+  }
+}
+
+@keyframes animOverlay {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes animOverlayOut {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes animModal {
+  from {
+    opacity: 0;
+    transform: scale(0.97) translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes animModalOut {
+  from {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.97) translateY(4px);
+  }
+}
+
+@keyframes animSheet {
+  from {
+    opacity: 0;
+    transform: translateX(22px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes animSheetOut {
+  from {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(22px);
+  }
+}
+
+@keyframes animToast {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.anim-view-in {
+  animation: animViewIn 150ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.anim-pop {
+  animation: animPop 140ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.anim-pop-up {
+  animation: animPopUp 140ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.anim-pop-out {
+  animation: animPopOut 120ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.anim-overlay,
+.anim-fade-in {
+  animation: animOverlay 150ms ease-out both;
+}
+
+.anim-overlay-out {
+  animation: animOverlayOut 140ms ease-in both;
+}
+
+.anim-modal {
+  animation: animModal 170ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.anim-modal-out {
+  animation: animModalOut 135ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.anim-sheet,
+.anim-drawer-in {
+  animation: animSheet 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.anim-sheet-out {
+  animation: animSheetOut 150ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.anim-toast {
+  animation: animToast 170ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .anim-view-in,
+  .anim-pop,
+  .anim-pop-up,
+  .anim-pop-out,
+  .anim-overlay,
+  .anim-overlay-out,
+  .anim-fade-in,
+  .anim-modal,
+  .anim-modal-out,
+  .anim-sheet,
+  .anim-sheet-out,
+  .anim-drawer-in,
+  .anim-toast {
+    animation-duration: 1ms !important;
+  }
+}
