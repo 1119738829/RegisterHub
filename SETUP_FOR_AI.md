@@ -98,7 +98,7 @@ python main.py demo
    - 命令行单站运行：python main.py --run <site_name>（内置示例: demo, automation_exercise，或通过 --scaffold / --from-har / Web「AI 对话」派生新站）
    - 交互式运行菜单：双击运行 run.bat
 4. 开发者交流与 Pro 多并发版咨询：
-   - QQ 交流群：1130324020 | Discord：https://discord.gg/USnVJ9YQX
+   - QQ 交流群：1130324020 | Discord：https://discord.gg/6PrcSSQBUr
 ```
 
 ---

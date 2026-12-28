@@ -14,7 +14,7 @@
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v1.7.1-0969da.svg?style=flat-square" alt="Release"></a>
   <a href="https://waw666waw666.github.io/registerhub-demo/"><img src="https://img.shields.io/badge/Live%20Demo-在线交互演示-10b981.svg?style=flat-square" alt="Live Demo"></a>
   <a href="#开发者社区与交流"><img src="https://img.shields.io/badge/QQ%20交流群-1130324020-12B7F5.svg?style=flat-square&logo=tencentqq&logoColor=white" alt="QQ Group"></a>
-  <a href="https://discord.gg/USnVJ9YQX"><img src="https://img.shields.io/badge/Discord-加入社区-5865F2.svg?style=flat-square&logo=discord&logoColor=white" alt="Discord"></a>
+  <a href="https://discord.gg/6PrcSSQBUr"><img src="https://img.shields.io/badge/Discord-加入社区-5865F2.svg?style=flat-square&logo=discord&logoColor=white" alt="Discord"></a>
 </p>
 
 <p align="center">
@@ -46,6 +46,18 @@
 </p>
 
 <p align="center"><a href="https://proxylane.dev/go/registerhub" target="_blank" rel="noopener noreferrer">ProxyLane</a> 已内置于「内置代理池 ➔ 动态住宅网关」预设，首次购买输入优惠码 <code>REGHUB20</code> 享 8 折。</p>
+
+<p align="center">
+  <a href="https://dashboard.eleproxy.com/login/register?icode=355845" target="_blank" rel="noopener noreferrer">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/sponsor-eleproxy-zh-dark.png">
+      <img alt="ELEproxy：7200 万住宅 IP / 1800 万移动 IP，单价低至 0.35 美元/GB，注册领取免费流量" src="docs/assets/sponsor-eleproxy-zh-light.png" width="100%">
+    </picture>
+  </a>
+</p>
+
+<p align="center"><a href="https://dashboard.eleproxy.com/login/register?icode=355845" target="_blank" rel="noopener noreferrer">ELEproxy</a> 提供 7200 万住宅 IP 与 1800 万移动 IP，单价低至 0.35 美元/GB，注册领取免费流量。</p>
+
 
 ---
 
@@ -278,7 +290,7 @@ RegisterHub/
 | **多认证栈范本与极速打新** | ✅ 3 个纯净示范基准（另附 6 个独立开源派生仓） | ✅ **3 套核心对抗范本（纯协议 / OpenCV 滑块 / Clerk OTP）+ `_template.py` 标准脚手架** |
 
 > 个人体验与单路开发，直接用本开源社区版即可；如需 **AutoRegister Pro** 演示、授权或站点定制交流，欢迎直接进群：  
-> **QQ 交流群：`1130324020`** ｜ **Discord：[点击加入社区](https://discord.gg/USnVJ9YQX)**
+> **QQ 交流群：`1130324020`** ｜ **Discord：[点击加入社区](https://discord.gg/6PrcSSQBUr)**
 
 ---
 
@@ -346,5 +358,5 @@ pytest tests/ -q                                    # 运行全量 280 项单元
 如果你在账号工程自动化、协议逆向、AI Agent 写站适配、或 **AutoRegister Pro** 多并发部署中有交流与合作需求，欢迎加入我们的开发者社群（点一颗 **Star** 是对项目持续更新最大的支持）：
 
 - **QQ 交流群**：`1130324020`
-- **Discord 社区**：[https://discord.gg/USnVJ9YQX](https://discord.gg/USnVJ9YQX)
+- **Discord 社区**：[https://discord.gg/6PrcSSQBUr](https://discord.gg/6PrcSSQBUr)
 - **在线交互演示**：[https://waw666waw666.github.io/registerhub-demo/](https://waw666waw666.github.io/registerhub-demo/)

@@ -504,7 +504,7 @@ class StandardRunner:
         if success_count > 0 and not os.environ.get("REGISTERHUB_NO_BANNER", "").strip():
             self.log(
                 "info",
-                "RegisterHub Community & Pro -> QQ Group: 1130324020 | Discord: https://discord.gg/USnVJ9YQX",
+                "RegisterHub Community & Pro -> QQ Group: 1130324020 | Discord: https://discord.gg/6PrcSSQBUr",
             )
         try:
             from core.run_summary import record as _record_summary
