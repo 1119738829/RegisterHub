@@ -58,6 +58,17 @@
 
 <p align="center"><a href="https://dashboard.eleproxy.com/login/register?icode=355845" target="_blank" rel="noopener noreferrer">ELEproxy</a> offers 72M residential IPs and 18M mobile IPs from $0.35/GB. Sign up to claim free traffic.</p>
 
+<p align="center">
+  <a href="https://www.zhizhuip.com/?ref=RegisterHub&mkt_unit=onecs" target="_blank" rel="noopener noreferrer">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/sponsor-zhizhuip-en-dark.png">
+      <img alt="Zhizhuip: self-built overseas nodes with residential IP coverage across 230+ countries and regions, with a free trial available" src="docs/assets/sponsor-zhizhuip-en-light.png" width="100%">
+    </picture>
+  </a>
+</p>
+
+<p align="center"><a href="https://www.zhizhuip.com/?ref=RegisterHub&mkt_unit=onecs" target="_blank" rel="noopener noreferrer">Zhizhuip</a> provides self-built overseas nodes with residential IP coverage across 230+ countries and regions. Free trials are available.</p>
+
 
 ---
 

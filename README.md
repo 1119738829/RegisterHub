@@ -58,6 +58,17 @@
 
 <p align="center"><a href="https://dashboard.eleproxy.com/login/register?icode=355845" target="_blank" rel="noopener noreferrer">ELEproxy</a> 提供 7200 万住宅 IP 与 1800 万移动 IP，单价低至 0.35 美元/GB，注册领取免费流量。</p>
 
+<p align="center">
+  <a href="https://www.zhizhuip.com/?ref=RegisterHub&mkt_unit=onecs" target="_blank" rel="noopener noreferrer">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/sponsor-zhizhuip-zh-dark.png">
+      <img alt="蜘蛛IP：自建海外节点，住宅IP覆盖全球230+国家和地区，可申请免费测试" src="docs/assets/sponsor-zhizhuip-zh-light.png" width="100%">
+    </picture>
+  </a>
+</p>
+
+<p align="center"><a href="https://www.zhizhuip.com/?ref=RegisterHub&mkt_unit=onecs" target="_blank" rel="noopener noreferrer">蜘蛛IP</a> 自建海外节点，住宅 IP 覆盖全球 230+ 国家和地区，可申请免费测试。</p>
+
 
 ---
 
