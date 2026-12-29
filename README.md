@@ -62,12 +62,12 @@
   <a href="https://www.zhizhuip.com/?ref=RegisterHub&mkt_unit=onecs" target="_blank" rel="noopener noreferrer">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/assets/sponsor-zhizhuip-zh-dark.png">
-      <img alt="蜘蛛IP：自建海外节点，住宅IP覆盖全球230+国家和地区，可申请免费测试" src="docs/assets/sponsor-zhizhuip-zh-light.png" width="100%">
+      <img alt="zhizhuip：自建海外节点，住宅IP覆盖全球230+国家和地区，可申请免费测试" src="docs/assets/sponsor-zhizhuip-zh-light.png" width="100%">
     </picture>
   </a>
 </p>
 
-<p align="center"><a href="https://www.zhizhuip.com/?ref=RegisterHub&mkt_unit=onecs" target="_blank" rel="noopener noreferrer">蜘蛛IP</a> 自建海外节点，住宅 IP 覆盖全球 230+ 国家和地区，可申请免费测试。</p>
+<p align="center"><a href="https://www.zhizhuip.com/?ref=RegisterHub&mkt_unit=onecs" target="_blank" rel="noopener noreferrer">zhizhuip</a> 自建海外节点，住宅 IP 覆盖全球 230+ 国家和地区，可申请免费测试。</p>
 
 
 ---

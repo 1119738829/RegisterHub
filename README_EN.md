@@ -61,13 +61,13 @@
 <p align="center">
   <a href="https://www.zhizhuip.com/?ref=RegisterHub&mkt_unit=onecs" target="_blank" rel="noopener noreferrer">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/sponsor-zhizhuip-en-dark.png">
-      <img alt="Zhizhuip: self-built overseas nodes with residential IP coverage across 230+ countries and regions, with a free trial available" src="docs/assets/sponsor-zhizhuip-en-light.png" width="100%">
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/sponsor-zhizhuip-zh-dark.png">
+      <img alt="zhizhuip: self-built overseas nodes with residential IP coverage across 230+ countries and regions, with a free trial available" src="docs/assets/sponsor-zhizhuip-zh-light.png" width="100%">
     </picture>
   </a>
 </p>
 
-<p align="center"><a href="https://www.zhizhuip.com/?ref=RegisterHub&mkt_unit=onecs" target="_blank" rel="noopener noreferrer">Zhizhuip</a> provides self-built overseas nodes with residential IP coverage across 230+ countries and regions. Free trials are available.</p>
+<p align="center"><a href="https://www.zhizhuip.com/?ref=RegisterHub&mkt_unit=onecs" target="_blank" rel="noopener noreferrer">zhizhuip</a> provides self-built overseas nodes with residential IP coverage across 230+ countries and regions. Free trials are available.</p>
 
 
 ---
