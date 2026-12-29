@@ -323,5 +323,3 @@ If you find RegisterHub useful, please give the repo a **Star** and join our dev
 - **Discord**: [https://discord.gg/6PrcSSQBUr](https://discord.gg/6PrcSSQBUr)
 - **Live Interactive Demo**: [https://waw666waw666.github.io/registerhub-demo/](https://waw666waw666.github.io/registerhub-demo/)
 
-**Free captcha ticketing & post-run health check (v1.5.2+)**: `core/ticket.py` grabs a Turnstile token / `cf_clearance` with a real browser and replays it over pure protocol; each run writes `results/metrics.jsonl` with `attempt` / `wait_mail` stages and appends `results/batch_summary.jsonl`. Enabling `proxy.residential_only` refuses to fall back to datacenter IPs.
-
