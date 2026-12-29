@@ -11,10 +11,12 @@ Covers:
 from __future__ import annotations
 
 import json
+import socket
 import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -472,7 +474,30 @@ def test_wave2_p0_deadlock_ip_batch_and_all_contract_fixes(tmp_path, monkeypatch
         json.dumps({"browser": {"proxy": "socks5://127.0.0.1:1080"}}), encoding="utf-8"
     )
     monkeypatch.setattr(ai_agent, "CONFIG_FILE", tmp_path / "config.json")
-    probe_r = ai_agent.tool_probe_url("https://example.com")
+    # 保留 URL 安全校验，但只允许连接本用例启动的回环服务。
+    lookup = socket.getaddrinfo
+    connect = socket.socket.connect
+    allowed = None
+    unexpected = []
+
+    def fixture_dns(host, port, *args, **kwargs):
+        if host == "example.com":
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", port))]
+        if (host, port) == allowed:
+            return lookup(host, port, *args, **kwargs)
+        unexpected.append("DNS")
+        raise AssertionError("unexpected external DNS lookup")
+
+    def local_connect(sock, address):
+        if allowed is not None and address == allowed:
+            return connect(sock, address)
+        unexpected.append("connect")
+        raise AssertionError("unexpected outgoing connection")
+
+    target = "https://example.com"
+    monkeypatch.setattr(socket, "getaddrinfo", fixture_dns)
+    monkeypatch.setattr(socket.socket, "connect", local_connect)
+    probe_r = ai_agent.tool_probe_url(target)
     assert probe_r["ok"] is False and "socks5" in probe_r.get("error", "").lower()
 
     # 5. P1: Masked proxy_url echo must preserve stored credentials in llm_client & llm_profiles
@@ -523,14 +548,16 @@ def test_wave2_p0_deadlock_ip_batch_and_all_contract_fixes(tmp_path, monkeypatch
         lambda url, proxy_url="", timeout=7.0: {"ip": "1.1.1.1", "asn": {"asn": "AS13335"}, "company": {"type": "hosting"}},
     )
 
-    srv, base, _ = _start_server()
+    client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    srv, base, port = _start_server()
+    allowed = ("127.0.0.1", port)
     try:
         def _post(path, body, hdrs=None):
             h = {"Content-Type": "application/json", "Origin": base, "Sec-Fetch-Site": "same-origin"}
             if hdrs:
                 h.update(hdrs)
             req = urllib.request.Request(f"{base}{path}", data=json.dumps(body).encode("utf-8"), headers=h, method="POST")
-            with urllib.request.urlopen(req, timeout=5) as r:
+            with client.open(req, timeout=5) as r:
                 return r.status, json.loads(r.read().decode("utf-8"))
 
         # P0: /api/services/ip-score/batch returns grades, avg_score, items (no React crash)
@@ -569,8 +596,9 @@ def test_wave2_p0_deadlock_ip_batch_and_all_contract_fixes(tmp_path, monkeypatch
             method="POST",
         )
         with pytest.raises(urllib.error.HTTPError) as exc_tk:
-            urllib.request.urlopen(req_tk, timeout=5)
+            client.open(req_tk, timeout=5)
         assert exc_tk.value.code == 400
+        assert "socks5" in json.loads(exc_tk.value.read())["detail"].lower()
 
         # P1: DELETE /api/fleet/demo_site/errors?keep_latest=2 keeps 2 lines and reports kept=2
         req_del = urllib.request.Request(
@@ -578,7 +606,7 @@ def test_wave2_p0_deadlock_ip_batch_and_all_contract_fixes(tmp_path, monkeypatch
             headers={"Origin": base, "Sec-Fetch-Site": "same-origin"},
             method="DELETE",
         )
-        with urllib.request.urlopen(req_del, timeout=5) as r:
+        with client.open(req_del, timeout=5) as r:
             del_res = json.loads(r.read().decode("utf-8"))
         assert del_res["ok"] is True and del_res["kept"] == 2 and del_res["removed"] >= 3
         assert not (tmp_path / "snapshots" / "orphan_old.png").exists()
@@ -601,7 +629,7 @@ def test_wave2_p0_deadlock_ip_batch_and_all_contract_fixes(tmp_path, monkeypatch
         # Create a session and confirm stream with ?ticket= succeeds (or 404 for unknown session, NOT 401)
         req_stream = urllib.request.Request(f"{base}/api/agent/sessions/nonexistent/stream?ticket={tick['ticket']}")
         with pytest.raises(urllib.error.HTTPError) as exc_st:
-            urllib.request.urlopen(req_stream, timeout=5)
+            client.open(req_stream, timeout=5)
         assert exc_st.value.code == 404  # Passed 401 auth gate!
 
         # P1: /api/config/test-proxy never leaks stored credentials in response JSON
@@ -609,7 +637,16 @@ def test_wave2_p0_deadlock_ip_batch_and_all_contract_fixes(tmp_path, monkeypatch
         (tmp_path / "config.json").write_text(
             json.dumps({"browser": {"proxy": "http://topuser:topsecret@127.0.0.1:19999"}}), encoding="utf-8"
         )
-        st, tp_res = _post("/api/config/test-proxy", {})
+        # 让出站请求确定性失败，不依赖机器上的代理或公网可用性。
+        opener = Mock(spec=urllib.request.OpenerDirector)
+        opener.open.side_effect = OSError("offline test")
+        with monkeypatch.context() as network:
+            network.setattr("core.net_guard.build_safe_urllib_opener", Mock(return_value=opener))
+            st, tp_res = _post("/api/config/test-proxy", {"target_url": target})
+        opener.open.assert_called_once()
+        assert not unexpected
+        assert st == 200 and tp_res["ok"] is False
+        assert tp_res["proxy"] == "http://***@127.0.0.1:19999"
         assert "topsecret" not in json.dumps(tp_res)
     finally:
         srv.shutdown()
