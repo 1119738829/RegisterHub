@@ -190,29 +190,52 @@ def test_builtin_proxy_pool_http_lifecycle_and_runner_resolution(tmp_path, monke
         assert "sess999" in pw["username"]
         assert pw["password"] == "res_secret"
 
-        # Verify ProxyLane native preset is first, has tracking URL, no PRO-only promo_hint, and normalizes dashboard params
+        # Verify ELEproxy & zhizhuip native presets are first two, no ProxyLane, and normalize dashboard params
         st, pr_res = _req_json("GET", f"{base}/api/proxies/builtin/presets")
-        assert st == 200 and pr_res["presets"][0]["id"] == "proxylane"
-        assert pr_res["presets"][0]["url"] == "https://proxylane.dev/go/registerhub-app"
+        preset_ids = [item["id"] for item in pr_res["presets"]]
+        assert st == 200 and preset_ids[:2] == ["eleproxy", "zhizhuip"]
+        assert "proxylane" not in preset_ids
+        assert pr_res["presets"][0]["url"] == "https://dashboard.eleproxy.com/login/register?icode=355845"
+        assert pr_res["presets"][1]["url"] == "https://www.zhizhuip.com/?ref=RegisterHub&mkt_unit=onecs"
         assert "promo_hint" not in pr_res["presets"][0]
-        st, pl_gw = _req_json(
+        st, ele_gw = _req_json(
             "POST",
             f"{base}/api/proxies/builtin/gateway",
             {
-                "gateway_url": "http://api999_c_US_sd_100_s_oldtok:pl_secret@us.gw.proxylane.dev:10000",
-                "preset": "proxylane",
+                "gateway_url": "http://api999-country-US-session-oldtok:pl_secret@gate1.eleip.cc:3000",
+                "preset": "eleproxy",
                 "country": "us",
             },
         )
-        assert st == 200 and pl_gw["entry"]["label"] == "ProxyLane (US)"
-        st, pl_mat = _req_json(
+        assert st == 200 and ele_gw["entry"]["label"] == "ELEproxy (US)"
+        st, ele_mat = _req_json(
             "POST",
             f"{base}/api/proxies/builtin/materialize-gateway",
-            {"id": pl_gw["entry"]["id"], "session_id": "plcheck1"},
+            {"id": ele_gw["entry"]["id"], "session_id": "elecheck1"},
         )
         assert st == 200
-        assert pl_mat["entry"]["playwright_proxy"]["username"] == "api999_c_us_s_plcheck1"
-        st, _ = _req_json("POST", f"{base}/api/proxies/builtin/delete", {"ids": [pl_gw["entry"]["id"]]})
+        assert ele_mat["entry"]["playwright_proxy"]["username"] == "api999-country-us-session-elecheck1"
+        st, _ = _req_json("POST", f"{base}/api/proxies/builtin/delete", {"ids": [ele_gw["entry"]["id"]]})
+        assert st == 200
+
+        st, zz_gw = _req_json(
+            "POST",
+            f"{base}/api/proxies/builtin/gateway",
+            {
+                "gateway_url": "http://zzuser99_cty_US_ss_oldtok:pl_secret@proxy.zhizhuip.com:5001",
+                "preset": "zhizhuip",
+                "country": "jp",
+            },
+        )
+        assert st == 200 and zz_gw["entry"]["label"] == "zhizhuip (JP)"
+        st, zz_mat = _req_json(
+            "POST",
+            f"{base}/api/proxies/builtin/materialize-gateway",
+            {"id": zz_gw["entry"]["id"], "session_id": "zzcheck1"},
+        )
+        assert st == 200
+        assert zz_mat["entry"]["playwright_proxy"]["username"] == "zzuser99_cty_jp_ss_zzcheck1"
+        st, _ = _req_json("POST", f"{base}/api/proxies/builtin/delete", {"ids": [zz_gw["entry"]["id"]]})
         assert st == 200
 
         # 4. Runtime entries loopback broker returns browser-compatible items only when requested
@@ -292,11 +315,12 @@ def test_settings_config_and_agent_builtin_tools(tmp_path, monkeypatch):
         assert s2["mail_provider"] == "builtin"
         assert s2["proxy_residential_url"] == "http://127.0.0.1:7897"
 
-        # 2. Agent config exposes all 29 tools including built-in mail, proxy, dev, ticketing, vision & vault tools
+        # 2. Agent config exposes all 30 tools including pre_research, built-in mail, proxy, dev, ticketing, vision & vault tools
         st, acfg = _req_json("GET", f"{base}/api/agent/config")
         assert st == 200
         tool_names = {t["name"] for t in acfg["available_tools"]}
-        assert len(tool_names) == 29  # 16 个原有 + 5 个开发期工具 + 2 个混合取票工具 + 1 个多模态看图工具 + 5 个素材库工具
+        assert len(tool_names) == 30  # 16 个原有 + 5 个开发期工具 + 2 个混合取票工具 + 1 个多模态看图工具 + 5 个素材库工具 + 1 个三库预研工具
+        assert "pre_research" in tool_names
         assert "manage_builtin_mail" in tool_names
         assert "manage_builtin_proxies" in tool_names
         assert "view_image" in tool_names

@@ -41,14 +41,23 @@ _MAX_EXTRACT_BYTES = 512 * 1024
 _MAX_EXTRACT_REDIRECTS = 3
 
 RESIDENTIAL_PRESETS: dict[str, dict[str, str]] = {
-    "proxylane": {
-        "id": "proxylane",
-        "label": "ProxyLane（推荐）",
-        "template": "{user}_c_{country}_s_{session}",
-        "placeholder": "http://api_user:password@us.gw.proxylane.dev:10000",
-        "hint": "支持 us / eu / asia.gw.proxylane.dev:10000（HTTP 浏览器与协议全兼容），流量永不过期",
-        "url": "https://proxylane.dev/go/registerhub-app",
-        "url_label": "前往 ProxyLane 官网",
+    "eleproxy": {
+        "id": "eleproxy",
+        "label": "ELEproxy（推荐）",
+        "template": "{user}-country-{country}-session-{session}",
+        "placeholder": "http://api_user:password@gate1.eleip.cc:3000",
+        "hint": "网关 gate1.eleip.cc:3000，HTTP / SOCKS5 同端口，7200 万住宅 IP / 1800 万移动 IP，注册领取免费流量",
+        "url": "https://dashboard.eleproxy.com/login/register?icode=355845",
+        "url_label": "前往 ELEproxy 官网",
+    },
+    "zhizhuip": {
+        "id": "zhizhuip",
+        "label": "zhizhuip（推荐）",
+        "template": "{user}_cty_{country}_ss_{session}",
+        "placeholder": "http://username:password@proxy.zhizhuip.com:5001",
+        "hint": "自建海外节点，住宅 IP 覆盖全球 230+ 国家和地区，可申请免费测试",
+        "url": "https://www.zhizhuip.com/?ref=RegisterHub&mkt_unit=onecs",
+        "url_label": "前往 zhizhuip 官网",
     },
     "smartproxy": {
         "id": "smartproxy",
@@ -87,19 +96,33 @@ RESIDENTIAL_PRESETS: dict[str, dict[str, str]] = {
     },
 }
 
-_PROXYLANE_TPL_RE = re.compile(r"_(?:c_\{country\}|s_\{session\}|sd_\d+|city_|isp_\d+)", re.IGNORECASE)
-_PROXYLANE_PARAM_SPLIT_RE = re.compile(
-    r"_(?:c_[a-z]{2}|sd_\d+|isp_\d+|asn_\d+|city_[^_]+|st_[^_]+|state_[^_]+|s_[a-z0-9]+)(?=_|$)",
+_ELEPROXY_TPL_RE = re.compile(r"-(?:country-\{country\}|session-\{session\})", re.IGNORECASE)
+_ELEPROXY_PARAM_SPLIT_RE = re.compile(
+    r"-(?:country-[a-z]{2}|session-[a-z0-9]+|sessTime-\d+)(?=-|$)",
+    re.IGNORECASE,
+)
+_ZHIZHUIP_TPL_RE = re.compile(r"_(?:cty_\{country\}|ss_\{session\})", re.IGNORECASE)
+_ZHIZHUIP_PARAM_SPLIT_RE = re.compile(
+    r"_(?:cty_[a-z]{2}|ss_[a-z0-9]+)(?=_|$)",
     re.IGNORECASE,
 )
 
 
-def _strip_proxylane_params(username: str) -> str:
-    """剥离 ProxyLane 控制台完整代理串中已附带的地区/城市/会话后缀，还原基础 API 用户名。"""
+def _strip_eleproxy_params(username: str) -> str:
+    """剥离 ELEproxy 控制台代理串中已附带的地区/会话后缀，还原基础 API 用户名。"""
     raw = (username or "").strip()
-    if not raw or not _PROXYLANE_PARAM_SPLIT_RE.search(raw):
+    if not raw or not _ELEPROXY_PARAM_SPLIT_RE.search(raw):
         return raw
-    base = _PROXYLANE_PARAM_SPLIT_RE.split(raw, maxsplit=1)[0].strip()
+    base = _ELEPROXY_PARAM_SPLIT_RE.split(raw, maxsplit=1)[0].strip()
+    return base or raw
+
+
+def _strip_zhizhuip_params(username: str) -> str:
+    """剥离 zhizhuip 控制台代理串中已附带的地区/会话后缀，还原基础用户名。"""
+    raw = (username or "").strip()
+    if not raw or not _ZHIZHUIP_PARAM_SPLIT_RE.search(raw):
+        return raw
+    base = _ZHIZHUIP_PARAM_SPLIT_RE.split(raw, maxsplit=1)[0].strip()
     return base or raw
 
 
@@ -243,7 +266,11 @@ def render_gateway_username(
     sid = (session_id or "").strip() or _gen_session_id()
     tpl = (template or "{user}-session-{session}").strip()
     cc = (country or "").strip().lower() or "us"
-    base_user = _strip_proxylane_params(user) if _PROXYLANE_TPL_RE.search(tpl) else user
+    base_user = user
+    if _ZHIZHUIP_TPL_RE.search(tpl):
+        base_user = _strip_zhizhuip_params(base_user)
+    elif _ELEPROXY_TPL_RE.search(tpl):
+        base_user = _strip_eleproxy_params(base_user)
     rendered = tpl.replace("{user}", base_user).replace("{country}", cc).replace("{session}", sid)
     if "{session}" not in tpl and sid not in rendered:
         rendered = f"{rendered}-session-{sid}"
@@ -910,12 +937,18 @@ class BuiltinProxyStore:
 
         now = time.time()
         host_low = (p["host"] or "").lower().rstrip(".")
-        is_pl_host = host_low == "proxylane.dev" or host_low.endswith(".proxylane.dev")
-        raw_user = (
-            _strip_proxylane_params(p["username"])
-            if (preset == "proxylane" or is_pl_host or _PROXYLANE_TPL_RE.search(tpl))
-            else p["username"]
+        is_ele_host = (
+            host_low == "eleip.cc"
+            or host_low.endswith(".eleip.cc")
+            or host_low == "eleproxy.com"
+            or host_low.endswith(".eleproxy.com")
         )
+        is_zz_host = host_low == "zhizhuip.com" or host_low.endswith(".zhizhuip.com")
+        raw_user = p["username"]
+        if preset == "zhizhuip" or is_zz_host or _ZHIZHUIP_TPL_RE.search(tpl):
+            raw_user = _strip_zhizhuip_params(raw_user)
+        elif preset == "eleproxy" or is_ele_host or _ELEPROXY_TPL_RE.search(tpl):
+            raw_user = _strip_eleproxy_params(raw_user)
         u_enc = protect_secret(raw_user) if raw_user else ""
         p_enc = protect_secret(p["password"]) if p["password"] else ""
         fp = secret_fingerprint(f"{raw_user}:{p['password']}") if p["has_auth"] else ""

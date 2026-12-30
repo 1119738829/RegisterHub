@@ -1435,7 +1435,11 @@ class LiteRequestHandler(BaseHTTPRequestHandler):
             try:
                 max_seen_seq = sess.next_seq - 1
                 if keep_open:
-                    conn_ev = {"type": "connected", "seq": max(-1, sess.next_seq - 1), "status": sess.status}
+                    cur_seq = max(-1, sess.next_seq - 1)
+                    if raw_after_seq is None and not last_id_hdr:
+                        conn_ev = {"type": "connected", "snapshot_seq": cur_seq, "status": sess.status}
+                    else:
+                        conn_ev = {"type": "connected", "seq": cur_seq, "status": sess.status}
                     self.wfile.write(f"data: {json.dumps(conn_ev, ensure_ascii=False)}\n\n".encode("utf-8"))
                 for idx, item in enumerate(hist):
                     raw_seq = item.get("seq")

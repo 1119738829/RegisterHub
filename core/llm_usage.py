@@ -279,7 +279,6 @@ def query_llm_usage(
     # 拉取全量小时桶（用于过滤选项 + 84 天热力图），再按条件筛选当前视图窗口
     all_rows: list[dict[str, Any]] = store.query_llm_usage_hourly()
     sess_rows: list[dict[str, Any]] = store.list_session_usage_totals()
-    sess_by_id = {str(s["id"]): s for s in sess_rows}
 
     # 构建可用筛选选项（仅包含实际产生过调用记录的渠道与模型，避免选出空白页）
     profile_opts_map: dict[str, str] = {}

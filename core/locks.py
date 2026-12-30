@@ -16,6 +16,7 @@ import re
 import secrets
 import shutil
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -164,6 +165,45 @@ def atomic_write_text_safe(path: str | Path, text: str) -> None:
             tmp.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def replace_source_bytes(
+    target: Path, payload: bytes, *, expected: bytes | None, backup: bool = True,
+) -> Path | None:
+    """仅替换与编辑前快照相同的文件；新建用独占发布，更新保留独立字节备份。"""
+    def check_original() -> None:
+        if target.is_symlink() or not target.is_file() or target.read_bytes() != expected:
+            raise FileExistsError(f"编辑期间原文件发生变化，未写入: {target}")
+
+    saved = None
+    with interprocess_file_lock(target), tempfile.TemporaryDirectory(dir=target.parent) as staging:
+        tmp = Path(staging) / "source.tmp"
+        tmp.write_bytes(payload)
+        if expected is None:
+            # Windows 的 rename 拒绝覆盖；POSIX 的 rename 会替换目标。
+            if os.name == "nt":
+                tmp.rename(target)
+            else:
+                os.link(tmp, target)
+        else:
+            if backup:
+                check_original()
+                try:
+                    dest = target.with_name(target.name + ".bak").open("xb")
+                except FileExistsError:
+                    dest = tempfile.NamedTemporaryFile(
+                        dir=target.parent, prefix=target.name + ".", suffix=".bak", delete=False,
+                    )
+                with dest as fh:
+                    fh.write(expected)
+                    saved = Path(fh.name)
+                if saved.read_bytes() != expected:
+                    raise OSError(f"备份回读内容不一致，未写入: {target}")
+            check_original()
+            tmp.replace(target)
+        if target.read_bytes() != payload:
+            raise OSError(f"写入后回读内容不一致: {target}")
+    return saved
 
 
 def load_json_dict_strict(path: str | Path) -> dict:

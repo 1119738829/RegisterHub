@@ -4,6 +4,43 @@
 
 ---
 
+## [v1.8.0] - 2026-12-30（三库离线预研 `pre_research`、写时复用提示 `reuse_hints`、CDP 防误关加固、内置住宅网关预设与工作台体验升级）
+
+### 新增与改进
+- **三库离线预研引擎与第 30 项 AI 工具 `pre_research`（`core/pre_research.py`、`core/github_components.py`、`core/ai_agent.py`）**：
+  - 新增纯 Python 标准库三库分离预研模块，严格限定在当前仓库根目录内只读检索并执行符号链接/联接点越界防护与敏感信息脱敏：
+    1. **文档与技能库（`docs_knowledge`）**：检索 `README.md`、`AGENTS.md`、`docs/*.md` 与 `skills/*.md` 匹配章节；
+    2. **现有站点适配器库（`existing_adapters`）**：仅通过 AST 提取 `sites/*.py` 模块简介与 `target_url` 纯主机名，绝不读取 `.env`、`config.json`、`accounts.txt`、`*.db` 或仓外目录；
+    3. **本地核心组件与开源评估库（`local_components` + `github_assessment`）**：扫描 `core/*.py` 公开导出符号并核对本地依赖清单，默认 `include_github=false` 严格离线零外网请求。
+  - 社区版内置 AI Agent 工具数由 29 项扩充至 **30 项**，`pre_research` 已纳入单轮只读 DAG 并发白名单。
+- **适配器写时静态复用提示 `reuse_hints`（`core/knowledge_reuse.py`、`core/ai_agent.py`）**：
+  - `write_adapter` 与 `patch_adapter` 在通过 AST 语法与反假成功校验后，自动执行轻量静态复用分析并返回非阻塞 `reuse_hints`，及时提醒改用 `core.locks.interprocess_file_lock`、`core.resource_vault`、`core.ticket`、`core.solver`、`core.pilot` 与 `core.identity` 等社区版内置模块；已正确导入时零误报。
+- **外接指纹浏览器 CDP 防误关加固（`core/runner.py`）**：
+  - 通过 `--cdp` 接管 AdsPower / BitBrowser / MoreLogin / 本地 Chrome 时，精准追踪 `created_page` 与 `owns_context`，仅关闭本轮新建标签页，无论正常结束或发生异常均严格保留用户既有浏览器窗口、Context 与标签页，并在断开时记录明确提示日志。
+- **内置动态住宅代理预设与赞助展示更新**：
+  - 将 **ELEproxy** 与 **zhizhuip** 原生接入内置代理池「添加动态住宅网关」推荐预设（支持控制台带参用户名自动归一与按次 Sticky Session 拼装），并同步更新中英文 README 与前端默认项。
+- **Web Studio 前端独立构建门禁、绿色完成态指示与会话体验优化**：
+  - 完善 `web-studio/` 锁文件、`npm test` / `postbuild` 构建产物完整性校验（`tests/studio.mjs`、`tests/dist.mjs`）及 GitHub Actions `Web Studio` 独立流水线；
+  - 优化 `AgentChatPage.tsx` 绿色会话完成状态点、悬停预取复用去重、快速切换防乱序覆盖与冷启动 SSE `snapshot_seq` 快照校验，并在 `web/server.py` SSE 初始 `connected` 事件补齐 `snapshot_seq` 字段。
+- **共享核心清理与回归测试加固**：
+  - 整理 `core/net_guard.py`、`core/mail_builtin.py`、`core/llm_usage.py` 静态告警，新增 `tests/test_comm_v18_upgrades.py` 覆盖三库预研离线安全、写时 `reuse_hints`、30 工具分发、CDP 防误关与跨仓零私有泄漏核验。
+
+### English Summary
+- **Offline-First 3-Library Pre-Research & 30th AI Tool `pre_research` (`core/pre_research.py`, `core/github_components.py`, `core/ai_agent.py`)**:
+  - Added pure-stdlib 3-library pre-research strictly contained inside the Community repository root with symlink/junction containment checks and secret redaction: (1) `docs_knowledge` (`README.md`, `AGENTS.md`, `docs/*.md`, `skills/*.md`); (2) `existing_adapters` (AST docstring and `target_url` hostname only from `sites/*.py`, never reading `.env`, `config.json`, `accounts.txt`, `*.db`, or sibling directories); (3) `local_components` + `github_assessment` (`core/*.py` exports and local dependency checks, strictly `include_github=false` offline by default).
+  - Expanded Community AI Agent tools from 29 to **30** and added `pre_research` to the read-only DAG concurrent allowlist.
+- **Write-Time Adapter Reuse Hints (`core/knowledge_reuse.py`, `core/ai_agent.py`)**:
+  - Wired non-blocking static AST `reuse_hints` into `write_adapter` and `patch_adapter` covering raw `accounts.txt`/`failed.txt` writes (`core.locks.interprocess_file_lock`), Luhn helpers (`core.resource_vault`), Hash PoW / Turnstile / slider helpers (`core.ticket` / `core.solver`), pilot interactions (`core.pilot`), and identity generators (`core.identity`) with zero false positives when already imported.
+- **External CDP Anti-Close Hardening (`core/runner.py`)**:
+  - Hardened `--cdp` attachment for external browsers (AdsPower, BitBrowser, MoreLogin, Chrome) with `created_page` and `owns_context` guards so only runner-created tabs are closed while user browser windows and pre-existing tabs/contexts are always preserved across both normal completion and exceptions.
+- **Built-in Residential Proxy Presets & Sponsor Update**:
+  - Natively integrated **ELEproxy** and **zhizhuip** into Built-in Proxy Pool residential gateway presets with automatic dashboard parameter normalization and per-session Sticky Session rendering.
+- **Standalone Web Studio Build Gate, Green Session Status Dot & Chat Session Sync**:
+  - Added lockfile-pinned `web-studio/` test/postbuild checks (`tests/studio.mjs`, `tests/dist.mjs`), dedicated `Web Studio` CI job, green completed-session indicator, hover-prefetch deduplication, and cold-start SSE `snapshot_seq` freshness verification backed by `web/server.py`.
+- **Verification**: Added `tests/test_comm_v18_upgrades.py` and updated tool-count assertions across Community test suites for 30 tools, offline pre-research safety, `reuse_hints`, CDP anti-close preservation, and zero private leaks.
+
+---
+
 ## [v1.7.1] - 2026-12-28（补齐前端源码）
 
 ### 新增
@@ -81,7 +118,7 @@
 
 ### 文档与规范
 - **`AGENTS.md` 工程术语规范扩充**：将 §0 的单行 7 词说明扩为总则 + 5 组场景对照（接口与协议、自动化与表单、网络与调度、报告与台账、提交与开源），明确“同一概念全文统一、标识符与枚举名不改名、规范表达不改事实、已验证须附证据”，并补充 Conventional Commits 动词口径与新增文本提交前自查要求；默认单并发与提速提醒条款保持不变。
-- **三仓口径对齐**：与母港及 Pro 版使用同一套规范中文术语与映射方向；本版为纯文档更新，不涉及业务代码、配置与测试文件。
+- **多版本口径对齐**：与上游模板及 Pro 版使用同一套规范中文术语与映射方向；本版为纯文档更新，不涉及业务代码、配置与测试文件。
 
 ### English Summary
 - **Engineering Terminology Section Expanded (`AGENTS.md`)**: Replaced the single-line 7-term list in §0 with general rules plus five scenario groups (interface/protocol debugging, automation and form interaction, network and proxy scheduling, logging/reports/ledgers, and commit/open-source docs). Clarified that one canonical term is used per concept, identifiers and enum names are not renamed, terminology changes never alter technical claims, and any “verified” statement requires evidence; added Conventional Commits verb conventions and a pre-commit self-check. Default single-concurrency and concurrency-request rules are unchanged. Documentation-only change; no business code, configuration, or tests were modified.

@@ -57,13 +57,22 @@ interface ResidentialPreset {
 
 const DEFAULT_RESIDENTIAL_PRESETS: ResidentialPreset[] = [
   {
-    id: 'proxylane',
-    label: 'ProxyLane（推荐）',
-    template: '{user}_c_{country}_s_{session}',
-    placeholder: 'http://api_user:password@us.gw.proxylane.dev:10000',
-    hint: '支持 us / eu / asia.gw.proxylane.dev:10000（HTTP 浏览器与协议全兼容），流量永不过期',
-    url: 'https://proxylane.dev/go/registerhub-app',
-    url_label: '前往 ProxyLane 官网',
+    id: 'eleproxy',
+    label: 'ELEproxy（推荐）',
+    template: '{user}-country-{country}-session-{session}',
+    placeholder: 'http://api_user:password@gate1.eleip.cc:3000',
+    hint: '网关 gate1.eleip.cc:3000，HTTP / SOCKS5 同端口，7200 万住宅 IP / 1800 万移动 IP，注册领取免费流量',
+    url: 'https://dashboard.eleproxy.com/login/register?icode=355845',
+    url_label: '前往 ELEproxy 官网',
+  },
+  {
+    id: 'zhizhuip',
+    label: 'zhizhuip（推荐）',
+    template: '{user}_cty_{country}_ss_{session}',
+    placeholder: 'http://username:password@proxy.zhizhuip.com:5001',
+    hint: '自建海外节点，住宅 IP 覆盖全球 230+ 国家和地区，可申请免费测试',
+    url: 'https://www.zhizhuip.com/?ref=RegisterHub&mkt_unit=onecs',
+    url_label: '前往 zhizhuip 官网',
   },
   {
     id: 'smartproxy',
@@ -106,10 +115,15 @@ const RESIDENTIAL_PRESET_EN_OVERRIDES: Record<
   string,
   Partial<Pick<ResidentialPreset, 'label' | 'hint' | 'url_label'>>
 > = {
-  proxylane: {
-    label: 'ProxyLane (Recommended)',
-    hint: 'Supports us / eu / asia.gw.proxylane.dev:10000 (HTTP works with both Browser & Protocol modes); traffic never expires',
-    url_label: 'Visit ProxyLane',
+  eleproxy: {
+    label: 'ELEproxy (Recommended)',
+    hint: 'Gateway gate1.eleip.cc:3000, HTTP / SOCKS5 on the same port, 72M residential / 18M mobile IPs, sign up for free traffic',
+    url_label: 'Visit ELEproxy',
+  },
+  zhizhuip: {
+    label: 'zhizhuip (Recommended)',
+    hint: 'Self-built overseas nodes with residential IP coverage across 230+ countries and regions; free trial available',
+    url_label: 'Visit zhizhuip',
   },
   smartproxy: {
     label: 'Smartproxy / Decodo',
@@ -337,10 +351,10 @@ export function BuiltinProxiesPage({
 
   // 添加动态住宅代理网关弹窗
   const [gwOpen, setGwOpen] = useState(false);
-  const [gwPreset, setGwPreset] = useState('proxylane');
+  const [gwPreset, setGwPreset] = useState('eleproxy');
   const [gwUrl, setGwUrl] = useState('');
   const [gwCountry, setGwCountry] = useState('us');
-  const [gwTemplate, setGwTemplate] = useState('{user}_c_{country}_s_{session}');
+  const [gwTemplate, setGwTemplate] = useState('{user}-country-{country}-session-{session}');
   const [gwLabel, setGwLabel] = useState('');
   const [savingGw, setSavingGw] = useState(false);
 
@@ -954,7 +968,7 @@ export function BuiltinProxiesPage({
     {
       id: 'gateway',
       label: t('添加动态住宅网关', 'Add Residential Gateway'),
-      hint: t('ProxyLane / Smartproxy / IPRoyal 粘性会话', 'ProxyLane / Smartproxy / IPRoyal sticky sessions'),
+      hint: t('ELEproxy / zhizhuip / Smartproxy / IPRoyal 粘性会话', 'ELEproxy / zhizhuip / Smartproxy / IPRoyal sticky sessions'),
       icon: <Globe className="h-3.5 w-3.5 text-violet-500" />,
       onSelect: () => setGwOpen(true),
     },
@@ -1560,7 +1574,7 @@ export function BuiltinProxiesPage({
               id="gw-url-input"
               value={gwUrl}
               onChange={(e) => setGwUrl(e.target.value)}
-              placeholder={activePreset?.placeholder || 'http://api_user:password@us.gw.proxylane.dev:10000'}
+              placeholder={activePreset?.placeholder || 'http://api_user:password@gate1.eleip.cc:3000'}
               className="h-9 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 font-mono text-xs text-[var(--text-primary)]"
             />
           </div>

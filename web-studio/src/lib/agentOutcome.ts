@@ -10,7 +10,7 @@ const states = {
   stopped: ['已停止', 'Stopped', 'neutral', 'bg-zinc-400 dark:bg-zinc-500'],
   resumable: ['可续跑', 'Resumable', 'amber', 'bg-amber-500'],
   error: ['已失败', 'Failed', 'rose', 'bg-rose-500'],
-  ended: ['本轮结束', 'Turn ended', 'neutral', 'bg-zinc-400 dark:bg-zinc-500'],
+  ended: ['本轮结束', 'Turn ended', 'neutral', 'bg-emerald-500'],
   achieved: ['目标已达成', 'Goal achieved', 'emerald', 'bg-emerald-500'],
   blocked: ['目标受阻', 'Goal blocked', 'amber', 'bg-amber-500'],
   limit_reached: ['目标未达成', 'Goal not reached', 'amber', 'bg-amber-500'],

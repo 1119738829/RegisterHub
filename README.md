@@ -10,8 +10,8 @@
   <a href="DISCLAIMER.zh.md"><img src="https://img.shields.io/badge/Disclaimer-Legal%20Terms-red.svg?style=flat-square" alt="Disclaimer"></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776ab.svg?style=flat-square&logo=python&logoColor=white" alt="Python Version"></a>
   <a href="https://playwright.dev/"><img src="https://img.shields.io/badge/Playwright-Engine-2EAD33.svg?style=flat-square&logo=playwright&logoColor=white" alt="Playwright"></a>
-  <a href="tests/"><img src="https://img.shields.io/badge/Tests-280%20Passing-brightgreen.svg?style=flat-square" alt="Tests"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v1.7.1-0969da.svg?style=flat-square" alt="Release"></a>
+  <a href="tests/"><img src="https://img.shields.io/badge/Tests-343%20Passing-brightgreen.svg?style=flat-square" alt="Tests"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v1.8.0-0969da.svg?style=flat-square" alt="Release"></a>
   <a href="https://waw666waw666.github.io/registerhub-demo/"><img src="https://img.shields.io/badge/Live%20Demo-在线交互演示-10b981.svg?style=flat-square" alt="Live Demo"></a>
   <a href="#开发者社区与交流"><img src="https://img.shields.io/badge/QQ%20交流群-1130324020-12B7F5.svg?style=flat-square&logo=tencentqq&logoColor=white" alt="QQ Group"></a>
   <a href="https://discord.gg/6PrcSSQBUr"><img src="https://img.shields.io/badge/Discord-加入社区-5865F2.svg?style=flat-square&logo=discord&logoColor=white" alt="Discord"></a>
@@ -42,17 +42,6 @@
 ## 赞助支持 (Sponsors)
 
 <p align="center">
-  <a href="https://proxylane.dev/go/registerhub" target="_blank" rel="noopener noreferrer">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/sponsor-proxylane-zh-dark.png">
-      <img alt="ProxyLane：每个新号一个独立住宅 IP，首单 8 折 REGHUB20" src="docs/assets/sponsor-proxylane-zh-light.png" width="100%">
-    </picture>
-  </a>
-</p>
-
-<p align="center"><a href="https://proxylane.dev/go/registerhub" target="_blank" rel="noopener noreferrer">ProxyLane</a> 已内置于「内置代理池 ➔ 动态住宅网关」预设，首次购买输入优惠码 <code>REGHUB20</code> 享 8 折。</p>
-
-<p align="center">
   <a href="https://dashboard.eleproxy.com/login/register?icode=355845" target="_blank" rel="noopener noreferrer">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/assets/sponsor-eleproxy-zh-dark.png">
@@ -61,7 +50,7 @@
   </a>
 </p>
 
-<p align="center"><a href="https://dashboard.eleproxy.com/login/register?icode=355845" target="_blank" rel="noopener noreferrer">ELEproxy</a> 提供 7200 万住宅 IP 与 1800 万移动 IP，单价低至 0.35 美元/GB，注册领取免费流量。</p>
+<p align="center"><a href="https://dashboard.eleproxy.com/login/register?icode=355845" target="_blank" rel="noopener noreferrer">ELEproxy</a> 已内置于「内置代理池 ➔ 动态住宅网关」预设，提供 7200 万住宅 IP 与 1800 万移动 IP，单价低至 0.35 美元/GB，注册领取免费流量。</p>
 
 <p align="center">
   <a href="https://www.zhizhuip.com/?ref=RegisterHub&mkt_unit=onecs" target="_blank" rel="noopener noreferrer">
@@ -72,7 +61,7 @@
   </a>
 </p>
 
-<p align="center"><a href="https://www.zhizhuip.com/?ref=RegisterHub&mkt_unit=onecs" target="_blank" rel="noopener noreferrer">zhizhuip</a> 自建海外节点，住宅 IP 覆盖全球 230+ 国家和地区，可申请免费测试。</p>
+<p align="center"><a href="https://www.zhizhuip.com/?ref=RegisterHub&mkt_unit=onecs" target="_blank" rel="noopener noreferrer">zhizhuip</a> 已内置于「内置代理池 ➔ 动态住宅网关」预设，自建海外节点，住宅 IP 覆盖全球 230+ 国家和地区，可申请免费测试。</p>
 
 
 ---
@@ -81,10 +70,10 @@
 
 RegisterHub 不是绑定单站的脚本，而是一套面向账号生命周期工作流的可复用开发底座：
 
-- **Studio 工作台**：本地启动、中文/英文界面、亮暗主题、任务日志和失败现场集中在一个入口。
-- **AI Agent**：从站点探测、协议判断、表单/邮箱流程到适配器试跑，保留工具调用和审批边界。
-- **协议优先**：能走 HTTP 就不强依赖浏览器；需要页面时再接入 Chrome、Patchright 或 CDP。
-- **内置资源池**：邮箱、代理、素材和 Token 用量都有独立入口，敏感数据按本地规则保存。
+- **Studio 工作台**：本地启动、中文/英文界面、亮暗主题、绿色会话完成态指示、悬停预取同步、任务日志和失败现场集中在一个入口。
+- **AI Agent（30 工具）**：集成 `pre_research` 三库离线预研（文档/技能、现有适配器元数据、本地 `core/*` 组件）、`write_adapter` / `patch_adapter` 写时 `reuse_hints` 复用提示，覆盖探测、选型、适配与试跑闭环并保留审批边界。
+- **协议优先与 CDP 防误关**：能走 HTTP 就不强依赖浏览器；外接 AdsPower / BitBrowser / MoreLogin / Chrome `--cdp` 时仅关闭本轮新建标签页，严格保留用户既有窗口与标签页。
+- **内置资源池**：邮箱、代理（原生内置 **ELEproxy** / **zhizhuip** 动态住宅网关预设）、素材库和 Token 用量都有独立入口，敏感数据按本地规则加密保存。
 - **可复核收口**：产物、服务端回读、失败证据和运行指标分开记录，不用页面文案代替结果。
 
 详细能力见 [前端重建说明](docs/FRONTEND_SOURCE.md)、[素材库说明](docs/RESOURCE_VAULT.md) 和 [进阶配置与 CLI 速查](#进阶配置与-cli-命令速查)。
@@ -174,7 +163,7 @@ flowchart LR
     UI["Studio SPA 工作台<br/>(:18886 暗/亮双主题)"] --> CTRL["零依赖控制平面<br/>server.py + studio_bridge.py"]
     CLI["CLI / 外部 AI IDE<br/>main.py + AGENTS.md + CLAUDE.md"] --> CTRL
 
-    CTRL --> AGENT["全自主 AI Agent<br/>29 工具 · DAG 并发 · 6 Skills · /goal"]
+    CTRL --> AGENT["全自主 AI Agent<br/>30 工具 · pre_research · DAG 并发 · 6 Skills · /goal"]
     CTRL --> RUNNER["确定性单线程调度器<br/>StandardRunner + 视窗防切割"]
     CTRL --> POOLS["本地加密双池 (零 Docker)<br/>SQLite WAL + DPAPI"]
 
@@ -193,7 +182,10 @@ flowchart LR
 RegisterHub/
 ├── core/
 │   ├── adapter.py         # 抽象适配器基类 (BaseSiteAdapter) 与生命周期契约
-│   ├── ai_agent.py        # 纯标准库单线程自主 AI Agent（29 工具 / DAG 只读并发 / 素材库直调与自动去重入库 / 缓存前缀锁 / 检查点 / 双层删除审批护栏）
+│   ├── ai_agent.py        # 纯标准库单线程自主 AI Agent（30 工具 / pre_research 三库预研 / 写时 reuse_hints / DAG 只读并发 / 素材库直调与自动去重入库 / 缓存前缀锁 / 检查点 / 双层删除审批护栏）
+│   ├── pre_research.py    # 社区版三库分离离线预研引擎（文档与技能 / 现有 sites/*.py 元数据 / core/* 组件与开源评估）
+│   ├── knowledge_reuse.py # 写时静态 AST 复用检查器（面向 core.locks / core.pilot / core.solver / core.identity / core.ticket / core.resource_vault 输出非阻塞 reuse_hints）
+│   ├── github_components.py # 纯标准库离线优先开源组件依赖核对与可选公开元数据评估器
 │   ├── resource_vault.py  # 零依赖四板块加密素材库（验证服务/外部接口多 Key 轮换池/主页池/常用资料与卡片）与自动比对清洗入库引擎
 │   ├── har_recorder.py    # 标准 HAR 1.2 录制与敏感头/体自动脱敏打包器（直通 analyze_har）
 │   ├── tool_dag.py        # 单轮工具调用 DAG 依赖调度与安全只读并发执行器（纯标准库）
@@ -211,7 +203,7 @@ RegisterHub/
 │   ├── mail_builtin.py    # 零 Docker 内置邮箱池（SQLite WAL + DPAPI + 工业级验证码提取）
 │   ├── proxy_builtin.py   # 零依赖内置代理池（静态 / 动态住宅网关 / API 提取源）
 │   ├── ip_scorer.py       # 出口 IP 住宅属性与风控纯净度评分器
-│   ├── runner.py          # 调度引擎、内置代理自动解析、黑匣子快照与按站归属持久化
+│   ├── runner.py          # 调度引擎、内置代理自动解析、CDP 外接防误关保护、黑匣子快照与按站归属持久化
 │   ├── pilot.py           # 拟人按键动力学 (human_type) 与智能交互守门员
 │   ├── stealth.py         # 原生 Chrome / Patchright 环境自洽引擎与 CDP 桥接器
 │   ├── inspector.py       # 启发式 DOM 表单探测器 (FormInspector)
@@ -230,7 +222,7 @@ RegisterHub/
 ├── sites/                 # 纯净示范适配器（_template / demo_site / automation_exercise）
 ├── web/                   # 纯标准库 HTTP/SSE 后端 (server.py / studio_bridge.py) 与前端产物 (dist/)
 ├── docs/                  # 视窗标定文档与界面实景截图
-├── tests/                 # 280 项单元与回归自动化测试套件
+├── tests/                 # 自动化单元与回归测试套件
 ├── CHANGELOG.md           # 版本演进与更新日志
 ├── AGENTS.md              # AI 协同工程军规与五段式汇报契约
 ├── CLAUDE.md              # Claude Code 自动加载入口
@@ -248,9 +240,9 @@ RegisterHub/
 ### 玩法一：直接在 Web 工作台「AI 对话」直跑
 在「AI 引擎」填入任意 OpenAI / Anthropic / Google Gemini 原生 API Key，打开「AI 对话」粘贴目标注册 URL（可开启 **`目标直通 /goal`**），内置 Agent 会按以下工程链路自动闭环：
 
-1. **计划拆解**（`update_plan`）➔ **深度探测**（`probe_url` / `analyze_har` / `run_scratch_python`）；
+1. **计划与三库预研**（`update_plan` / `pre_research`）➔ **深度探测**（`probe_url` / `analyze_har` / `run_scratch_python`）；
 2. **协议优先选型**：能纯 HTTP 协议直打就不开重型浏览器；需填表再用无头/真机 Chrome；
-3. **写码与安全校验**：通过 `write_adapter` / `patch_adapter` 写入 `sites/<name>.py`，自动过 AST 语法检查、反假 `Active` 拦截并落盘步级检查点（随时一键回滚）；
+3. **写码与安全校验**：通过 `write_adapter` / `patch_adapter` 写入 `sites/<name>.py`，自动过 AST 语法检查、反假 `Active` 拦截、返回非阻塞 `reuse_hints` 复用建议并落盘步级检查点（随时一键回滚）；
 4. **单线程实跑与自愈**：调用 `run_adapter_once` 实跑 1 号 ➔ 若失败读 `read_failures` 精准归因修复 ➔ 用 `verify_accounts` 核验落盘凭据 ➔ 输出五段式高信号战报。
 
 ### 玩法二：配合外部 AI IDE（Cursor / Claude Code / Windsurf / Gemini）
@@ -287,16 +279,16 @@ RegisterHub/
 
 开源社区版已完整开放零依赖 Web 工作台、全自主流式 AI Agent、内置加密双池与全部核心引擎，**个人学习研究与单路开发 100% 免费够用**。若你需要多并发批跑、无人值守补货与团队级网关纳管，可选择 **AutoRegister Pro**：
 
-| 能力维度 | RegisterHub 开源社区版（永久免费） | AutoRegister Pro 商业旗舰版 |
+| 能力维度 | RegisterHub 开源社区版 v1.8.0（永久免费） | AutoRegister Pro v3.11.0 商业旗舰版 |
 | :--- | :--- | :--- |
-| **Web 工作台、Token 看板 & AI Agent** | ✅ 完整开放（含 `/usage` 单屏看板 / 四协议多模态识图与流式 / 29 工具 / DAG 只读并发 / HAR 1.2 录制 / 素材库自动比对入库 / 6 Skills / 自适应思考条 / 脱敏接力单） | ✅ 完整开放 + 多站调度 + 多协议熔断池 |
-| **内置加密邮箱池 & 代理池** | ✅ 零 Docker 完整开放（Outlook / iCloud / IMAP + 静态 / 住宅 / API 提取） | ✅ 完整开放 + **Cloudflare 通配企业域 Catch-all** + **受控机场订阅内核托管** |
-| **多通道并发调度池 (`-c 2 / 4 / 8`)** | ❌ 仅确定性单线程串行执行 | ✅ **多通道并发调度池 + 共享待跑队列** |
-| **无人值守定时 & 水位补货** | ❌ 仅手动单次触发 | ✅ **后台定时轮询 & Key 水位线自动补货调度器** |
-| **失败分诊与软失败回炉** | ❌ 仅黑匣子日志与截图查看 | ✅ **自动区分死号 / 限流软失败，软失败一键原子回炉重跑** |
-| **商业打码 API 协议桥接** | ❌ 仅离线 OpenCV 滑块 + 人工协同 | ✅ **原生集成 CapSolver / 2Captcha / YesCaptcha 自动取票** |
-| **实时告警与下游网关纳管** | ❌ 仅本地台账 + CSV / JSON / Bitwarden 导出 | ✅ **企微 / 飞书 / Telegram / Discord 告警 + One-API / New-API / gpt-load 批量导出** |
-| **多认证栈范本与极速打新** | ✅ 3 个纯净示范基准（另附 6 个独立开源派生仓） | ✅ **3 套核心对抗范本（纯协议 / OpenCV 滑块 / Clerk OTP）+ `_template.py` 标准脚手架** |
+| **Web 工作台、Token 看板 & AI Agent** | 支持完整开放（30 工具 / 轻量 `pre_research` 三库预研 / 写时 `reuse_hints` / `/usage` 单屏看板 / 四协议多模态识图与流式 / DAG 只读并发 / HAR 1.2 录制 / 素材库自动比对入库 / 6 Skills / 绿色会话状态点 / 脱敏接力单） | 支持完整开放 + **35 AI 工具** + **全链路路由选型与证据门禁** + 三库 `pre_research` + `reuse_hints` + CDP 防误关加固 + 多站调度与多协议熔断池 |
+| **内置加密邮箱池 & 代理池** | 支持零 Docker 完整开放（Outlook / iCloud / IMAP + 静态 / **ELEproxy & zhizhuip** 动态住宅预设 / API 提取 + CDP 防误关保护） | 支持完整开放 + **Cloudflare 通配企业域 Catch-all** + **受控机场订阅内核托管** |
+| **多通道并发调度池 (`-c 2 / 4 / 8`)** | 不含（仅确定性单线程串行执行） | 支持：**多通道并发调度池 + 共享待跑队列** |
+| **无人值守定时 & 水位补货** | 不含（仅手动单次触发） | 支持：**后台定时轮询 & Key 水位线自动补货调度器** |
+| **失败分诊与软失败回炉** | 不含（仅黑匣子日志与截图查看） | 支持：**自动区分死号 / 限流软失败，软失败一键原子回炉重跑** |
+| **商业打码 API 协议桥接** | 不含（仅离线 OpenCV 滑块 + 人工协同） | 支持：**原生集成 CapSolver / 2Captcha / YesCaptcha 自动取票** |
+| **实时告警与下游网关纳管** | 不含（仅本地台账 + CSV / JSON / Bitwarden 导出） | 支持：**企微 / 飞书 / Telegram / Discord 告警 + One-API / New-API / gpt-load 批量导出** |
+| **多认证栈范本与极速打新** | 支持 3 个纯净示范基准（另附 6 个独立开源派生仓） | 支持：**3 套核心对抗范本（纯协议 / OpenCV 滑块 / Clerk OTP）+ `_template.py` 标准脚手架** |
 
 > 个人体验与单路开发，直接用本开源社区版即可；如需 **AutoRegister Pro** 演示、授权或站点定制交流，欢迎直接进群：  
 > **QQ 交流群：`1130324020`** ｜ **Discord：[点击加入社区](https://discord.gg/6PrcSSQBUr)**
@@ -324,7 +316,7 @@ python main.py --auto-layout                        # 自动生成 6 套跨分�
 python main.py --demo-layouts --demo-sec 8          # 真机轮播巡演 6 套视窗布局
 python main.py --calibrate -c 2                     # 交互式手工微调视窗几何与缩放
 python main.py export --export bitwarden            # 导出资产 (bitwarden / csv / json)
-pytest tests/ -q                                    # 运行全量 280 项单元与回归测试
+pytest tests/ -q                                    # 运行自动化单元与回归测试套件
 ```
 
 </details>

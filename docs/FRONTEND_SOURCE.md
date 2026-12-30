@@ -13,15 +13,20 @@
 
 ## 2. 重建步骤
 
+使用 Node.js 22 或更高版本、npm 10 或更高版本。首次安装需联网或完整的本地缓存。
+
 ```bash
 cd web-studio
-npm install
-npm run build            # tsc -b && vite build
-
-# Windows PowerShell：替换运行目录
-Remove-Item ..\web\dist -Recurse -Force
-Copy-Item .\dist ..\web\dist -Recurse
+npm ci --ignore-scripts --no-audit --no-fund
+npm test
+npm run build
 ```
+
+`package-lock.json` 固定依赖。`npm test` 从 `tests/studio.mjs` 显式加载共享测试，涵盖聊天状态、审批、草稿和访问状态。缺少套件会报错。
+
+`npm run build` 先编译，再通过 `postbuild` 检查入口、样式、图标和分片。不要对构建步骤设置 `--ignore-scripts`。图标来自本仓 `web-studio/public/`，不依赖旧包。可用 `node --test tests/dist.mjs` 单独复核本次产物。
+
+构建不会切换运行中的 `web/dist/`。发布时应先备份旧包，核对完整文件集与版本，不混拷分片；`.vite/manifest.json` 仅供构建检查，不对外提供。
 
 ## 3. 本地开发
 

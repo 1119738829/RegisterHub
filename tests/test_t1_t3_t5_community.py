@@ -19,7 +19,7 @@ Covers:
      `BaseSiteAdapter` and `ProtocolAdapter` skeletons (plus `web.server._parse_har_community`)
    - `tool_probe_url(..., export_har=True)` -> `captures/<id>/network.har` -> `tool_analyze_har`
    - Strict path-traversal / symlink / cross-session rejection
-   - Tool schema count invariant (`len(TOOL_SCHEMAS) == 28`)
+   - Tool schema count invariant (`len(TOOL_SCHEMAS) == 30`)
 """
 
 from __future__ import annotations
@@ -195,8 +195,8 @@ def test_pure_stdlib_ast_gate_and_zero_private_markers() -> None:
         for needle in forbidden:
             assert needle not in text, f"Forbidden private marker {needle!r} leaked into {rel}"
 
-    # Tool count invariant: Community Edition keeps strictly 29 tools (incl. 5 resource vault tools)
-    assert len(ai_agent.TOOL_SCHEMAS) == 29
+    # Tool count invariant: Community Edition keeps strictly 30 tools (incl. pre_research & 5 resource vault tools)
+    assert len(ai_agent.TOOL_SCHEMAS) == 30
 
 
 # =========================================================================

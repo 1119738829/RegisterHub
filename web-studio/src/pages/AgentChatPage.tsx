@@ -5208,7 +5208,11 @@ export const AgentChatPage = React.memo(function AgentChatPage({
   const detailFetchSeqRef = useRef(0);
   const rewindFloorRef = useRef(getViewCache<Map<string, number>>('agent:rewindFloors') ?? new Map<string, number>());
   const listFetchSeqRef = useRef(0);
-  const prefetchInFlightRef = useRef<Set<string>>(new Set());
+  const prefetchInFlightRef = useRef(new Map<string, {
+    startedAt: number;
+    lastSend: number | undefined;
+    request: Promise<AgentSessionDetail | { session: AgentSessionDetail }>;
+  }>());
   const prevScrolledSessionRef = useRef('');
   const instantScrollPendingRef = useRef(true);
   const programmaticScrollRef = useRef(false);
@@ -5421,11 +5425,17 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       if (!sid || sid === activeSessionIdRef.current || rewindFloorRef.current.has(sid)) return;
       if (detailCacheRef.current[sid] || readCachedSessionDetail(sid)) return;
       if (prefetchInFlightRef.current.has(sid)) return;
-      prefetchInFlightRef.current.add(sid);
-      void apiFetch<AgentSessionDetail | { session: AgentSessionDetail }>(
-        `/api/agent/sessions/${encodeURIComponent(sid)}`
-      )
+      const pending = {
+        startedAt: Date.now(),
+        lastSend: lastUserSendTsRef.current.get(sid),
+        request: apiFetch<AgentSessionDetail | { session: AgentSessionDetail }>(
+          `/api/agent/sessions/${encodeURIComponent(sid)}`
+        ),
+      };
+      prefetchInFlightRef.current.set(sid, pending);
+      void pending.request
         .then((res) => {
+          if (prefetchInFlightRef.current.get(sid) !== pending || lastUserSendTsRef.current.get(sid) !== pending.lastSend) return;
           const detail = ('session' in res && res.session ? res.session : res) as AgentSessionDetail;
           if (detail?.id === sid && activeSessionIdRef.current !== sid && !rewindFloorRef.current.has(sid) &&
               !deletedSessionIdsRef.current.has(sid) && !detailCacheRef.current[sid]) {
@@ -5434,7 +5444,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
         })
         .catch(() => {})
         .finally(() => {
-          prefetchInFlightRef.current.delete(sid);
+          if (prefetchInFlightRef.current.get(sid) === pending) prefetchInFlightRef.current.delete(sid);
         });
     },
     [cacheDetail]
@@ -5447,21 +5457,27 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       return;
     }
     const reqId = ++detailFetchSeqRef.current;
-    const reqStartedAt = Date.now();
+    // 点击接手同一份在途响应；回溯、发送、停止和后台刷新必须使用新快照。
+    const pending = prefetchInFlightRef.current.get(sid);
+    prefetchInFlightRef.current.delete(sid);
+    const shared = pending && !silent && !rewindFloorRef.current.has(sid) && !isStopGuarded(sid) &&
+      !deletedSessionIdsRef.current.has(sid) && pending.lastSend === lastUserSendTsRef.current.get(sid)
+      ? pending : null;
+    const reqStartedAt = shared?.startedAt ?? Date.now();
     const seqAtStart = lastSeqRef.current;
     if (!silent) setDetailLoading(true);
     try {
       const readDetail = () => apiFetch<AgentSessionDetail | { session: AgentSessionDetail }>(
         `/api/agent/sessions/${encodeURIComponent(sid)}`
       );
-      const res = await readDetail().catch((error) => {
+      const res = await (shared?.request ?? readDetail()).catch((error) => {
         const transient = error instanceof ApiError ? error.status >= 500 : error instanceof TypeError;
         if (!transient || silent || detailCacheRef.current[sid] || activeSessionIdRef.current !== sid ||
             reqId !== detailFetchSeqRef.current) throw error;
         return readDetail();
       });
       const rawDetail = ('session' in res && res.session ? res.session : res) as AgentSessionDetail;
-      if (activeSessionIdRef.current !== sid || reqId !== detailFetchSeqRef.current ||
+      if (activeSessionIdRef.current !== sid || deletedSessionIdsRef.current.has(sid) || reqId !== detailFetchSeqRef.current ||
           reqStartedAt < (lastUserSendTsRef.current.get(sid) ?? 0)) {
         return;
       }
@@ -5578,7 +5594,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
         });
       }
     }
-  }, [cacheDetail, push, resetLiveStreamTracking]);
+  }, [cacheDetail, isStopGuarded, push, resetLiveStreamTracking]);
 
   useEffect(() => {
     void loadProfiles();
@@ -5796,6 +5812,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     let terminalReloadTimer: number | null = null;
     let pendingBatch: Array<{ evType: string; ev: Record<string, unknown> }> = [];
     let refreshAfterLoad = false;
+    let subscribedSeq = -1;
 
     const markConnected = () => {
       if (closed) return;
@@ -5834,10 +5851,13 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       }
       // 首屏详情未到时暂存事件，等它落到正确会话再合并。
       if (sessionDetailRef.current?.id !== streamSid) return;
-      if (refreshAfterLoad) {
+      if (refreshAfterLoad || subscribedSeq >= 0) {
+        // 预取和订阅之间可能在另一标签页发生变更。订阅序号不是已消费的事件游标。
+        const required = Math.max(subscribedSeq, refreshAfterLoad ? lastSeqRef.current : -1);
+        subscribedSeq = -1;
         refreshAfterLoad = false;
         const snapshotSeq = detailCacheRef.current[streamSid]?.last_seq ?? -1;
-        if (snapshotSeq < lastSeqRef.current) void loadSessionDetail(streamSid, true);
+        if (snapshotSeq < required) void loadSessionDetail(streamSid, true);
       }
       if (!pendingBatch.length) return;
       // 等待批量渲染时，HTTP 详情可能已经包含本批次的部分事件。
@@ -6717,6 +6737,10 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       if (ev.session_id && ev.session_id !== streamSid) return;
 
       if (evType === 'connected' || evType === 'ping' || evType === 'keepalive' || evType === 'heartbeat') {
+        if (evType === 'connected' && typeof ev.snapshot_seq === 'number' && Number.isSafeInteger(ev.snapshot_seq)) {
+          subscribedSeq = ev.snapshot_seq;
+          flushEventBatch();
+        }
         const pingSeq = Number(ev.seq);
         if (Number.isFinite(pingSeq) && pingSeq > lastSeqRef.current) {
           void reconcileMissedEvents('ping-gap');

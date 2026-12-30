@@ -10,8 +10,8 @@
   <a href="DISCLAIMER.md"><img src="https://img.shields.io/badge/Disclaimer-Legal%20Terms-red.svg?style=flat-square" alt="Disclaimer"></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776ab.svg?style=flat-square&logo=python&logoColor=white" alt="Python Version"></a>
   <a href="https://playwright.dev/"><img src="https://img.shields.io/badge/Playwright-Engine-2EAD33.svg?style=flat-square&logo=playwright&logoColor=white" alt="Playwright"></a>
-  <a href="tests/"><img src="https://img.shields.io/badge/Tests-280%20Passing-brightgreen.svg?style=flat-square" alt="Tests"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v1.7.1-0969da.svg?style=flat-square" alt="Release"></a>
+  <a href="tests/"><img src="https://img.shields.io/badge/Tests-343%20Passing-brightgreen.svg?style=flat-square" alt="Tests"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v1.8.0-0969da.svg?style=flat-square" alt="Release"></a>
   <a href="https://waw666waw666.github.io/registerhub-demo/"><img src="https://img.shields.io/badge/Live%20Demo-Interactive%20Workbench-10b981.svg?style=flat-square" alt="Live Demo"></a>
   <a href="#community--support"><img src="https://img.shields.io/badge/QQ%20Group-1130324020-12B7F5.svg?style=flat-square&logo=tencentqq&logoColor=white" alt="QQ Group"></a>
   <a href="https://discord.gg/6PrcSSQBUr"><img src="https://img.shields.io/badge/Discord-Join%20Community-5865F2.svg?style=flat-square&logo=discord&logoColor=white" alt="Discord"></a>
@@ -42,17 +42,6 @@
 ## Sponsors
 
 <p align="center">
-  <a href="https://proxylane.dev/go/registerhub-en" target="_blank" rel="noopener noreferrer">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/sponsor-proxylane-en-dark.png">
-      <img alt="ProxyLane: one home IP per account, 20% off with REGHUB20" src="docs/assets/sponsor-proxylane-en-light.png" width="100%">
-    </picture>
-  </a>
-</p>
-
-<p align="center"><a href="https://proxylane.dev/go/registerhub-en" target="_blank" rel="noopener noreferrer">ProxyLane</a> is a built-in preset in Built-in Proxy Pool ➔ residential gateway. Use code <code>REGHUB20</code> for 20% off your first order.</p>
-
-<p align="center">
   <a href="https://dashboard.eleproxy.com/login/register?icode=355845" target="_blank" rel="noopener noreferrer">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/assets/sponsor-eleproxy-en-dark.png">
@@ -61,7 +50,7 @@
   </a>
 </p>
 
-<p align="center"><a href="https://dashboard.eleproxy.com/login/register?icode=355845" target="_blank" rel="noopener noreferrer">ELEproxy</a> offers 72M residential IPs and 18M mobile IPs from $0.35/GB. Sign up to claim free traffic.</p>
+<p align="center"><a href="https://dashboard.eleproxy.com/login/register?icode=355845" target="_blank" rel="noopener noreferrer">ELEproxy</a> is a built-in preset in Built-in Proxy Pool ➔ residential gateway, offering 72M residential IPs and 18M mobile IPs from $0.35/GB. Sign up to claim free traffic.</p>
 
 <p align="center">
   <a href="https://www.zhizhuip.com/?ref=RegisterHub&mkt_unit=onecs" target="_blank" rel="noopener noreferrer">
@@ -72,7 +61,7 @@
   </a>
 </p>
 
-<p align="center"><a href="https://www.zhizhuip.com/?ref=RegisterHub&mkt_unit=onecs" target="_blank" rel="noopener noreferrer">zhizhuip</a> provides self-built overseas nodes with residential IP coverage across 230+ countries and regions. Free trials are available.</p>
+<p align="center"><a href="https://www.zhizhuip.com/?ref=RegisterHub&mkt_unit=onecs" target="_blank" rel="noopener noreferrer">zhizhuip</a> is a built-in preset in Built-in Proxy Pool ➔ residential gateway, providing self-built overseas nodes with residential IP coverage across 230+ countries and regions. Free trials are available.</p>
 
 
 ---
@@ -81,10 +70,10 @@
 
 RegisterHub is not a single-site script. It is a reusable engineering base for account lifecycle workflows:
 
-- **Studio workbench**: local startup, bilingual UI, themes, task logs, and failure evidence in one entry point.
-- **AI Agent**: site discovery, route selection, protocol/form/mail workflows, adapter trials, and explicit approval boundaries.
-- **Protocol-first execution**: use HTTP where possible, then add Chrome, Patchright, or CDP when a page is genuinely required.
-- **Built-in pools**: mail, proxy, resource, and token-usage workflows have dedicated controls and local data boundaries.
+- **Studio workbench**: local startup, bilingual UI, themes, green completed-session status dot, hover-prefetch session sync, task logs, and failure evidence in one entry point.
+- **AI Agent (30 tools)**: includes offline-first `pre_research` across 3 libraries (docs/skills, existing adapter metadata, and local `core/*` modules) plus non-blocking write-time `reuse_hints` on `write_adapter` and `patch_adapter`.
+- **Protocol-first & CDP anti-close hardening**: use HTTP where possible; when attached to AdsPower, BitBrowser, MoreLogin, or Chrome via `--cdp`, only runner-created tabs are closed while user browser windows and pre-existing tabs are strictly preserved.
+- **Built-in pools**: mail, proxy (with native **ELEproxy** and **zhizhuip** residential gateway presets), ResourceVault, and token-usage analytics have dedicated controls and encrypted local boundaries.
 - **Evidence-backed delivery**: artifacts, server readback, failure evidence, and metrics are recorded separately.
 
 See the [frontend rebuild guide](docs/FRONTEND_SOURCE.md), [ResourceVault guide](docs/RESOURCE_VAULT.md), and [Advanced Configuration & CLI Reference](#advanced-configuration--cli-reference) for the full scope.
@@ -172,7 +161,7 @@ flowchart LR
     UI["Studio SPA Workbench<br/>(:18886 Light & Dark)"] --> CTRL["Zero-Dep Control Plane<br/>server.py + studio_bridge.py"]
     CLI["CLI & External AI IDEs<br/>main.py + AGENTS.md + CLAUDE.md"] --> CTRL
 
-    CTRL --> AGENT["Autonomous AI Agent<br/>29 Tools · DAG Concurrency · 6 Skills · /goal"]
+    CTRL --> AGENT["Autonomous AI Agent<br/>30 Tools · pre_research · DAG Concurrency · 6 Skills · /goal"]
     CTRL --> RUNNER["Deterministic Single-Thread Runner<br/>StandardRunner + Anti-Clip Zoom"]
     CTRL --> POOLS["Encrypted Local Pools (Zero Docker)<br/>SQLite WAL + DPAPI"]
 
@@ -191,7 +180,10 @@ flowchart LR
 RegisterHub/
 ├── core/
 │   ├── adapter.py         # BaseSiteAdapter contract & lifecycle hooks
-│   ├── ai_agent.py        # Pure-stdlib autonomous single-thread AI Agent (29 tools / DAG concurrency / ResourceVault / dual-layer delete guard)
+│   ├── ai_agent.py        # Pure-stdlib autonomous single-thread AI Agent (30 tools / pre_research / write-time reuse_hints / DAG concurrency / ResourceVault / dual-layer delete guard)
+│   ├── pre_research.py    # Offline-first 3-library pre-research advisor (docs/skills, sites/*.py metadata, core/* components & OSS check)
+│   ├── knowledge_reuse.py # Static AST write-time reuse advisor emitting non-blocking reuse_hints for core.locks/pilot/solver/identity/ticket/resource_vault
+│   ├── github_components.py # Stdlib offline-first dependency & optional public GitHub metadata evaluator
 │   ├── resource_vault.py  # Zero-dep encrypted 4-section ResourceVault (captcha / multi-key service pool / links / items & cards) + compare-first auto-ingest
 │   ├── har_recorder.py    # Standard HAR 1.2 recorder & secret-redacting bundle exporter (feeds analyze_har)
 │   ├── tool_dag.py        # Single-turn tool-call DAG dependency scheduler & read-only concurrent executor (stdlib)
@@ -209,7 +201,7 @@ RegisterHub/
 │   ├── mail_builtin.py    # Zero-Docker built-in mail pool (SQLite WAL + DPAPI + OTP extractor)
 │   ├── proxy_builtin.py   # Zero-dep built-in proxy pool (Static / Residential / API feeds)
 │   ├── ip_scorer.py       # Exit IP residential attribution & risk purity scorer
-│   ├── runner.py          # Single-thread runner, proxy resolver, snapshots & per-site attribution
+│   ├── runner.py          # Single-thread runner, proxy resolver, external CDP anti-close guard, snapshots & per-site attribution
 │   ├── pilot.py           # Human-kinetic typing & resilient interaction guards
 │   ├── stealth.py         # Native Chrome / Patchright parity & CDP bridge
 │   ├── inspector.py       # Heuristic DOM form inspector
@@ -228,7 +220,7 @@ RegisterHub/
 ├── sites/                 # Clean reference adapters (_template / demo_site / automation_exercise)
 ├── web/                   # Stdlib HTTP/SSE backend (server.py / studio_bridge.py) & SPA bundle (dist/)
 ├── docs/                  # Window calibration guide & UI screenshots
-├── tests/                 # 280 automated unit & regression tests
+├── tests/                 # Automated unit & regression test suite
 ├── CHANGELOG.md           # Release history & version changelog
 ├── AGENTS.md              # Agentic engineering contract & reporting format
 ├── CLAUDE.md              # Claude Code auto-load instructions
@@ -243,7 +235,7 @@ RegisterHub/
 
 ## AI Co-Development Workflows
 
-- **Built-in Web AI Agent**: Configure any OpenAI / Anthropic / Google Gemini native provider under **AI Engine**, paste a signup URL into **AI Chat** (optionally enable **`/goal`**), and watch the agent plan ➔ probe ➔ prefer pure HTTP protocol ➔ AST-validate & write `sites/<name>.py` ➔ run single-thread verification ➔ audit failures & credentials end-to-end.
+- **Built-in Web AI Agent**: Configure any OpenAI / Anthropic / Google Gemini native provider under **AI Engine**, paste a signup URL into **AI Chat** (optionally enable **`/goal`**), and watch the agent plan -> `pre_research` -> probe -> prefer pure HTTP protocol -> AST-validate & write `sites/<name>.py` (with write-time `reuse_hints`) -> run single-thread verification -> audit failures & credentials end-to-end.
 - **External AI IDEs (Cursor / Claude Code / Windsurf / Gemini)**: Root [AGENTS.md](AGENTS.md) and [CLAUDE.md](CLAUDE.md) load automatically. For complex multi-step SPAs, register once manually and share your exact steps/screenshots with the AI for deterministic first-shot accuracy.
 
 ---
@@ -267,16 +259,16 @@ RegisterHub/
 
 The open-source Community Edition includes the full zero-dependency Studio UI, autonomous streaming AI Agent, and encrypted built-in Mail & Proxy pools—**100% free for personal research and single-thread workflows**. For high-throughput multi-concurrency, unattended scheduling, and team operations, check **AutoRegister Pro**:
 
-| Capability | RegisterHub Community (Apache 2.0 Free) | AutoRegister Pro Edition |
+| Capability | RegisterHub Community v1.8.0 (Apache 2.0 Free) | AutoRegister Pro v3.11.0 Edition |
 | :--- | :--- | :--- |
-| **Studio Workbench, Token Usage & AI Agent** | ✅ Full access (`/usage` dashboard / 4-protocol vision & streaming / 29 tools / read-only DAG concurrency / HAR 1.2 recorder / ResourceVault auto-ingest / 6 skills / adaptive thinking / handoff) | ✅ Full access + multi-site orchestration + failover LLM pool |
-| **Built-in Mail & Proxy Pools (Zero Docker)** | ✅ Full access (Outlook / iCloud / IMAP + Static / Residential / API) | ✅ Full access + **Cloudflare Wildcard Catch-all** + **Managed Subscription Kernel** |
-| **Multi-Worker Concurrency (`-c 2 / 4 / 8`)** | ❌ Deterministic single-thread execution only | ✅ **Multi-worker concurrent pool + shared queue** |
-| **Unattended Scheduling & Watermark Refill** | ❌ Manual trigger only | ✅ **Background cron & Key-watermark auto-replenishment scheduler** |
-| **Smart Failure Triage & Soft-Fail Recycle** | ❌ Blackbox logs & screenshots only | ✅ **Auto dead/soft-fail classification + 1-click atomic soft-fail recycling** |
-| **Commercial Captcha API Bridge** | ❌ Offline OpenCV slider + human assist only | ✅ **Native CapSolver / 2Captcha / YesCaptcha REST bridges** |
-| **Alerts & Downstream Gateway Sync** | ❌ Local ledger + CSV / JSON / Bitwarden export only | ✅ **WeCom / Feishu / Telegram / Discord alerts + One-API / New-API / gpt-load export** |
-| **Multi-Auth Patterns & Onboarding** | ✅ 3 clean reference targets (+ 6 standalone OSS repos) | ✅ **3 core auth patterns (REST / OpenCV slider / Clerk OTP) + `_template.py` starter** |
+| **Studio Workbench, Token Usage & AI Agent** | Included: 30 tools (lightweight `pre_research` 3-library advisor + write-time `reuse_hints` + `/usage` dashboard + 4-protocol vision & streaming + read-only DAG concurrency + HAR 1.2 recorder + ResourceVault auto-ingest + 6 skills + green session status dot + handoff) | Included + **35 AI tools** + **full route selection & evidence gates** + 3-library `pre_research` + `reuse_hints` + CDP anti-close hardening + multi-site orchestration & failover LLM pool |
+| **Built-in Mail & Proxy Pools (Zero Docker)** | Included (Outlook / iCloud / IMAP + Static / **ELEproxy & zhizhuip** residential presets / API + CDP anti-close hardening) | Included + **Cloudflare Wildcard Catch-all** + **Managed Subscription Kernel** |
+| **Multi-Worker Concurrency (`-c 2 / 4 / 8`)** | Pro Only (deterministic single-thread execution only) | Included: **Multi-worker concurrent pool + shared queue** |
+| **Unattended Scheduling & Watermark Refill** | Pro Only (manual trigger only) | Included: **Background cron & Key-watermark auto-replenishment scheduler** |
+| **Smart Failure Triage & Soft-Fail Recycle** | Pro Only (blackbox logs & screenshots only) | Included: **Auto dead/soft-fail classification + 1-click atomic soft-fail recycling** |
+| **Commercial Captcha API Bridge** | Pro Only (offline OpenCV slider + human assist only) | Included: **Native CapSolver / 2Captcha / YesCaptcha REST bridges** |
+| **Alerts & Downstream Gateway Sync** | Pro Only (local ledger + CSV / JSON / Bitwarden export only) | Included: **WeCom / Feishu / Telegram / Discord alerts + One-API / New-API / gpt-load export** |
+| **Multi-Auth Patterns & Onboarding** | Included: 3 clean reference targets (+ 6 standalone OSS repos) | Included: **3 core auth patterns (REST / OpenCV slider / Clerk OTP) + `_template.py` starter** |
 
 > Personal workflows and single-thread development are fully covered by this free open-source edition. For **AutoRegister Pro** demos, licensing, or team deployment, join our community:  
 > **QQ Group: `1130324020`** ｜ **Discord: [Join Community](https://discord.gg/6PrcSSQBUr)**
@@ -299,7 +291,7 @@ python main.py --auto-layout                        # Auto-generate 6 symmetric 
 python main.py --demo-layouts --demo-sec 8          # Preview all 6 presets sequentially
 python main.py --calibrate -c 2                     # Interactive window geometry & zoom calibrator
 python main.py export --export bitwarden            # Export vault (bitwarden / csv / json)
-pytest tests/ -q                                    # Run 280 automated tests
+pytest tests/ -q                                    # Run automated unit & regression tests
 ```
 
 </details>

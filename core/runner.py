@@ -416,6 +416,7 @@ class StandardRunner:
                                 pass
 
                     page = None
+                    created_page = False
                     adapter = None
                     task_start = time.time()
                     begin_stage_collector()
@@ -424,6 +425,7 @@ class StandardRunner:
 
                     try:
                         page = context.new_page()
+                        created_page = True
                         page.set_default_timeout(self.timeout_ms)
                         adapter = adapter_cls(page, context, self.config)
                         with stage_timer("attempt"):
@@ -475,9 +477,10 @@ class StandardRunner:
                                 mc.release()
                             except Exception:
                                 pass
-                        if page is not None:
+                        if created_page and page is not None:
                             try:
-                                page.close()
+                                if not (callable(getattr(page, "is_closed", None)) and page.is_closed()):
+                                    page.close()
                             except Exception:
                                 pass
                         if owns_context:
@@ -495,6 +498,9 @@ class StandardRunner:
                             self.log("info", f"Waiting {delay_s:.1f}s cooldown before next account...")
                             time.sleep(delay_s)
             finally:
+                initialized_ctx_ids.clear()
+                if self.cdp_endpoint:
+                    self.log("info", "Disconnecting external CDP session (user browser window preserved)...")
                 try:
                     browser.close()
                 except Exception:

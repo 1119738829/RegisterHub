@@ -418,8 +418,9 @@ def test_new_community_tools_checkpoints_guards_and_config_migration(isolated_en
     )
     st, cfg_res = _http_json(base_url, "GET", "/api/agent/config")
     assert st == 200
-    assert len(cfg_res["available_tools"]) == 29  # 16 个原有 + 5 个开发期工具 + 2 个混合取票工具 + 1 个多模态看图工具 + 5 个素材库工具
+    assert len(cfg_res["available_tools"]) == 30  # 16 个原有 + 5 个开发期工具 + 2 个混合取票工具 + 1 个多模态看图工具 + 5 个素材库工具 + 1 个三库预研工具
     enabled = set(cfg_res["agent"]["enabled_tools"])
+    assert "pre_research" in enabled
     assert "patch_adapter" in enabled
     assert "read_core_file" in enabled
     assert "run_scratch_python" in enabled

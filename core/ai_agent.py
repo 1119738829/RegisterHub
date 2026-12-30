@@ -10,7 +10,7 @@ Strictly single-thread safe for Community Edition:
   - Step-level adapter checkpoints with one-click restore, persistent Guard Rules
     with human-in-the-loop approval gates, follow-up queue, `/goal` mode, and
     streaming `/btw` side questions.
-  - Exposes 29 pure-Community tools via Function Calling (zero private leaks).
+  - Exposes 30 pure-Community tools via Function Calling (zero private leaks).
 """
 
 from __future__ import annotations
@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
-from core import llm_client, llm_profiles
+from core import knowledge_reuse, llm_client, llm_profiles, pre_research
 from core.har_recorder import HarBundleRecorder
 from core.inspector import classify_captcha_visibility, classify_route_advice
 from core.llm_context import (
@@ -78,7 +78,7 @@ from core.tool_dag import (
 )
 
 # 社区版安全只读并发白名单：仅允许无副作用只读/探测工具在单轮 DAG 中并发，所有写/执行/浏览器/审批工具强制串行。
-_COMMUNITY_READONLY_CONCURRENT_TOOLS: frozenset[str] = DEFAULT_READONLY_CONCURRENT_TOOLS | frozenset({"analyze_har"})
+_COMMUNITY_READONLY_CONCURRENT_TOOLS: frozenset[str] = DEFAULT_READONLY_CONCURRENT_TOOLS | frozenset({"analyze_har", "pre_research"})
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SITES_DIR = ROOT_DIR / "sites"
@@ -195,13 +195,13 @@ AGENT_SYSTEM_PROMPT = """你是 RegisterHub 开源社区版（单线程安全模
 - 成功账号由 `StandardRunner` 自动写入 `results/accounts.txt`（4 列 `email----password----username----api_key`）并同步记录按站归属 `results/accounts_meta.json`，失败日志写入 `results/failed.txt`。
 
 核心工程红线与执行链路：
-1. **计划先行**：开工第一步先调用 `update_plan` 列出 3-5 个清晰步骤，并随进展及时更新状态（pending / in_progress / done / failed）。
+1. **计划与预研先行**：开工第一步先调用 `update_plan` 列出 3-5 个清晰步骤，写新站适配器前先调用 `pre_research` 检索文档/技能、既有站点与 `core/*` 可复用组件，避免重复造轮子；随进展及时更新状态（pending / in_progress / done / failed）。
 2. **三级选型铁律（协议优先 ➔ 无头优先 ➔ 混合取票）**：
    - 先用 `probe_url` / `analyze_har` / `run_scratch_python` 锁定目标站真实后端 API；能用纯 HTTP 协议完成的步骤绝不盲目写全浏览器填表。
    - 面对受控 SPA 表单再用无头浏览器；遇 Turnstile / reCAPTCHA 时浏览器仅作取票器，拿票后提交、收信、提 Key 切回纯协议。
 3. **闭环准入与假成功零容忍**：
    - 严禁虚构成功或向 `account_data["api_key"]` 塞入 `"Active"`、`"OK"`、`"placeholder"` 等假占位符；发信不等于放行（必须验证真实进入工作区而非 Waitlist/激活码拦截）；短命一次性 Ticket 不等于持久凭据。
-   - 对已有适配器做小改动优先用 `patch_adapter` 精准修补而非整文件重写。
+   - 对已有适配器做小改动优先用 `patch_adapter` 精准修补而非整文件重写；若 `write_adapter` / `patch_adapter` 返回 `reuse_hints` 复用提示，优先改用框架内置模块（如 `core.locks`、`core.pilot`、`core.solver`、`core.identity`、`core.ticket`、`core.resource_vault`）消除重复实现。
 4. **双池与诊断工具协同**：排查网络/依赖与双池余量调 `check_infra`；管理本地邮箱/代理池、查收件箱提码调 `manage_builtin_mail` / `manage_builtin_proxies`；短时协议验证调 `run_scratch_python`。
 5. **实跑闭环与失败四象限归因**：写完或修完适配器后必须调用 `run_adapter_once` 单线程试跑 1 号并核对退出码、`accounts_delta` 与 `verify_accounts` 落盘结果；失败时立刻读 `read_failures` 精准归因，必要时调用 `view_image` 查看报错截图或上传图片（收不到码 ➔ 换 IP/邮箱域；已存在/域被拒 ➔ 换号/换域；人机盾 ➔ 查指纹/换 IP/接 CDP；提 Key 失败 ➔ 补提 Key 不废号）。
 6. **高信号中文汇报格式**：严格单线程串行执行，不输出冗长排错碎碎念。在探测结束、遇硬阻塞或试跑收口时，按清晰结构直奔结论：
@@ -230,6 +230,7 @@ _VAULT_USAGE_DIRECTIVE = (
 
 TOOL_META: Dict[str, Dict[str, str]] = {
     "update_plan": {"label": "更新执行计划", "risk": "read", "category": "planning"},
+    "pre_research": {"label": "三库预研与复用检索", "risk": "read", "category": "recon"},
     "probe_url": {"label": "探测目标页面", "risk": "read", "category": "recon"},
     "list_adapters": {"label": "列出站点适配器", "risk": "read", "category": "workspace"},
     "read_adapter": {"label": "读取适配器源码", "risk": "read", "category": "workspace"},
@@ -261,6 +262,22 @@ TOOL_META: Dict[str, Dict[str, str]] = {
 }
 
 TOOL_SCHEMAS: List[Dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "pre_research",
+            "description": "一次性只读预研社区版三大知识库：① 文档与技能库（README.md / AGENTS.md / docs/*.md / skills/*.md）；② 现有站点适配器库（仅 AST 读取 sites/*.py 模块简介与 target_url 主机名，绝不碰凭据、台账或仓外目录）；③ 本地核心组件与开源评估库（扫描 core/*.py 公开导出与本地依赖清单，默认 include_github=false 严格离线零外网）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "预研关键词、技术栈、风控形态或复用需求"},
+                    "target_url": {"type": "string", "description": "可选：目标站点 URL（仅本地提取主机名匹配现有适配器，不发起外网请求）"},
+                    "include_github": {"type": "boolean", "description": "是否在本地依赖未覆盖时发起受控只读 GitHub 开源组件初筛（默认 false，严格离线）"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -1281,6 +1298,21 @@ def _inspect_adapter_ast(py_file: Path) -> Tuple[List[str], str, int]:
     return classes, target_url, lines
 
 
+def tool_pre_research(
+    query: str = "",
+    *,
+    target_url: str = "",
+    include_github: bool = False,
+) -> Dict[str, Any]:
+    """Tool: Offline-first 3-library pre-research advisor (docs/skills, existing adapters, core components)."""
+    return pre_research.run_pre_research(
+        query=str(query or ""),
+        target_url=str(target_url or ""),
+        root_dir=ROOT_DIR,
+        include_github=bool(include_github),
+    )
+
+
 def tool_list_adapters() -> Dict[str, Any]:
     """Tool 2: Discover all adapters in sites/*.py."""
     if not SITES_DIR.exists():
@@ -1647,7 +1679,7 @@ def tool_write_adapter(name: str, code: str, *, session_id: str = "") -> Dict[st
     if keyword.iskeyword(clean) or clean in _RESERVED_ADAPTER_NAMES:
         return {"ok": False, "error": f"适配器名不能使用保留字: {clean!r}"}
 
-    _, err = _validate_adapter_source(clean, code)
+    tree, err = _validate_adapter_source(clean, code)
     if err:
         return {"ok": False, "error": err}
 
@@ -1701,6 +1733,10 @@ def tool_write_adapter(name: str, code: str, *, session_id: str = "") -> Dict[st
         "backup": backup_name,
         "lines": len(normalized_code.splitlines()),
     }
+    if isinstance(tree, ast.Module):
+        reuse_hints = knowledge_reuse.check_adapter_reuse(normalized_code, tree)
+        if reuse_hints:
+            out["reuse_hints"] = reuse_hints
     if checkpoint_id:
         out["checkpoint_id"] = checkpoint_id
     return out
@@ -1762,7 +1798,7 @@ def tool_patch_adapter(
             }
         updated = updated.replace(o, n, 1)
 
-    _, err = _validate_adapter_source(clean, updated)
+    tree, err = _validate_adapter_source(clean, updated)
     if err:
         return {"ok": False, "error": err}
 
@@ -1815,6 +1851,10 @@ def tool_patch_adapter(
         "backup": bak_path.name,
         "diff": diff_preview,
     }
+    if isinstance(tree, ast.Module):
+        reuse_hints = knowledge_reuse.check_adapter_reuse(normalized, tree)
+        if reuse_hints:
+            out["reuse_hints"] = reuse_hints
     if checkpoint_id:
         out["checkpoint_id"] = checkpoint_id
     return out
@@ -4816,6 +4856,19 @@ def _execute_tool_call(
         allow_del = bool(getattr(_TOOL_EXEC_CTX, "allow_delete", False))
         _ok, _payload = _dev_tools.dispatch(name, args, allow_delete=allow_del)
         return {"ok": bool(_ok), "tool": name, "result": _payload} if _ok else {"ok": False, "tool": name, "error": _payload}
+    if name == "pre_research":
+        raw_gh = args.get("include_github", False)
+        if isinstance(raw_gh, bool):
+            inc_gh = raw_gh
+        elif isinstance(raw_gh, (int, float)):
+            inc_gh = bool(raw_gh)
+        else:
+            inc_gh = str(raw_gh or "").strip().lower() in ("1", "true", "yes", "on")
+        return tool_pre_research(
+            str(args.get("query") or ""),
+            target_url=str(args.get("target_url") or args.get("url") or ""),
+            include_github=inc_gh,
+        )
     if name == "probe_url":
         return tool_probe_url(
             str(args.get("url") or ""),

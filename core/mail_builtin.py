@@ -11,7 +11,6 @@
 
 from __future__ import annotations
 
-import base64
 import concurrent.futures
 import email as _stdlib_email
 import email.header as _stdlib_email_header
@@ -1360,7 +1359,7 @@ def parse_import_text(
 
         elif fmt == "imap_email_pass_host":
             if len(cols) < 3:
-                errors.append({"line": line_no, "error": f"列数不足（需要 3 列：邮箱、密码、IMAP服务器）"})
+                errors.append({"line": line_no, "error": "列数不足（需要 3 列：邮箱、密码、IMAP服务器）"})
                 continue
             email_addr, password, host_spec = cols[0].lower(), cols[1], cols[2]
             if not _EMAIL_RE.fullmatch(email_addr):
