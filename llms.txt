@@ -1,8 +1,8 @@
 # RegisterHub
 
-> Universal auto-registration template: a Python + Playwright scaffolding for AI agents and developers to automate account registration on websites, with anti-bot stealth, captcha handling, proxy and fingerprint-browser integration.
+> Universal registration template — Register Everything: a Python + Playwright scaffolding for AI agents and developers to build authorized account lifecycle workflows, with browser, proxy, mail, and fingerprint-browser integration.
 
-> 万能注册机模板：Python + Playwright 脚手架，供 AI agent 和开发者自动化注册网站账号，带反检测、验证码处理、代理与指纹浏览器集成。
+> 万能注册机模板 — 注册一切：Python + Playwright 脚手架，供 AI agent 和开发者构建授权环境下的账号生命周期工作流，集成浏览器、代理、邮箱与指纹浏览器能力。
 
 ## What it is / 是什么
 - Open-source registration automation framework (1,000+ GitHub stars), not a single-site script: add a site plugin, reuse the engine.

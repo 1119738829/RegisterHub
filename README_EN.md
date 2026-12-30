@@ -1,8 +1,8 @@
 <h1 align="center">RegisterHub</h1>
 
 <p align="center">
-  <b>Zero-Dependency Studio Workbench · Autonomous Streaming AI Agent · Universal Account Automation Framework</b><br>
-  <i>Built with pure Python stdlib HTTP/SSE, Playwright/Patchright runtime parity, encrypted built-in Mail, Proxy & ResourceVault pools, and an autonomous 29-tool multimodal AI Agent.</i>
+  <b>Universal Registration Template · Register Everything</b><br>
+  <i>From site discovery and workflow adapters to evidence-backed artifact readback, turn one-off scripts into reusable account lifecycle workflows.</i>
 </p>
 
 <p align="center">
@@ -30,6 +30,11 @@
   <a href="https://waw666waw666.github.io/registerhub-demo/">
     <img src="docs/screenshots/01-dashboard.png" alt="RegisterHub Studio Dashboard Overview" width="100%">
   </a>
+</p>
+
+<p align="center">
+  <b>Discover → Select → Adapt → Verify</b><br>
+  One workbench for protocol, form, mail, browser, and evidence-backed delivery workflows.
 </p>
 
 ---
@@ -74,22 +79,15 @@
 
 ## Why RegisterHub?
 
-Most automation scripts stop at fragile headless snippets tied to a single website or demand heavy Docker/cloud stacks. **RegisterHub Community Edition** ships a complete, deterministic engineering workbench powered by **zero external server dependencies (no Docker, no Node.js, pure Python stdlib)**:
+RegisterHub is not a single-site script. It is a reusable engineering base for account lifecycle workflows:
 
-- **Zero-Dependency Desktop-Grade Studio Workbench (Full Auto ZH/EN i18n)**: Run `python main.py --web --open` (or double-click `run_web.bat` / `./run_web.sh`) to auto-launch the full Studio UI (`http://127.0.0.1:18886`) once `/health` returns 200, featuring **automatic browser-language detection + 1-click topbar `中/EN` hot-switching**, 1-click Light/Dark mode, multi-palette themes, 6-color frosted glass window calibration, live SSE logs, and blackbox failure snapshots.
-- **Standalone Single-Viewport Token Usage Dashboard (`/usage`) & Permanent Hourly Ledger**:
-  - Top-level sidebar entry locked to zero outer scroll on desktop, supporting `24h / 7d / 30d / All`, `Daily / Hourly`, `Tokens / Est. Cost / Calls`, and cross-filtering by provider/model;
-  - Stacked bar trends (cache read / uncached input / cache write / output), cache savings breakdown, **12-week GitHub-style activity heatmap**, model/provider/session leaderboards, 1-click jump to filtered call logs, and CSV / JSON export;
-  - Backed by an atomic cross-process permanent hourly ledger (`results/llm_usage_hourly.json`) with incremental JSONL cursor backfill, plus a live 7-day LLM Token KPI card on the Dashboard.
-- **Autonomous 4-Protocol Streaming AI Agent**:
-  - Real SSE streaming & **end-to-end multimodal vision** across **OpenAI Chat / OpenAI Responses / Anthropic Messages / Google Gemini Native REST** (`x-goog-api-key` header-only auth, `thoughtSignature` round-trip, `/v1beta/models` discovery, paste/drag/upload & pure-image send in both main chat and `/btw`, plus automatic plain-text fallback on vision-unsupported 400/415/422), with append-only **Prompt Cache prefix stability**, **vendor-adaptive thinking effort controls & 1-click capability probing** (GPT-5 / Claude / Gemini / DeepSeek / Qwen / GLM), live `Cache Hit % / TTFT / tok/s` telemetry, and automatic 85% context compaction;
-  - Equipped with **29 engineering tools** and a **read-only Tool DAG concurrent executor** (`max_workers=4` for safe read-only tools while strictly serializing write/exec/approval calls with exact original index-order backfill), including `view_image`, `probe_url` (with optional `export_har=True` via the standard **HAR 1.2 recorder** writing `captures/<id>/network.har` directly into `analyze_har`), `detect_captcha_widget`, `grab_captcha_ticket`, AST-validated `write_adapter` / `patch_adapter`, `run_adapter_once`, `read_failures`, built-in mail/proxy pool control, **encrypted ResourceVault multi-key rotation & compare-first auto-ingest (`vault_list` / `vault_pick_link` / `vault_get_item` / `vault_call_service` / `vault_ingest`, see [docs/RESOURCE_VAULT.md](docs/RESOURCE_VAULT.md))**, `verify_accounts`, and guarded dev tools with controlled Desktop read/write and a dual-layer `-I -S` runtime `DELETE GUARD`, **6 editable Markdown skills** (`skills/*.md`), step-level code checkpoints with 1-click rollback, **redacted Handoff share & import**, per-channel credential export, persistent guard approvals, `/goal` autonomous loops, and non-blocking streaming `/btw` side questions;
-  - Strictly enforces **`AGENTS.md` Protocol-First Escalation (Pure Protocol ➔ Headless ➔ Hybrid Captcha Bridge)** and concise structured reporting.
-- **Built-in Encrypted Mail Pool & Proxy Pool (Zero Docker)**:
-  - **Built-in Mail Pool**: Local SQLite WAL + Windows DPAPI encryption supporting bulk mixed import of **Outlook OAuth2 (Graph API / IMAP-XOAUTH2)**, **iCloud verification links**, and standard IMAP, paired with an **industrial-grade self-contained OTP extractor** (confidence scoring + street/zip/footer noise rejection) and live inbox inspection;
-  - **Built-in Proxy Pool**: Supports bulk static HTTP/HTTPS/SOCKS5 proxies, residential Sticky Session gateways (ProxyLane / Smartproxy / IPRoyal / Oxylabs), and short-lived API extract feeds with full-pool probing, target-site 403/CF verification, and **S/A/B/C/D IP purity scoring**.
-- **Runtime Environment Parity + Offline CV + CDP Bridge**: Native Chrome (`channel="chrome"`) with optional zero-`Runtime.enable` **`patchright`** auto-acceleration; offline dual-pass Canny OpenCV slider solver with cubic Bezier human kinetics; seamless CDP attach to AdsPower, BitBrowser, or local Chrome.
-- **Native AI IDE Contracts**: Ships with [AGENTS.md](AGENTS.md), [CLAUDE.md](CLAUDE.md), and [SETUP_FOR_AI.md](SETUP_FOR_AI.md) so Cursor, Claude Code, Windsurf, and Gemini CLI can auto-bootstrap environments and assemble verified adapters in one prompt.
+- **Studio workbench**: local startup, bilingual UI, themes, task logs, and failure evidence in one entry point.
+- **AI Agent**: site discovery, route selection, protocol/form/mail workflows, adapter trials, and explicit approval boundaries.
+- **Protocol-first execution**: use HTTP where possible, then add Chrome, Patchright, or CDP when a page is genuinely required.
+- **Built-in pools**: mail, proxy, resource, and token-usage workflows have dedicated controls and local data boundaries.
+- **Evidence-backed delivery**: artifacts, server readback, failure evidence, and metrics are recorded separately.
+
+See the [frontend rebuild guide](docs/FRONTEND_SOURCE.md), [ResourceVault guide](docs/RESOURCE_VAULT.md), and [Advanced Configuration & CLI Reference](#advanced-configuration--cli-reference) for the full scope.
 
 ---
 
