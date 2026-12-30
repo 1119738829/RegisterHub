@@ -1,0 +1,35 @@
+# RegisterHub
+
+> Universal registration template — Register Everything: a Python + Playwright scaffolding for AI agents and developers to build authorized account lifecycle workflows, with browser, proxy, mail, and fingerprint-browser integration.
+
+> 万能注册机模板 — 注册一切：Python + Playwright 脚手架，供 AI agent 和开发者构建授权环境下的账号生命周期工作流，集成浏览器、代理、邮箱与指纹浏览器能力。
+
+## What it is / 是什么
+- Open-source registration automation framework (1,000+ GitHub stars), not a single-site script: add a site plugin, reuse the engine.
+- 开源注册自动化框架（1000+ 星），不是单站脚本：加一个站点插件，复用引擎批量注册。
+
+## Features / 功能
+- Playwright browser automation with stealth / anti-bot measures
+- Captcha solving integration (local solvers first, paid services optional)
+- Proxy pool and fingerprint browser (AdsPower / BitBrowser / MoreLogin) integration
+- Email pool, SMS verification hooks, account ledger
+- Web studio UI and CLI; AI-agent friendly setup guide
+
+## Docs / 文档
+- [README (中文)](https://github.com/waw666waw666/RegisterHub/blob/main/README.md)
+- [README (English)](https://github.com/waw666waw666/RegisterHub/blob/main/README_EN.md)
+- [SETUP_FOR_AI.md](https://github.com/waw666waw666/RegisterHub/blob/main/SETUP_FOR_AI.md): step-by-step setup written for AI agents
+- [Demo site](https://waw666waw666.github.io/registerhub-demo/)
+
+## Who it is for / 适合谁
+- Developers who need bulk account registration automation
+- AI agent builders who need a registration tool layer
+- 需要批量注册账号的开发者、给 AI agent 加注册能力的团队
+
+## Install / 安装
+```bash
+git clone https://github.com/waw666waw666/RegisterHub.git
+cd RegisterHub
+pip install -r requirements.txt
+python main.py
+```
