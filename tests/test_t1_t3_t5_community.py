@@ -19,7 +19,7 @@ Covers:
      `BaseSiteAdapter` and `ProtocolAdapter` skeletons (plus `web.server._parse_har_community`)
    - `tool_probe_url(..., export_har=True)` -> `captures/<id>/network.har` -> `tool_analyze_har`
    - Strict path-traversal / symlink / cross-session rejection
-   - Tool schema count invariant (`len(TOOL_SCHEMAS) == 30`)
+   - Tool schema count invariant (`len(TOOL_SCHEMAS) == 31`)
 """
 
 from __future__ import annotations
@@ -160,6 +160,7 @@ def test_pure_stdlib_ast_gate_and_zero_private_markers() -> None:
         "core/har_recorder.py",
         "core/tool_dag.py",
         "core/resource_vault.py",
+        "core/github_research.py",
         "core/llm_context.py",
         "core/llm_client.py",
         "core/llm_profiles.py",
@@ -195,8 +196,8 @@ def test_pure_stdlib_ast_gate_and_zero_private_markers() -> None:
         for needle in forbidden:
             assert needle not in text, f"Forbidden private marker {needle!r} leaked into {rel}"
 
-    # Tool count invariant: Community Edition keeps strictly 30 tools (incl. pre_research & 5 resource vault tools)
-    assert len(ai_agent.TOOL_SCHEMAS) == 30
+    # Tool count invariant: Community Edition keeps strictly 31 tools (incl. search_github_repos, pre_research & 5 resource vault tools)
+    assert len(ai_agent.TOOL_SCHEMAS) == 31
 
 
 # =========================================================================
@@ -789,21 +790,27 @@ def test_agent_tool_dag_serializes_write_and_approval_and_falls_back_on_cycle(
         "enabled": True,
     })
 
-    overlap = {"cur": 0, "max_during_write": 0}
+    overlap = {"cur": 0, "excl_cur": 0, "max_during_approval": 0, "max_excl": 0}
     exec_order: List[str] = []
     lock = threading.Lock()
 
     def _fake_exec(name: str, args: Dict[str, Any], session: ai_agent.AgentSession, *, stop_ev=None):
+        is_excl = name in ("write_adapter", "run_adapter_once")
         with lock:
             overlap["cur"] += 1
-            if name in ("write_adapter", "run_adapter_once"):
-                overlap["max_during_write"] = max(overlap["max_during_write"], overlap["cur"])
+            if is_excl:
+                overlap["excl_cur"] += 1
+                overlap["max_excl"] = max(overlap["max_excl"], overlap["excl_cur"])
+            if name == "write_adapter":
+                overlap["max_during_approval"] = max(overlap["max_during_approval"], overlap["cur"])
             exec_order.append(f"{name}:{args.get('name') or args.get('adapter') or ''}")
         try:
             time.sleep(0.06)
             return {"ok": True, "tool": name}
         finally:
             with lock:
+                if is_excl:
+                    overlap["excl_cur"] -= 1
                 overlap["cur"] -= 1
 
     monkeypatch.setattr(ai_agent, "_execute_tool_call_guarded", _fake_exec)
@@ -874,8 +881,10 @@ def test_agent_tool_dag_serializes_write_and_approval_and_falls_back_on_cycle(
     th.join(timeout=2.0)
 
     assert done_sess.status == "done"
-    assert overlap["max_during_write"] == 1, "Write/exec/approval tools must never overlap with any other tool"
-    assert exec_order[:4] == ["read_adapter:a", "write_adapter:a", "run_adapter_once:a", "read_adapter:b"]
+    assert overlap["max_during_approval"] == 1, "Approval tools must never overlap with any other tool"
+    assert overlap["max_excl"] == 1, "Exclusive write/exec tools must never overlap with each other"
+    assert exec_order[:2] == ["read_adapter:a", "write_adapter:a"]
+    assert set(exec_order[2:4]) == {"run_adapter_once:a", "read_adapter:b"}
     # Cyclic fallback executed both cyc_1 and cyc_2 serially in original order
     tool_ids = [m["tool_call_id"] for m in done_sess.messages if m.get("role") == "tool"]
     assert tool_ids == ["c1", "c2", "c3", "c4", "cyc_1", "cyc_2"]

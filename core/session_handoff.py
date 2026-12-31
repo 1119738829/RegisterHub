@@ -407,6 +407,8 @@ def is_auto_managed_title(title: str, title_source: str = "") -> bool:
         tail = t.rsplit(" · ", 1)[-1].strip()
         if tail in _AUTO_STAGE_SUFFIXES or tail.startswith("卡在"):
             return True
+    if "-借助" in t:
+        return True
     return False
 
 
@@ -648,8 +650,92 @@ def _safe_added_count(val: Any) -> int:
         return 0
 
 
+_INTENT_FILLER_RE = re.compile(
+    r"^(?:请|帮我|给我|麻烦|试着|测试一下|帮我看下|看下|看看|跑一下|跑下|注册一下|注册下|对接一下|对接|搞一下|弄一下|这家|这个|那个|新写一个|写一个)\s*"
+)
+_GENERIC_INTENT_WORDS = frozenset({
+    "注册", "登录", "跑", "测试", "对接", "试试", "看看", "帮忙", "帮我", "代理", "网站", "站点",
+    "register", "signup", "sign up", "login", "test", "run",
+})
+
+
+def _extract_user_intent_label(
+    messages: List[Dict[str, Any]],
+    *,
+    has_borrowed: bool = False,
+) -> str:
+    """从首条用户消息或近期上下文提炼 4~12 字精简意图标签（去 URL/口水词）。"""
+    first_clean = ""
+    for m in messages:
+        if not isinstance(m, dict) or m.get("role") != "user":
+            continue
+        raw = str(m.get("content") or "").strip()
+        if not raw or raw.startswith(_COMPACTION_OPEN_TAGS) or raw.startswith("[用户运行中实时纠偏]"):
+            continue
+        lines = [
+            ln.strip()
+            for ln in raw.splitlines()
+            if ln.strip() and not ln.strip().startswith(("[已上传附件:", "[Uploaded attachment:", "---", "registerhub_handoff:"))
+        ]
+        if not lines:
+            continue
+        first = lines[0]
+        first = re.sub(r"^/(?:goal|probe|fix|audit|run|scaffold)\s+", "", first, flags=re.I)
+        first = re.sub(r"^(?:目标站点|站点|网址)[:：]\s*", "", first)
+        first = _URL_RE.sub(" ", first)
+        # 去掉优惠码等长参数后缀，保留核心说明短语
+        first = re.sub(r"[,，。；;!\s]+(?:优惠码|邀请码|code)\s*[:=：]?\s*[A-Za-z0-9_-]+", "", first, flags=re.I)
+        first = first.strip(" ，。！？：:;-—/\\")
+        # 迭代剥离口水前缀
+        for _ in range(3):
+            nxt = _INTENT_FILLER_RE.sub("", first).strip(" ，。！？：:;-—/\\")
+            if nxt == first:
+                break
+            first = nxt
+        if first:
+            first_clean = first
+            break
+
+    # 若发生跨站借用算法，优先识别高频明确技术动作（如滑块/点选/Turnstile/PoW）
+    if has_borrowed:
+        recent_blob = " ".join(
+            str(m.get("content") or "")[:400]
+            for m in messages[-8:]
+            if isinstance(m, dict) and m.get("role") in ("user", "assistant")
+        ).lower()
+        if any(k in recent_blob for k in ("滑块", "slider", "ncc", "缺口", "拼图", "aliyun")):
+            return "滑块算法调试"
+        if any(k in recent_blob for k in ("点选", "tcaptcha", "tencent")):
+            return "点选验证码调试"
+        if any(k in recent_blob for k in ("turnstile", "cf_challenge", "cloudflare")):
+            return "Turnstile过盾"
+        if any(k in recent_blob for k in ("pow", "工作量证明", "sentinel")):
+            return "PoW算参调试"
+
+    if not first_clean:
+        return ""
+    # 逗号拆段取前两段最有辨识力的词组
+    segs = [s.strip() for s in re.split(r"[，,。；;！!？?]+", first_clean) if s.strip()]
+    picked = ""
+    for seg in segs:
+        if seg.lower() in _GENERIC_INTENT_WORDS:
+            continue
+        if not picked:
+            picked = seg
+        elif _display_width(picked) + _display_width(seg) <= 14:
+            picked = f"{picked}{seg}"
+            break
+    if not picked or picked.lower() in _GENERIC_INTENT_WORDS or _display_width(picked) < 3:
+        return ""
+    return _truncate_display_width(picked, 14)
+
+
+def _norm_site_key(raw: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(raw or "").lower())
+
+
 def analyze_session_progress(session_dict: Dict[str, Any]) -> Dict[str, Any]:
-    """跨三仓统一提取会话目标站、关联适配器、阶段状态、新增凭据数与关键结论。"""
+    """跨三仓统一提取会话目标站、借用参考站、关联适配器、阶段状态、新增凭据数与关键结论。"""
     messages = session_dict.get("messages") if isinstance(session_dict.get("messages"), list) else []
     status = str(session_dict.get("status") or "idle").strip().lower()
     last_error = str(session_dict.get("error") or session_dict.get("last_error") or "").strip()
@@ -658,12 +744,34 @@ def analyze_session_progress(session_dict: Dict[str, Any]) -> Dict[str, Any]:
 
     tool_evs = _extract_tool_events(messages)
 
-    # 1. 提取目标 URL（支持多站切换取最新匹配）、站点/适配器 slug、触及文件、运行结果
-    site_slug = ""
+    # 先提取用户显式给出的目标 URL（首句 URL 是本会话原生主锚点，绝不被只读参考覆盖）
+    user_urls: List[str] = []
+    for m in messages:
+        if not isinstance(m, dict) or m.get("role") != "user":
+            continue
+        txt = str(m.get("content") or "")
+        for hit in _URL_RE.finditer(txt):
+            cand_u = hit.group(0).rstrip(".,;:!?`'\"")
+            if not _is_loopback_url(cand_u):
+                user_urls.append(cand_u)
+
+    # 1. 提取目标 URL、实际写入/运行站点（written_slug）与只读参考站点（referenced_sites）
+    written_slug = ""
+    referenced_sites: List[str] = []
     touched_files: List[str] = []
+    probe_urls: List[str] = []
     candidate_urls: List[str] = []
     if init_target_url and not _is_loopback_url(init_target_url):
         candidate_urls.append(init_target_url)
+
+    _ACTION_SITE_TOOLS = frozenset({
+        "write_adapter", "patch_adapter", "run_adapter", "run_adapter_once",
+        "scaffold_site", "scaffold_project", "verify_key", "verify_artifacts", "verify_accounts",
+        "write_project_file", "patch_project_file", "run_project",
+    })
+    _READ_REF_SITE_TOOLS = frozenset({
+        "read_adapter", "inspect_project", "read_project_file",
+    })
 
     has_probed = False
     has_written_adapter = False
@@ -685,17 +793,21 @@ def analyze_session_progress(session_dict: Dict[str, Any]) -> Dict[str, Any]:
             u = str(args.get(k) or "").strip()
             if u.startswith(("http://", "https://")) and not _is_loopback_url(u):
                 candidate_urls.append(u)
+                probe_urls.append(u)
 
-        prev_slug = site_slug
-        for k in ("adapter", "site", "site_name", "project", "name"):
-            if tn in (
-                "write_adapter", "patch_adapter", "read_adapter", "run_adapter", "run_adapter_once",
-                "scaffold_site", "scaffold_project", "verify_key", "verify_artifacts", "verify_accounts",
-                "inspect_project", "read_project_file", "write_project_file", "patch_project_file", "run_project",
-            ):
+        prev_slug = written_slug
+        if tn in _ACTION_SITE_TOOLS:
+            for k in ("adapter", "site", "site_name", "project", "name"):
                 cand = _clean_site_slug(str(args.get(k) or ""))
                 if cand:
-                    site_slug = cand
+                    written_slug = cand
+                    break
+        elif tn in _READ_REF_SITE_TOOLS:
+            for k in ("adapter", "site", "site_name", "project", "name"):
+                cand = _clean_site_slug(str(args.get(k) or ""))
+                if cand:
+                    if not any(_norm_site_key(x) == _norm_site_key(cand) for x in referenced_sites):
+                        referenced_sites.append(cand)
                     break
 
         for k in ("file", "path", "written_path", "adapter_file"):
@@ -706,19 +818,20 @@ def analyze_session_progress(session_dict: Dict[str, Any]) -> Dict[str, Any]:
                 touched_files.append(fp)
                 if len(touched_files) > 12:
                     touched_files = touched_files[-12:]
-                if not site_slug and _is_adapter_file_path(fp):
+                if tn in _ACTION_SITE_TOOLS and not written_slug and _is_adapter_file_path(fp):
                     cand = _clean_site_slug(fp)
                     if cand:
-                        site_slug = cand
+                        written_slug = cand
 
-        # 切换到新站点时重置前一站的通过锁存与报错
-        if prev_slug and site_slug and site_slug.lower() != prev_slug.lower():
+        # 切换到新写入站点时重置前一站的通过锁存与报错
+        if prev_slug and written_slug and written_slug.lower() != prev_slug.lower():
             passed = False
             edited_since_pass = False
             last_run_ok = None
             last_run_err = ""
             new_accounts_count = 0
 
+        cur_label_for_step = written_slug or (referenced_sites[-1] if referenced_sites else "")
         if tn in (
             "probe_url", "probe_site", "inspect_form", "inspect_site",
             "capture_network", "deep_capture", "browser_probe", "analyze_har",
@@ -729,7 +842,7 @@ def analyze_session_progress(session_dict: Dict[str, Any]) -> Dict[str, Any]:
             has_written_adapter = True
             if passed:
                 edited_since_pass = True
-            key_steps.append(f"编写/修改 `{site_slug or args.get('adapter') or args.get('path') or tn}`")
+            key_steps.append(f"编写/修改 `{written_slug or args.get('adapter') or args.get('path') or tn}`")
         elif tn in ("run_adapter", "run_adapter_once", "run_project"):
             has_run_adapter = True
             added = 0
@@ -743,7 +856,7 @@ def analyze_session_progress(session_dict: Dict[str, Any]) -> Dict[str, Any]:
                 edited_since_pass = False
                 last_run_ok = True
                 last_run_err = ""
-                key_steps.append(f"试跑 `{site_slug or tn}` 成功（+{added} 账号）")
+                key_steps.append(f"试跑 `{cur_label_for_step or tn}` 成功（+{added} 账号）")
             else:
                 rc = res_obj.get("returncode") if "returncode" in res_obj else res_obj.get("exit_code")
                 if ev["ok"] is True and rc == 0 and ("成功" in res_text or "saved" in res_text.lower()):
@@ -756,7 +869,7 @@ def analyze_session_progress(session_dict: Dict[str, Any]) -> Dict[str, Any]:
                         ev["error"]
                         or str(res_obj.get("stderr") or res_obj.get("log_tail") or res_obj.get("output_tail") or res_text)[:400]
                     )
-                key_steps.append(f"试跑 `{site_slug or tn}` {'通过' if last_run_ok else '失败'}")
+                key_steps.append(f"试跑 `{cur_label_for_step or tn}` {'通过' if last_run_ok else '失败'}")
         elif tn in ("verify_key", "verify_artifacts", "verify_accounts"):
             valid_cnt = _safe_added_count(res_obj.get("valid_count") or res_obj.get("valid_credentials"))
             if res_obj.get("valid") is True or valid_cnt > 0 or (res_obj.get("ok") is True and tn == "verify_key"):
@@ -764,30 +877,62 @@ def analyze_session_progress(session_dict: Dict[str, Any]) -> Dict[str, Any]:
                 edited_since_pass = False
                 key_steps.append("在线验活凭据通过")
 
-    # 从用户消息补抽 URL（跳过本机回环地址）
-    user_urls: List[str] = []
-    for m in messages:
-        if not isinstance(m, dict) or m.get("role") != "user":
-            continue
-        txt = str(m.get("content") or "")
-        for hit in _URL_RE.finditer(txt):
-            cand_u = hit.group(0).rstrip(".,;:!?`'\"")
-            if not _is_loopback_url(cand_u):
-                user_urls.append(cand_u)
+    # 锁定主目标 URL：优先用户显式给出的 URL，其次才看探测 URL
     all_urls = candidate_urls + user_urls
+    primary_anchor_url = (
+        user_urls[-1]
+        if user_urls
+        else (init_target_url if (init_target_url and not _is_loopback_url(init_target_url)) else (probe_urls[0] if probe_urls else ""))
+    )
+    anchor_brand = _brand_from_url(primary_anchor_url)
 
-    # 优先选与当前 site_slug 匹配的最新 URL，否则取最新非回环 URL
+    # 确定有效 site_slug：
+    # - 真正写入/运行了适配器 -> 采用 written_slug；
+    # - 没写适配器但有用户/探测目标 URL -> 保持 site_slug=""，绝不被 read_adapter 篡位；
+    # - 既无目标 URL 也未写适配器，仅有只读参考 -> 视为纯代码阅读会话，落到 referenced_sites[-1]。
+    if written_slug:
+        site_slug = written_slug
+    elif anchor_brand:
+        site_slug = ""
+    elif referenced_sites:
+        site_slug = referenced_sites[-1]
+    else:
+        site_slug = ""
+
     target_url = ""
     if all_urls:
         if site_slug:
-            norm_slug = site_slug.lower().replace("_", "").replace("-", "")
+            norm_slug = _norm_site_key(site_slug)
             for cand_u in reversed(all_urls):
-                b = _brand_from_url(cand_u).lower().replace("_", "").replace("-", "")
+                b = _norm_site_key(_brand_from_url(cand_u))
                 if b and (b in norm_slug or norm_slug in b):
                     target_url = cand_u
                     break
         if not target_url:
-            target_url = candidate_urls[-1] if candidate_urls else user_urls[-1]
+            target_url = primary_anchor_url or (candidate_urls[-1] if candidate_urls else user_urls[-1])
+
+    # 主站展示名（永不被 read_adapter 抢走；若 anchor_brand 与 written_slug 同源如 rola-ip vs rola，优先保留更完整的 anchor_brand）
+    if written_slug:
+        w_label = written_slug.replace("_", "-")
+        if anchor_brand and _norm_site_key(w_label) in _norm_site_key(anchor_brand) and len(anchor_brand) > len(w_label):
+            primary_label = anchor_brand
+        else:
+            primary_label = w_label
+    elif anchor_brand:
+        primary_label = anchor_brand
+    elif site_slug:
+        primary_label = site_slug.replace("_", "-")
+    else:
+        primary_label = _extract_user_topic_snippet(messages)
+
+    primary_norm = _norm_site_key(primary_label)
+    borrowed_sites: List[str] = [
+        ref.replace("_", "-")
+        for ref in referenced_sites
+        if _norm_site_key(ref) and _norm_site_key(ref) != primary_norm
+        and _norm_site_key(ref) not in primary_norm
+        and primary_norm not in _norm_site_key(ref)
+    ]
 
     # 检查 goal_state
     if goal_state:
@@ -862,14 +1007,14 @@ def analyze_session_progress(session_dict: Dict[str, Any]) -> Dict[str, Any]:
             dedup_steps.append(st)
     dedup_steps = dedup_steps[-14:]
 
+    intent_label = _extract_user_intent_label(messages, has_borrowed=bool(borrowed_sites))
+
     return {
         "site_slug": site_slug,
         "target_url": target_url,
-        "target_label": (
-            site_slug.replace("_", "-")
-            if site_slug
-            else (_brand_from_url(target_url) or _extract_user_topic_snippet(messages))
-        ),
+        "target_label": primary_label,
+        "borrowed_sites": borrowed_sites,
+        "intent_label": intent_label,
         "has_probed": has_probed,
         "has_written_adapter": has_written_adapter,
         "has_run_adapter": has_run_adapter,
@@ -923,14 +1068,42 @@ def compute_staged_session_title(
     if not label:
         return None
 
+    borrowed = [str(x).strip() for x in (prog.get("borrowed_sites") or []) if str(x).strip()]
+    intent = str(prog.get("intent_label") or "").strip()
+    stage = str(prog.get("stage") or "").strip()
     stage_label = str(prog.get("stage_label") or "").strip()
-    # 按东西方显示宽度截断（汉字=2，ASCII=1），保证中英文标题在侧边栏单行都不溢出
-    stage_units = _display_width(stage_label)
-    max_label_units = max(12, 28 - stage_units - 3)
-    if _display_width(label) > max_label_units:
-        label = _truncate_display_width(label, max_label_units)
+    passed = bool(prog.get("passed"))
 
-    candidate = f"{label} · {stage_label}" if stage_label else label
+    # 1. 若借用了其他站点的代码/算法：主站永钉最前，拼成 `<主站>-借助<参考站>[ 短意图]`（绝不串名）
+    if borrowed:
+        ref = borrowed[0]
+        base = f"{label}-借助{ref}"
+        if passed:
+            tail = "已跑通"
+            candidate = f"{base} · {tail}"
+        elif intent:
+            max_intent_units = max(8, 34 - _display_width(base) - 1)
+            clipped_intent = _truncate_display_width(intent, max_intent_units) if _display_width(intent) > max_intent_units else intent
+            candidate = f"{base} {clipped_intent}" if clipped_intent else base
+        elif stage == "blocked" and stage_label.startswith("卡在"):
+            candidate = f"{base} · {stage_label}"
+        else:
+            candidate = base
+    # 2. 终态（已跑通 / 明确卡点）：保留清晰终态标签
+    elif passed or (stage == "blocked" and stage_label.startswith("卡在")):
+        stage_units = _display_width(stage_label)
+        max_label_units = max(12, 28 - stage_units - 3)
+        if _display_width(label) > max_label_units:
+            label = _truncate_display_width(label, max_label_units)
+        candidate = f"{label} · {stage_label}" if stage_label else label
+    # 3. 常规进行中：主站 + 精简短意图（去掉中途跳动的 探测中/调测中/待审批 噪音；纯裸链接保持干净主站名）
+    elif intent and _norm_site_key(intent) != _norm_site_key(label):
+        max_intent_units = max(8, 30 - _display_width(label) - 1)
+        clipped_intent = _truncate_display_width(intent, max_intent_units) if _display_width(intent) > max_intent_units else intent
+        candidate = f"{label}-{clipped_intent}" if clipped_intent else label
+    else:
+        candidate = _truncate_display_width(label, 24) if _display_width(label) > 24 else label
+
     if candidate == cur:
         return None
     return candidate

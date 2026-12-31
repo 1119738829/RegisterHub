@@ -787,22 +787,22 @@ export function KeysVaultPage({
     <div className="flex h-full min-h-0 flex-1 flex-col gap-2.5 overflow-hidden">
       {/* 自适应防截断筛选与动作栏（1280×740 单行零溢出） */}
       <Card className="flex min-h-12 shrink-0 flex-wrap items-center gap-2 px-3 py-2">
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+        <div className="flex w-full min-w-0 flex-wrap items-center gap-1.5 lg:w-auto lg:flex-1">
           <SearchInput
             value={search}
             onChange={setSearch}
             placeholder={t('搜邮箱 / Key / 备注…', 'Search email / key / note...')}
             inputRef={searchInputRef}
             size="sm"
-            className="min-w-[120px] max-w-[180px] flex-1"
+            className="w-full sm:min-w-[140px] sm:flex-1 sm:max-w-[180px]"
           />
-          <SelectMenu size="sm" value={projectFilter} onChange={setProjectFilter} options={projectOpts} className="w-40 shrink-0" />
-          <SelectMenu size="sm" value={kindFilter} onChange={setKindFilter} options={kindOpts} className="w-24 shrink-0" />
+          <SelectMenu size="sm" value={projectFilter} onChange={setProjectFilter} options={projectOpts} className="w-full sm:w-40 shrink-0" />
+          <SelectMenu size="sm" value={kindFilter} onChange={setKindFilter} options={kindOpts} className="w-[calc(50%-0.25rem)] sm:w-24 shrink-0" />
           <SelectMenu
             size="sm"
             value={statusFilter}
             onChange={setStatusFilter}
-            className="w-24 shrink-0"
+            className="w-[calc(50%-0.25rem)] sm:w-24 shrink-0"
             options={[
               { value: 'all', label: t('全部状态', 'All Status') },
               { value: 'starred', label: t(`星标置顶 (${keyFavs.starred.length})`, `Starred (${keyFavs.starred.length})`) },
@@ -825,7 +825,7 @@ export function KeysVaultPage({
 
         <span className="hidden h-5 w-px shrink-0 bg-zinc-200/90 lg:block dark:bg-zinc-800" aria-hidden="true" />
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           <InstantTooltip
             label={
               showAllKeys
@@ -916,7 +916,7 @@ export function KeysVaultPage({
 
       {/* 勾选批量操作提示条（有勾选时浮现） */}
       {pickedItems.length > 0 && (
-        <div className="flex shrink-0 items-center justify-between rounded-lg border border-sky-200/80 bg-sky-50/70 px-3 py-1.5 text-xs dark:border-sky-900/50 dark:bg-sky-950/30">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-200/80 bg-sky-50/70 px-3 py-1.5 text-xs dark:border-sky-900/50 dark:bg-sky-950/30">
           <span className="font-medium text-sky-900 dark:text-sky-200">
             {isEn ? (
               <>
@@ -1036,8 +1036,150 @@ export function KeysVaultPage({
           </div>
         ) : (
           <>
-            <div className="stream-scroller min-h-0 flex-1 overflow-auto">
-              <table className="studio-table w-full table-fixed text-left text-xs">
+            {/* 移动端竖屏卡片列表（375-430px 零横向溢出） */}
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-zinc-200/80 bg-[var(--bg-surface)] px-3 py-2 text-xs dark:border-zinc-800 md:hidden">
+              <div className="inline-flex items-center gap-2">
+                <Checkbox
+                  checked={allFilteredSelected}
+                  indeterminate={someFilteredSelected}
+                  onChange={toggleAll}
+                  ariaLabel={t('全选当前筛选 Key', 'Select all filtered keys')}
+                />
+                <button
+                  type="button"
+                  onClick={() => toggleAll(!allFilteredSelected)}
+                  className="font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  {t('全选当前筛选', 'Select all')}
+                </button>
+              </div>
+              <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+                {pickedItems.length > 0
+                  ? t(`已选 ${pickedItems.length} / ${filtered.length}`, `${pickedItems.length} / ${filtered.length} selected`)
+                  : t(`共 ${filtered.length} 条`, `${filtered.length} total`)}
+              </span>
+            </div>
+            <div className="stream-scroller min-h-0 flex-1 divide-y divide-zinc-100 overflow-y-auto dark:divide-zinc-800/70 md:hidden">
+              {filtered.slice(0, visibleCount).map((it) => {
+                const shown = revealed[it.key] !== undefined ? Boolean(revealed[it.key]) : showAllKeys;
+                const isStarred = starredSet.has(it.key);
+                const note = keyFavs.notes[it.key] || '';
+                return (
+                  <div
+                    key={it.key}
+                    className={cn(
+                      'space-y-1.5 px-3 py-2.5 text-xs',
+                      isStarred && 'bg-amber-50/30 dark:bg-amber-950/15'
+                    )}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                        <Checkbox
+                          checked={Boolean(selected[it.key])}
+                          onChange={(checked) => setSelected((p) => ({ ...p, [it.key]: checked }))}
+                          ariaLabel={t(`勾选 ${it.project} Key`, `Select ${it.project} key`)}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => toggleStarKey(it.key)}
+                          aria-label={isStarred ? t('取消星标置顶', 'Unstar key') : t('星标置顶该 Key', 'Pin key to top')}
+                          className={cn('shrink-0 rounded p-0.5 cursor-pointer', isStarred ? 'text-amber-500' : 'text-zinc-400 dark:text-zinc-500')}
+                        >
+                          <Star className={cn('h-3.5 w-3.5', isStarred && 'fill-current')} />
+                        </button>
+                        <span className="truncate font-mono font-semibold text-zinc-900 dark:text-zinc-100" title={it.project}>
+                          {it.project}
+                        </span>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <Badge tone={it.kind === 'OpenAI-Compat' ? 'emerald' : it.kind === 'JWT' ? 'violet' : 'blue'}>
+                          {it.kind}
+                        </Badge>
+                        {it.status === 'valid' ? (
+                          <Badge tone="emerald" className="max-w-[124px] overflow-hidden">
+                            <CheckCircle2 className="h-3 w-3 shrink-0" />
+                            <span className="min-w-0 truncate" title={it.detail || t('存活', 'Live')}>
+                              {it.detail || t('存活', 'Live')}
+                            </span>
+                          </Badge>
+                        ) : it.status === 'invalid' ? (
+                          <Badge tone="rose" className="max-w-[124px] overflow-hidden">
+                            <XCircle className="h-3 w-3 shrink-0" />
+                            <span className="min-w-0 truncate" title={it.detail || t('失效', 'Dead')}>
+                              {it.detail || t('失效', 'Dead')}
+                            </span>
+                          </Badge>
+                        ) : it.detail ? (
+                          <Badge tone="amber" className="max-w-[124px] overflow-hidden">
+                            <span className="min-w-0 truncate" title={it.detail}>
+                              {it.detail}
+                            </span>
+                          </Badge>
+                        ) : (
+                          <Badge tone="neutral">{t('未验', 'Unchecked')}</Badge>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex min-w-0 items-center justify-between gap-2 pl-6 text-[11px] text-zinc-500 dark:text-zinc-400">
+                      <span className="min-w-0 truncate font-mono" title={it.email || ''}>{it.email || '—'}</span>
+                      {note ? (
+                        <button
+                          type="button"
+                          onClick={() => editKeyNote(it.key)}
+                          title={t(`备注：${note}（点击修改）`, `Note: ${note} (click to edit)`)}
+                          className="max-w-[120px] shrink-0 truncate rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 hover:bg-amber-500/25 dark:text-amber-300 cursor-pointer"
+                        >
+                          {note}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => editKeyNote(it.key)}
+                          title={t('添加用途备注', 'Add note')}
+                          aria-label={t('添加用途备注', 'Add note')}
+                          className="inline-flex h-6 shrink-0 items-center gap-1 rounded px-1.5 text-[10.5px] text-zinc-400 hover:bg-[var(--bg-muted)] hover:text-zinc-700 dark:text-zinc-500 dark:hover:text-zinc-200 cursor-pointer"
+                        >
+                          <Pencil className="h-3 w-3" />
+                          <span>{t('备注', 'Note')}</span>
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-center justify-between gap-1.5 pl-6">
+                      <span
+                        onClick={() => {
+                          void copyText(it.key).then((ok) => {
+                            if (ok) push(t('已复制该条 Key', 'Key copied'), 'success');
+                          });
+                        }}
+                        className="min-w-0 flex-1 truncate rounded bg-[var(--bg-mantle)] px-2 py-1 font-mono text-[11px] text-zinc-800 dark:text-zinc-200 cursor-pointer"
+                      >
+                        {shown ? it.key : it.masked_key}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setRevealed((p) => ({ ...p, [it.key]: !shown }))}
+                        aria-label={shown ? t('隐藏明文', 'Hide') : t('显示明文', 'Reveal')}
+                        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[var(--border-hairline)] text-zinc-500 cursor-pointer"
+                      >
+                        {shown ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={verifying || verifyingSingleKey !== null}
+                        onClick={() => void handleVerifyOne(it)}
+                        aria-label={t('单条快速验活', 'Verify this key')}
+                        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[var(--border-hairline)] text-zinc-600 disabled:opacity-40 dark:text-zinc-400 cursor-pointer"
+                      >
+                        <Play className={cn('h-3 w-3', verifyingSingleKey === it.key && 'animate-pulse text-emerald-500')} />
+                      </button>
+                      <CopyButton text={it.key} label={t('复制', 'Copy')} />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+            <div className="stream-scroller hidden min-h-0 flex-1 overflow-x-auto overflow-y-auto md:block">
+              <table className="studio-table w-full min-w-[780px] table-fixed text-left text-xs">
                 <colgroup>
                   <col className="w-16" />
                   <col className="w-[17%]" />

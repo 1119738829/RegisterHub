@@ -58,14 +58,17 @@ test('本机未设密码和远端未初始化不是同一状态，服务端管�
   }
 });
 
-test('验证登录回执要回读实际会话和访问状态，正确后才替换浏览器状态', async () => {
-  const { access, api, paths } = accessFixture();
-  const reply = success();
-  const verified = await access.confirmAccess(reply, '');
-  assert.ok(api.getAuthToken() === reply.token);
-  assert.equal(verified.status, enabled);
-  assert.equal(verified.meta, meta);
-  assert.deepEqual(paths.sort(), ['/api/auth/me', '/api/auth/status', '/api/console/meta']);
+test('验证登录回执要回读实际会话和访问状态，正确后才替换浏览器状态（支持多版本（含社区版））', async () => {
+  for (const edition of ['mother', 'pro', 'community']) {
+    const edMeta = { edition, features: { password_change: true } };
+    const { access, api, paths } = accessFixture({ '/api/console/meta': edMeta });
+    const reply = success();
+    const verified = await access.confirmAccess(reply, '');
+    assert.ok(api.getAuthToken() === reply.token);
+    assert.equal(verified.status, enabled);
+    assert.equal(verified.meta, edMeta);
+    assert.deepEqual(paths.sort(), ['/api/auth/me', '/api/auth/status', '/api/console/meta']);
+  }
 });
 
 test('缺凭证、失败、未启用、未认证或错误版本均不能宣称登录成功', async () => {

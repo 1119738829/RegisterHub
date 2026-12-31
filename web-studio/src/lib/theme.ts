@@ -123,6 +123,8 @@ export interface StudioPrefs {
   density: TableDensity;
   sidebarCollapsed: boolean;
   autoRefresh: boolean;
+  /** 后台会话进入待审批时，触发本地浏览器通知与轻提示音（默认关闭） */
+  desktopNotifyOnApproval: boolean;
   /** 大段粘贴自动存为附件时的文件格式：默认 Markdown（可渲染），可切回纯文本 */
   pasteSaveFormat: PasteSaveFormat;
 }
@@ -138,6 +140,7 @@ export const DEFAULT_PREFS: StudioPrefs = {
   density: 'comfortable',
   sidebarCollapsed: false,
   autoRefresh: false,
+  desktopNotifyOnApproval: false,
   pasteSaveFormat: 'md',
 };
 
@@ -161,6 +164,7 @@ export function loadPrefs(): StudioPrefs {
     return {
       ...DEFAULT_PREFS,
       ...parsed,
+      desktopNotifyOnApproval: Boolean(parsed.desktopNotifyOnApproval),
       palette: normalizePaletteId(parsed.palette),
       pasteSaveFormat: normalizePasteSaveFormat(parsed.pasteSaveFormat),
     };

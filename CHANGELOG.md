@@ -4,6 +4,40 @@
 
 ---
 
+## [v1.9.0] - 2026-12-31（AI 权限分级与 AST 删除护栏、GitHub 公开仓库在线预研、多设备远程鉴权与扫码快登、移动端响应与 PWA 体验全面升级）
+
+### 新增与改进
+- **Phase 1：AI Agent 权限分级、审批流增强与 AST/运行时双层删除护栏（`core/ai_agent.py`、`web/server.py`、`web/studio_bridge.py`）**：
+  - 新增会话级权限模式 `permission_mode`（`standard` 标准确认 / `full_access` 自主直通）及配置项 `default_permission_mode`，支持新建会话指定与运行期热切换（`PATCH /api/agent/sessions/{id}/permission-mode`）；
+  - 升级审批流：支持单条确认 `approve`、一键 `approve_all`（原子升级当前会话至 `full_access` 并放行全部挂起项）、全局 `POST /api/agent/approvals/approve-all`，以及 `reject` 附带修改意见 `note` 实时纠偏；即使在 `full_access` 下仍严格坚守 `deny > ask > allow` 优先级，且 `/btw` 支线提问永不自动放行删除类操作；
+  - 将 `run_scratch_python` 前置删除检测全面升级为 Python AST 静态解析（消除 `rd` / `ri` / `rm` / `del_flag` 等普通变量名误报，精准识别模块别名、`getattr` 反射、`winreg.Delete*` 及子进程 `python -c` 删档），并同步加固隔离运行时 `DELETE GUARD` 子进程白名单与注册表删除拦截。
+- **Phase 1：第 31 项工具 `search_github_repos`、全局总览 SSE、`/btw` 队列/附件与主站锁定命名（`core/github_research.py`、`core/pre_research.py`、`core/knowledge_reuse.py`、`core/session_handoff.py`）**：
+  - 新增纯标准库只读公开仓库检索模块 `core/github_research.py` 与第 31 项工具 `search_github_repos`，自动脱敏邮箱/密钥/本机路径/IP，支持匿名与可选 Token 鉴权、代理自适配，并在 `pre_research` 中集成可选线上检索与配置开关 `github_research_enabled`（仅开关变化时清理缓存）；
+  - 新增全局会话总览 SSE 广播通道 `GET /api/agent/sessions/events`（推送创建/更新/删除、`permission_mode`、`live_activity`、`live_tool_started_at` 与 `pending_approval_tool`）以及长耗时工具 `tool_tail` 实时尾行推送；
+  - 升级 `/btw` 支线问答：支持排队与插队（`queue` / `steer`、`GET/POST/DELETE /api/agent/sessions/{id}/side-question/queue`）、清空支线记录（`DELETE /api/agent/sessions/{id}/side-questions`）、文本/代码/HAR 附件直传与富上下文注入；
+  - 升级 `core/session_handoff.py` 主站锁定自动命名（`<主站>-借助<参考站> <短意图>`，`read_adapter` 不再篡夺会话主站名），并扩展 `core/knowledge_reuse.py` 滑块函数复用提示检测覆盖面。
+- **Phase 2：零依赖纯标准库多设备远程部署、鉴权、会话管理与 2 分钟扫码快登（`main.py`、`web/server.py`、`web/studio_bridge.py`）**：
+  - `main.py` 新增 `--host` 参数（回落 `AUTOREGISTER_HOST` / `REGISTERHUB_HOST` / `127.0.0.1`），支持局域网、Tailscale、公网反代与手机端无缝访问；
+  - 在纯标准库 `ThreadingHTTPServer` 上完整实现 PBKDF2-SHA256 本地密码鉴权（`data/web_auth.json` + 首次非回环绑定自动生成 16 位一次性初始密码横幅）、登录暴力破解退避限流、跨重启持久化多设备会话（`data/web_sessions.json`，1~30 天免登录、设备标签与 IP 掩码、单设备吊销与全端注销）、2 分钟一次性本地 SVG 二维码快登（`data/web_quick_codes.json`）及短效流媒体票据（`?ticket=`），并完整兼容 `REGISTERHUB_API_TOKEN` / `AUTOREGISTER_WEB_TOKEN` 环境变量模式；
+  - 精细化回环与远程 `Host` / `Origin` / CORS 守卫：回环绑定保持严格防 DNS 重绑定与零密码本地直连；远程绑定放行合法局域网/域名 `Host`、校验同源或 `AUTOREGISTER_ALLOWED_ORIGINS`（拒绝通配符 `*`）、支持可信反代右向左 `X-Forwarded-For`（`AUTOREGISTER_TRUST_PROXY` / `AUTOREGISTER_TRUSTED_PROXIES`），所有非公开 `/api/*` 路由强制要求认证。
+- **Phase 3：Web Studio 移动端响应体验、PWA 独立应用化与静态路由 404 守卫（`web-studio/`、`web/server.py`）**：
+  - 同步升级 `web-studio/` 前端（权限模式切换、审批纠偏弹窗、`/btw` 队列与附件、远程多设备登录/密码修改/会话吊销/本地二维码弹窗、手机端单手导航与安全区 `viewport-fit=cover` 适配）；
+  - 新增社区版专属 `manifest.webmanifest`（`RegisterHub Lite`）与 `icon-community-192.png` / `icon-community-512.png`；`web/server.py` 为 `.webmanifest` 强制返回 `application/manifest+json` + `Cache-Control: no-cache`，任何不存在或嵌套路径的 `.webmanifest` 严格返回 HTTP 404 而非回退 SPA HTML。
+
+### English Summary
+- **Phase 1 — Permission Modes, Approval Controls & AST/Runtime Delete Guard (`core/ai_agent.py`, `web/server.py`, `web/studio_bridge.py`)**:
+  - Added per-session `permission_mode` (`standard` | `full_access`) and config `default_permission_mode`, runtime toggle (`PATCH /api/agent/sessions/{id}/permission-mode`), single-click `approve_all` (atomically upgrading the session to `full_access`), batch `POST /api/agent/approvals/approve-all`, and `reject` with `note` redirect feedback; strict `deny > ask > allow` precedence holds even in `full_access`, and `/btw` side questions never auto-approve delete operations.
+  - Upgraded `run_scratch_python` delete pre-checks to Python AST inspection (eliminating false positives on benign identifiers like `rd`/`ri`/`rm`/`del_flag` while catching aliased imports, `getattr` reflection, `winreg.Delete*`, and child `python -c` invocations) alongside hardened isolated runtime `DELETE GUARD` allowlists.
+- **Phase 1 — 31st Tool `search_github_repos`, Global Overview SSE, `/btw` Queue & Primary-Site Auto-Naming (`core/github_research.py`, `core/pre_research.py`, `core/knowledge_reuse.py`, `core/session_handoff.py`)**:
+  - Added pure-stdlib read-only `core/github_research.py` and 31st tool `search_github_repos` with outbound query redaction, proxy fallback, optional token upgrade, and `pre_research` online toggle (`github_research_enabled`, clearing cache only when toggled).
+  - Added global session overview SSE fan-out (`GET /api/agent/sessions/events`), live `tool_tail` streaming, `/btw` queue/steer/clear & text/HAR file attachments, primary-site-locked auto-naming (`<primary>-借助<ref> <intent>`), and expanded slider reuse detection in `core/knowledge_reuse.py`.
+- **Phase 2 — Zero-Dependency Multi-Device Remote Deployment, Auth & 2-Min QR Quick Login (`main.py`, `web/server.py`, `web/studio_bridge.py`)**:
+  - Added `--host` (`AUTOREGISTER_HOST` / `REGISTERHUB_HOST` / `127.0.0.1`) and implemented PBKDF2-SHA256 local auth (`data/web_auth.json`) with one-time non-loopback bootstrap password banner, login rate-limit backoff, disk-persisted multi-device sessions (`data/web_sessions.json`, 1–30 day `remember_days`, single/all revocation), 2-min single-use local SVG QR quick login (`data/web_quick_codes.json`), short-lived `?ticket=` stream tickets, reverse-proxy XFF handling, and strict loopback vs remote `Host`/`Origin`/CORS guards while preserving `REGISTERHUB_API_TOKEN` compatibility.
+- **Phase 3 — Mobile Responsive UX, Community PWA & Static 404 Guard (`web-studio/`, `web/server.py`)**:
+  - Synced `web-studio/` frontend for Phase 1–3 workflows, added Community `manifest.webmanifest` (`RegisterHub Lite`) and `icon-community-192.png` / `icon-community-512.png`, mapped `.webmanifest` to `application/manifest+json` (`Cache-Control: no-cache`), and ensured missing/nested `.webmanifest` requests return HTTP 404 instead of SPA fallback HTML.
+
+---
+
 ## [v1.8.0] - 2026-12-30（三库离线预研 `pre_research`、写时复用提示 `reuse_hints`、CDP 防误关加固、内置住宅网关预设与工作台体验升级）
 
 ### 新增与改进

@@ -55,9 +55,13 @@ function displayState(row: Session): keyof typeof states {
   return 'ended';
 }
 
+export type SessionIndicatorKind = 'spinner' | 'approval' | 'dot';
+
 export function sessionOutcome(row: Session, t: Translate) {
   const state = displayState(row);
   const [zh, en, tone, dotClass] = states[state];
+  const indicator: SessionIndicatorKind =
+    state === 'running' ? 'spinner' : state === 'waiting_approval' ? 'approval' : 'dot';
   const isActive = state === 'running' || state === 'waiting_approval';
   const isPassed = state === 'achieved';
   const attention = tone === 'amber' || tone === 'rose' || (state === 'stopped' && row.status === 'done');
@@ -68,7 +72,7 @@ export function sessionOutcome(row: Session, t: Translate) {
     if (!isPassed) title = title.replace(/\s*·\s*(已完成|已跑通|passed)$/i, '');
     if (isPassed || isActive) title = title.replace(/\s*·\s*(待续跑|卡在.*)$/, '');
   }
-  return { state, title, label: t(zh, en), tone, dotClass, isActive, isPassed, isPending, attention };
+  return { state, title, label: t(zh, en), tone, dotClass, indicator, isActive, isPassed, isPending, attention };
 }
 
 // 列表、详情、推送共享同一会话的事件序号；只比较同一 ID，不按客户端时间猜新旧。
@@ -93,6 +97,30 @@ export function mergeSessionListItem(
     return { ...row, goal_status: previous.goal_status };
   }
   return row;
+}
+
+// 概览 SSE 推送仅含轻量列与实况字段，合并时须保留完整列表中的富字段，同时保持 last_seq 单调不倒退。
+export function mergePartialSessionUpdate(
+  previous: AgentSessionSummary | undefined,
+  incoming: AgentSessionSummary & { next_seq?: number }
+): AgentSessionSummary {
+  const { last_seq: last, next_seq: next } = incoming;
+  const seq = typeof last === 'number' && Number.isSafeInteger(last) && last >= -1 ? last
+    : typeof next === 'number' && Number.isSafeInteger(next) && next >= 0 ? next - 1 : undefined;
+  const row = seq === last ? incoming : { ...incoming, last_seq: seq };
+  if (!previous || previous.id !== row.id) return row;
+  if (seq !== undefined && latestSession(previous, row) === previous) return previous;
+  const merged: Record<string, unknown> = { ...previous };
+  for (const [k, v] of Object.entries(row)) {
+    if (k === 'next_seq') continue;
+    if (v !== undefined) {
+      merged[k] = v;
+    }
+  }
+  if (seq !== undefined) {
+    merged.last_seq = seq;
+  }
+  return merged as unknown as AgentSessionSummary;
 }
 
 // 单停有三个版本的响应，批量停止只认回执中逐项列出的 ID。

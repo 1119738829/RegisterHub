@@ -5,6 +5,7 @@
 import { localizeRuntimeText, tr } from './i18n';
 
 const NOTIFY_STORAGE_KEY = 'rh:agent:notify_enabled';
+export const NOTIFY_PREF_EVENT = 'rh:notify-pref-changed';
 
 export function loadAgentNotifyPref(): boolean {
   try {
@@ -19,6 +20,13 @@ export function saveAgentNotifyPref(enabled: boolean): void {
     window.localStorage.setItem(NOTIFY_STORAGE_KEY, enabled ? '1' : '0');
   } catch {
     // ignore quota / privacy mode errors
+  }
+  try {
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new CustomEvent<boolean>(NOTIFY_PREF_EVENT, { detail: enabled }));
+    }
+  } catch {
+    // ignore CustomEvent errors
   }
 }
 
@@ -64,17 +72,22 @@ export async function requestDesktopNotifyPermission(): Promise<NotificationPerm
   }
 }
 
+export interface NotifyAgentEventOptions {
+  allowWhenVisible?: boolean;
+}
+
 export function notifyAgentEvent(
   title: string,
   body: string,
   kind: 'done' | 'attention' = 'done',
-  tag?: string
+  tag?: string,
+  options?: NotifyAgentEventOptions
 ): void {
   playSoftChime(kind);
   try {
     if (typeof window === 'undefined' || !('Notification' in window)) return;
     if (Notification.permission !== 'granted') return;
-    if (document.visibilityState === 'visible') return;
+    if (!options?.allowWhenVisible && document.visibilityState === 'visible') return;
     const resolvedTitle = localizeRuntimeText(title) || tr('Agent 任务提醒', 'Agent Notification');
     const resolvedBody = localizeRuntimeText(body);
     const n = new Notification(resolvedTitle, {

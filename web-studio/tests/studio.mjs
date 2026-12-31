@@ -4,3 +4,6 @@ import './chat-composer.test.mjs';
 import './chat-outcome.test.mjs';
 import './chat-stop.test.mjs';
 import './console-access.test.mjs';
+import './phase1-ui.test.mjs';
+import './phase2-auth.test.mjs';
+import './phase3-mobile-ux.test.mjs';

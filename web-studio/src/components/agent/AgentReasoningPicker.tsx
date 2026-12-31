@@ -278,10 +278,15 @@ export const AgentReasoningPicker = React.memo(function AgentReasoningPicker({
             )}
           />
         )}
-        <span className="max-w-[108px] truncate">{triggerLabel}</span>
+        <span className="hidden max-w-[108px] truncate sm:inline">{triggerLabel}</span>
+        {isOverridden && value && (
+          <span className="max-w-[44px] truncate text-[10px] sm:hidden">
+            {isEn ? REASONING_LEVEL_I18N[value].shortEn : REASONING_LEVEL_I18N[value].shortZh}
+          </span>
+        )}
         <ChevronDown
           className={cn(
-            'h-3 w-3 shrink-0 text-zinc-400 transition-transform duration-150',
+            'hidden h-3 w-3 shrink-0 text-zinc-400 transition-transform duration-150 sm:inline',
             open && 'rotate-180'
           )}
         />

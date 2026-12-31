@@ -1,0 +1,506 @@
+/**
+ * 全局 Agent 会话实时状态存储：
+ * - 优先走 /api/agent/sessions/events SSE，异常或 404 自动降级为 5s 轻量轮询；
+ * - document.hidden 时自动暂停轮询，visibilitychange 恢复可见时立刻补刷；
+ * - 同步驱动 AppShell 导航角标、document.title 动态标题、待审批通知与 AgentChatPage 侧栏。
+ */
+
+import type { AgentSessionSummary } from '../types';
+import { mergePartialSessionUpdate, mergeSessionListItem } from './agentOutcome';
+import { apiFetch, openAuthedEventSource } from './api';
+import { getViewCache, setViewCache } from './cache';
+import type { ResolvedLang } from './i18n';
+
+export interface GlobalSessionCounts {
+  runningCount: number;
+  waitingApprovalCount: number;
+  activeCount: number;
+}
+
+export interface GlobalSessionStoreSnapshot extends GlobalSessionCounts {
+  sessions: AgentSessionSummary[];
+  loaded: boolean;
+  sseConnected: boolean;
+}
+
+export type GlobalSessionEvent =
+  | { type: 'session_update'; session: AgentSessionSummary }
+  | { type: 'session_deleted'; session_id: string }
+  | { type: 'sessions_replaced'; sessions: AgentSessionSummary[] };
+
+export function computeSessionCounts(sessions: AgentSessionSummary[]): GlobalSessionCounts {
+  let runningCount = 0;
+  let waitingApprovalCount = 0;
+  for (const s of sessions) {
+    if (s.status === 'running') runningCount += 1;
+    else if (s.status === 'waiting_approval') waitingApprovalCount += 1;
+  }
+  return {
+    runningCount,
+    waitingApprovalCount,
+    activeCount: runningCount + waitingApprovalCount,
+  };
+}
+
+export function formatLiveElapsed(
+  startedAtEpochSec?: number,
+  nowEpochSec?: number,
+  fallbackElapsedS?: number
+): string {
+  let sec = -1;
+  if (typeof startedAtEpochSec === 'number' && Number.isFinite(startedAtEpochSec) && startedAtEpochSec > 0) {
+    const now = typeof nowEpochSec === 'number' && Number.isFinite(nowEpochSec) ? nowEpochSec : Date.now() / 1000;
+    sec = Math.max(0, Math.floor(now - startedAtEpochSec));
+  } else if (typeof fallbackElapsedS === 'number' && Number.isFinite(fallbackElapsedS) && fallbackElapsedS >= 0) {
+    sec = Math.floor(fallbackElapsedS);
+  }
+  if (sec < 0) return '';
+  if (sec < 60) return `${sec}s`;
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return `${mins}m${String(rem).padStart(2, '0')}s`;
+}
+
+export function buildDynamicDocumentTitle(
+  baseTitle: string,
+  counts: Pick<GlobalSessionCounts, 'runningCount' | 'waitingApprovalCount'>,
+  lang: ResolvedLang
+): string {
+  if (counts.waitingApprovalCount > 0) {
+    const prefix =
+      lang === 'en'
+        ? `[Approval ${counts.waitingApprovalCount}]`
+        : `[待审批 ${counts.waitingApprovalCount}]`;
+    return `${prefix} ${baseTitle}`;
+  }
+  if (counts.runningCount > 0) {
+    const prefix =
+      lang === 'en'
+        ? `[Running ${counts.runningCount}]`
+        : `[运行中 ${counts.runningCount}]`;
+    return `${prefix} ${baseTitle}`;
+  }
+  return baseTitle;
+}
+
+export function applyGlobalSessionUpdate(
+  prev: AgentSessionSummary[],
+  incoming: AgentSessionSummary & { next_seq?: number }
+): AgentSessionSummary[] {
+  if (!incoming || typeof incoming.id !== 'string' || !incoming.id) return prev;
+  const idx = prev.findIndex((s) => s.id === incoming.id);
+  if (idx < 0) {
+    return [mergePartialSessionUpdate(undefined, incoming), ...prev];
+  }
+  const merged = mergePartialSessionUpdate(prev[idx], incoming);
+  if (merged === prev[idx]) return prev;
+  const next = [...prev];
+  next[idx] = merged;
+  return next;
+}
+
+export function applyGlobalSessionDelete(
+  prev: AgentSessionSummary[],
+  sessionId: string
+): AgentSessionSummary[] {
+  if (!sessionId) return prev;
+  const next = prev.filter((s) => s.id !== sessionId);
+  return next.length === prev.length ? prev : next;
+}
+
+/* ---------- Runtime Singleton Store ---------- */
+
+const initialCached = getViewCache<AgentSessionSummary[]>('agent:sessions') || [];
+const initialCounts = computeSessionCounts(initialCached);
+
+let snapshot: GlobalSessionStoreSnapshot = {
+  sessions: initialCached,
+  loaded: initialCached.length > 0,
+  sseConnected: false,
+  ...initialCounts,
+};
+
+const listeners = new Set<() => void>();
+const eventListeners = new Set<(ev: GlobalSessionEvent) => void>();
+const approvalAlertListeners = new Set<(session: AgentSessionSummary) => void>();
+const lastNotifiedApprovalAt = new Map<string, number>();
+
+function emitSnapshot(next: GlobalSessionStoreSnapshot): void {
+  snapshot = next;
+  listeners.forEach((fn) => fn());
+}
+
+function updateSessionsInternal(
+  nextSessions: AgentSessionSummary[],
+  opts: {
+    loaded?: boolean;
+    sseConnected?: boolean;
+    broadcast?: GlobalSessionEvent;
+    detectApprovalTransitions?: boolean;
+  } = {}
+): void {
+  const prevById = new Map(snapshot.sessions.map((s) => [s.id, s]));
+  const counts = computeSessionCounts(nextSessions);
+  setViewCache('agent:sessions', nextSessions);
+  const nextLoaded = opts.loaded ?? snapshot.loaded;
+  const nextSseConnected = opts.sseConnected ?? snapshot.sseConnected;
+  const metaChanged =
+    snapshot.loaded !== nextLoaded ||
+    snapshot.sseConnected !== nextSseConnected ||
+    snapshot.runningCount !== counts.runningCount ||
+    snapshot.waitingApprovalCount !== counts.waitingApprovalCount;
+  if (metaChanged) {
+    emitSnapshot({
+      sessions: nextSessions,
+      loaded: nextLoaded,
+      sseConnected: nextSseConnected,
+      ...counts,
+    });
+  } else {
+    snapshot.sessions = nextSessions;
+  }
+
+  if (opts.detectApprovalTransitions && prevById.size > 0) {
+    for (const s of nextSessions) {
+      if (s.status !== 'waiting_approval') continue;
+      const prior = prevById.get(s.id);
+      if (prior && prior.status === 'waiting_approval') continue;
+      approvalAlertListeners.forEach((fn) => fn(s));
+    }
+  }
+
+  if (opts.broadcast) {
+    eventListeners.forEach((fn) => fn(opts.broadcast!));
+  }
+}
+
+export function markApprovalNotified(sessionId: string): void {
+  if (sessionId) lastNotifiedApprovalAt.set(sessionId, Date.now());
+}
+
+export function shouldNotifyApprovalNow(sessionId: string): boolean {
+  if (!sessionId) return false;
+  const now = Date.now();
+  const lastTs = lastNotifiedApprovalAt.get(sessionId) ?? 0;
+  if (now - lastTs < 5000) return false;
+  lastNotifiedApprovalAt.set(sessionId, now);
+  return true;
+}
+
+export function subscribeGlobalSessions(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export function getGlobalSessionsSnapshot(): GlobalSessionStoreSnapshot {
+  return snapshot;
+}
+
+export function onGlobalSessionEvent(listener: (ev: GlobalSessionEvent) => void): () => void {
+  eventListeners.add(listener);
+  return () => {
+    eventListeners.delete(listener);
+  };
+}
+
+export function onGlobalApprovalNeeded(listener: (session: AgentSessionSummary) => void): () => void {
+  approvalAlertListeners.add(listener);
+  return () => {
+    approvalAlertListeners.delete(listener);
+  };
+}
+
+/** 供页面本地操作（创建/删除/审批/切换权限）立即同步到全局计数，不回环广播事件。 */
+export function syncGlobalSessionsFromPage(nextSessions: AgentSessionSummary[]): void {
+  const nextCounts = computeSessionCounts(nextSessions);
+  const changed =
+    !snapshot.loaded ||
+    snapshot.runningCount !== nextCounts.runningCount ||
+    snapshot.waitingApprovalCount !== nextCounts.waitingApprovalCount;
+  if (!changed) {
+    snapshot.sessions = nextSessions;
+    return;
+  }
+  emitSnapshot({
+    sessions: nextSessions,
+    loaded: true,
+    sseConnected: snapshot.sseConnected,
+    ...nextCounts,
+  });
+}
+
+export function patchGlobalSession(
+  sessionId: string,
+  patch: Partial<AgentSessionSummary>
+): void {
+  const idx = snapshot.sessions.findIndex((s) => s.id === sessionId);
+  if (idx < 0) return;
+  const updated = { ...snapshot.sessions[idx], ...patch };
+  const next = [...snapshot.sessions];
+  next[idx] = updated;
+  updateSessionsInternal(next, { loaded: true });
+}
+
+let activeController: { stop: () => void; refresh: () => Promise<void> } | null = null;
+
+export function refreshGlobalSessions(): Promise<void> {
+  if (activeController) {
+    return activeController.refresh();
+  }
+  return apiFetch<AgentSessionSummary[] | { sessions: AgentSessionSummary[] }>(
+    '/api/agent/sessions',
+    { skipAuthRedirect: true }
+  )
+    .then((res) => {
+      const list = Array.isArray(res) ? res : res?.sessions || [];
+      const existing = new Map(snapshot.sessions.map((s) => [s.id, s]));
+      const merged = list.map((row) => mergeSessionListItem(existing.get(row.id), row));
+      updateSessionsInternal(merged, {
+        loaded: true,
+        detectApprovalTransitions: true,
+        broadcast: { type: 'sessions_replaced', sessions: merged },
+      });
+    })
+    .catch(() => {});
+}
+
+export function startGlobalSessionLive(opts: { enabled: boolean; demoMode?: boolean }): () => void {
+  if (activeController) {
+    activeController.stop();
+    activeController = null;
+  }
+  if (!opts.enabled) {
+    return () => {};
+  }
+
+  let closed = false;
+  let es: EventSource | null = null;
+  let retryTimer: number | null = null;
+  let pollTimer: number | null = null;
+  let retryAttempt = 0;
+  let everConnected = false;
+  let unconnectedFailures = 0;
+  let pollInFlight = false;
+  let connectSeq = 0;
+  let fetchSeq = 0;
+
+  const stopPoll = () => {
+    if (pollTimer !== null) {
+      window.clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  };
+
+  const fetchListOnce = async (broadcast = true, force = false) => {
+    if (closed) return;
+    if (pollInFlight && !force) return;
+    const myFetch = ++fetchSeq;
+    pollInFlight = true;
+    try {
+      const res = await apiFetch<AgentSessionSummary[] | { sessions: AgentSessionSummary[] }>(
+        '/api/agent/sessions',
+        { skipAuthRedirect: true }
+      );
+      if (closed || myFetch !== fetchSeq) return;
+      const list = Array.isArray(res) ? res : res?.sessions || [];
+      const existing = new Map(snapshot.sessions.map((s) => [s.id, s]));
+      const merged = list.map((row) => mergeSessionListItem(existing.get(row.id), row));
+      updateSessionsInternal(merged, {
+        loaded: true,
+        detectApprovalTransitions: true,
+        broadcast: broadcast ? { type: 'sessions_replaced', sessions: merged } : undefined,
+      });
+    } catch {
+      // ignore transient network errors
+    } finally {
+      if (myFetch === fetchSeq) pollInFlight = false;
+    }
+  };
+
+  const startFallbackPoll = () => {
+    if (closed || pollTimer !== null) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    pollTimer = window.setInterval(() => {
+      if (closed || (typeof document !== 'undefined' && document.hidden)) return;
+      void fetchListOnce(true);
+    }, 5000);
+  };
+
+  const handleRawFrame = (rawType: string, rawData: string) => {
+    if (closed || !rawData) return;
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(rawData) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    const evType = String(payload.type || rawType || 'message').toLowerCase();
+    if (evType === 'connected') {
+      everConnected = true;
+      unconnectedFailures = 0;
+      retryAttempt = 0;
+      stopPoll();
+      if (!snapshot.sseConnected) {
+        emitSnapshot({ ...snapshot, sseConnected: true });
+      }
+      return;
+    }
+    if ((evType === 'session_update' || evType === 'session_created') && payload.session && typeof payload.session === 'object') {
+      const incoming = payload.session as AgentSessionSummary & { next_seq?: number };
+      if (!incoming.id) return;
+      const next = applyGlobalSessionUpdate(snapshot.sessions, incoming);
+      if (next === snapshot.sessions) {
+        if (!snapshot.sseConnected) {
+          emitSnapshot({ ...snapshot, sseConnected: true });
+        }
+        return;
+      }
+      updateSessionsInternal(next, {
+        loaded: true,
+        sseConnected: true,
+        detectApprovalTransitions: true,
+        broadcast: { type: 'session_update', session: incoming },
+      });
+      return;
+    }
+    if (evType === 'session_deleted' && typeof payload.session_id === 'string' && payload.session_id) {
+      const sid = payload.session_id;
+      const next = applyGlobalSessionDelete(snapshot.sessions, sid);
+      updateSessionsInternal(next, {
+        loaded: true,
+        sseConnected: true,
+        broadcast: { type: 'session_deleted', session_id: sid },
+      });
+    }
+  };
+
+  const scheduleReconnect = () => {
+    if (closed) return;
+    if (snapshot.sseConnected) {
+      emitSnapshot({ ...snapshot, sseConnected: false });
+    }
+    startFallbackPoll();
+    if (retryTimer !== null) return;
+    // 若从未连上（如旧后端返回 404），首败后退避至 120s 静默走 5s 轮询，避免控制台反复刷红字
+    if (!everConnected) {
+      unconnectedFailures += 1;
+    }
+    const baseMs = everConnected ? 3000 : 120000;
+    const delay = everConnected
+      ? Math.min(60000, Math.round(baseMs * Math.pow(1.6, Math.min(retryAttempt, 4))))
+      : 120000;
+    retryAttempt += 1;
+    retryTimer = window.setTimeout(() => {
+      retryTimer = null;
+      if (!closed && (typeof document === 'undefined' || !document.hidden)) {
+        void connectSse();
+      }
+    }, delay);
+  };
+
+  const connectSse = async () => {
+    if (closed || opts.demoMode) {
+      startFallbackPoll();
+      return;
+    }
+    if (retryTimer !== null) {
+      window.clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    const mySeq = ++connectSeq;
+    let nextEs: EventSource;
+    try {
+      nextEs = await openAuthedEventSource('/api/agent/sessions/events');
+    } catch {
+      if (!closed && mySeq === connectSeq) {
+        scheduleReconnect();
+      }
+      return;
+    }
+    if (closed || mySeq !== connectSeq) {
+      nextEs.close();
+      return;
+    }
+    es?.close();
+    es = nextEs;
+
+    const onOpen = () => {
+      if (closed || es !== nextEs) return;
+      everConnected = true;
+      unconnectedFailures = 0;
+      retryAttempt = 0;
+      stopPoll();
+      if (!snapshot.sseConnected) {
+        emitSnapshot({ ...snapshot, sseConnected: true });
+      }
+    };
+    es.onopen = onOpen;
+    if (es.readyState === EventSource.OPEN) onOpen();
+
+    es.onmessage = (e) => {
+      if (closed || es !== nextEs) return;
+      handleRawFrame('message', e.data);
+    };
+    for (const name of ['connected', 'session_created', 'session_update', 'session_deleted', 'ping']) {
+      es.addEventListener(name, (evt) => {
+        if (closed || es !== nextEs) return;
+        const me = evt as MessageEvent;
+        handleRawFrame(name, me.data);
+      });
+    }
+    es.onerror = () => {
+      if (closed || es !== nextEs) return;
+      es?.close();
+      es = null;
+      scheduleReconnect();
+    };
+  };
+
+  const onVisibilityChange = () => {
+    if (closed) return;
+    if (document.hidden) {
+      stopPoll();
+      return;
+    }
+    // 切回可见时立刻同步一次；已连接过才立即重连 SSE，未连上过（如旧后端 404）继续静默走 5s 轮询
+    void fetchListOnce(true);
+    if (!opts.demoMode && (everConnected || unconnectedFailures === 0) && (!es || es.readyState === EventSource.CLOSED)) {
+      retryAttempt = 0;
+      void connectSse();
+    } else if (!snapshot.sseConnected) {
+      startFallbackPoll();
+    }
+  };
+
+  void fetchListOnce(false);
+  void connectSse();
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibilityChange);
+  }
+
+  const stop = () => {
+    closed = true;
+    connectSeq += 1;
+    stopPoll();
+    if (retryTimer !== null) {
+      window.clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    es?.close();
+    es = null;
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    }
+    if (snapshot.sseConnected) {
+      emitSnapshot({ ...snapshot, sseConnected: false });
+    }
+    if (activeController?.stop === stop) {
+      activeController = null;
+    }
+  };
+
+  activeController = { stop, refresh: () => fetchListOnce(true, true) };
+  return stop;
+}

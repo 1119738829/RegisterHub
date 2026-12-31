@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from core import github_components
+from core import github_components, github_research
 from core.secrets import sanitize_error_text
 
 SCHEMA_VERSION = "pre-research.community.v1"
@@ -553,6 +553,118 @@ def _assess_github_oss(
     }
 
 
+def _run_github_repo_research(
+    *,
+    query: str,
+    url_host: str,
+    github_query: str,
+    has_same_site_match: bool,
+    enabled: bool,
+    force: bool,
+    repo_search: Callable[[str], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """按目标品牌词与技术特征词检索 GitHub 公开仓库（只读、脱敏、软超时降级）。"""
+    explicit_q = github_research.sanitize_github_query(github_query)
+    if not enabled and not explicit_q:
+        return {
+            "enabled": False,
+            "network_called": False,
+            "status": "offline_disabled",
+            "queries_tried": [],
+            "repos": [],
+            "note": "未启用 GitHub 公开仓库在线检索。",
+        }
+    if not explicit_q and not force and has_same_site_match:
+        return {
+            "enabled": True,
+            "network_called": False,
+            "status": "skipped_same_site_matched",
+            "queries_tried": [],
+            "repos": [],
+            "note": "现有站点适配器库已命中同站适配器，默认优先复核本地实现；如需仍搜 GitHub 可传 github_query 或调用 search_github_repos。",
+        }
+    if not explicit_q and url_host and github_research.is_reserved_test_host(url_host):
+        return {
+            "enabled": True,
+            "network_called": False,
+            "status": "skipped_reserved_host",
+            "queries_tried": [],
+            "repos": [],
+            "note": "目标主机为本地或保留测试域名，跳过 GitHub 外查。",
+        }
+
+    candidates = (
+        [{"query": explicit_q, "kind": "explicit"}]
+        if explicit_q
+        else github_research.build_pre_research_queries(query, url_host=url_host)
+    )
+    if not candidates:
+        return {
+            "enabled": True,
+            "network_called": False,
+            "status": "no_query_terms",
+            "queries_tried": [],
+            "repos": [],
+            "note": "未提炼出有效的公开站点品牌或技术检索词，未发起 GitHub 外查。",
+        }
+
+    search_fn = repo_search or (lambda q: github_research.search_github_repos(q, limit=5, timeout=8.0))
+    tried: list[str] = []
+    collected: list[dict[str, Any]] = []
+    seen_repos: set[str] = set()
+    last_status = "no_matches"
+    last_note = ""
+    auth_mode = "anonymous"
+    used_proxy = False
+
+    for cand in candidates:
+        q_str = cand["query"]
+        tried.append(q_str)
+        try:
+            res = search_fn(q_str)
+        except Exception:
+            res = {"ok": False, "status": "unavailable", "repos": [], "note": "GitHub 检索请求异常，已自动降级。"}
+        if not isinstance(res, dict):
+            res = {"ok": False, "status": "invalid_response", "repos": []}
+        last_status = str(res.get("status") or ("found" if res.get("repos") else "no_matches"))
+        last_note = str(res.get("note") or "")
+        auth_mode = str(res.get("auth_mode") or auth_mode)
+        used_proxy = used_proxy or bool(res.get("used_proxy"))
+        for r in (res.get("repos") or []):
+            if not isinstance(r, dict):
+                continue
+            rname = str(r.get("repo") or "").strip().lower()
+            if not rname or rname in seen_repos:
+                continue
+            seen_repos.add(rname)
+            collected.append({**r, "matched_by": cand["kind"], "matched_query": q_str})
+            if len(collected) >= 6:
+                break
+        if collected:
+            break
+        if last_status in ("rate_limited", "unavailable", "forbidden"):
+            break
+
+    final_status = "found" if collected else last_status
+    return {
+        "enabled": True,
+        "network_called": True,
+        "ok": bool(collected) or final_status == "no_matches",
+        "status": final_status,
+        "queries_tried": tried,
+        "repos": collected,
+        "auth_mode": auth_mode,
+        "used_proxy": used_proxy,
+        "untrusted_external_reference": True,
+        "note": (
+            f"GitHub 公开检索命中 {len(collected)} 个参考仓库（关键词: {', '.join(tried)}）；"
+            "可用 search_github_repos(action='readme'|'tree'|'file', repo='owner/repo') 只读查看思路。"
+            if collected
+            else (last_note or f"GitHub 公开检索未命中（已查: {', '.join(tried)}）。")
+        ),
+    }
+
+
 def run_pre_research(
     query: str = "",
     *,
@@ -561,7 +673,10 @@ def run_pre_research(
     root_dir: str | Path | None = None,
     include_github: bool = False,
     github_category: str = "",
+    search_github_repos_online: bool = False,
+    github_query: str = "",
     github_search: Callable[[str], dict[str, Any]] | None = None,
+    github_repo_search: Callable[[str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """社区版三库分离预研总入口：文档与技能库 / 现有站点适配器库 / 本地核心组件与开源评估库。"""
     clean_query = _redact_preview(str(query or ""), max_len=500)
@@ -608,11 +723,24 @@ def run_pre_research(
     )
     if not has_same_site:
         gaps.append("现有 sites/*.py 未发现同站适配器")
+
+    github_repos = _run_github_repo_research(
+        query=clean_query,
+        url_host=target_host,
+        github_query=github_query,
+        has_same_site_match=has_same_site,
+        enabled=bool(search_github_repos_online),
+        force=bool(include_github or str(github_query or "").strip()),
+        repo_search=github_repo_search,
+    )
+
     gh_status = str(github_assessment.get("status") or "")
     if gh_status == "offline_skipped":
         gaps.append("本地依赖未覆盖该组件分类且默认离线未查 GitHub（如需外查请传 include_github=True）")
     elif github_assessment.get("ok") is False:
         gaps.append(f"GitHub 开源初筛未查明（status={gh_status}），不可据此认定无可用组件")
+    if github_repos.get("network_called") and github_repos.get("ok") is False:
+        gaps.append(f"GitHub 公开仓库检索未完成（status={github_repos.get('status')}），已自动降级")
 
     if has_same_site:
         top_site = existing_adapters["matches"][0]["name"]
@@ -630,6 +758,12 @@ def run_pre_research(
         recommended_next = (
             "建议先调用 `probe_url` 探测目标站点结构与风控特征，并查阅 `sites/_template.py` 标准骨架后实现适配器。"
         )
+    if github_repos.get("repos"):
+        top_repo = github_repos["repos"][0]["repo"]
+        recommended_next += (
+            f" 同时 GitHub 公开检索命中参考仓库（如 {top_repo}），"
+            "可按需调用 search_github_repos(action='readme'|'tree'|'file') 只读查阅思路。"
+        )
 
     return {
         "ok": True,
@@ -640,6 +774,7 @@ def run_pre_research(
         "existing_adapters": existing_adapters,
         "local_components": local_components,
         "github_assessment": github_assessment,
+        "github_repos": github_repos,
         "gaps": gaps,
         "recommended_next_action": recommended_next,
     }

@@ -10,8 +10,8 @@
   <a href="DISCLAIMER.zh.md"><img src="https://img.shields.io/badge/Disclaimer-Legal%20Terms-red.svg?style=flat-square" alt="Disclaimer"></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776ab.svg?style=flat-square&logo=python&logoColor=white" alt="Python Version"></a>
   <a href="https://playwright.dev/"><img src="https://img.shields.io/badge/Playwright-Engine-2EAD33.svg?style=flat-square&logo=playwright&logoColor=white" alt="Playwright"></a>
-  <a href="tests/"><img src="https://img.shields.io/badge/Tests-343%20Passing-brightgreen.svg?style=flat-square" alt="Tests"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v1.8.0-0969da.svg?style=flat-square" alt="Release"></a>
+  <a href="tests/"><img src="https://img.shields.io/badge/Tests-355%20Passing-brightgreen.svg?style=flat-square" alt="Tests"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v1.9.0-0969da.svg?style=flat-square" alt="Release"></a>
   <a href="https://waw666waw666.github.io/registerhub-demo/"><img src="https://img.shields.io/badge/Live%20Demo-在线交互演示-10b981.svg?style=flat-square" alt="Live Demo"></a>
   <a href="#开发者社区与交流"><img src="https://img.shields.io/badge/QQ%20交流群-1130324020-12B7F5.svg?style=flat-square&logo=tencentqq&logoColor=white" alt="QQ Group"></a>
   <a href="https://discord.gg/6PrcSSQBUr"><img src="https://img.shields.io/badge/Discord-加入社区-5865F2.svg?style=flat-square&logo=discord&logoColor=white" alt="Discord"></a>
@@ -70,8 +70,8 @@
 
 RegisterHub 不是绑定单站的脚本，而是一套面向账号生命周期工作流的可复用开发底座：
 
-- **Studio 工作台**：本地启动、中文/英文界面、亮暗主题、绿色会话完成态指示、悬停预取同步、任务日志和失败现场集中在一个入口。
-- **AI Agent（30 工具）**：集成 `pre_research` 三库离线预研（文档/技能、现有适配器元数据、本地 `core/*` 组件）、`write_adapter` / `patch_adapter` 写时 `reuse_hints` 复用提示，覆盖探测、选型、适配与试跑闭环并保留审批边界。
+- **Studio 工作台与多设备远程访问**：本地零密码直连或 `--host 0.0.0.0` 远程部署，内置 PBKDF2 本地鉴权、跨重启多设备会话管理、2 分钟本地 SVG 二维码快登、手机端响应布局与 PWA 独立应用支持，配合全局总览 SSE 实时同步任务日志与失败现场。
+- **AI Agent（31 工具）**：集成 `pre_research` 三库预研、`search_github_repos` 公开仓库只读技术检索、`write_adapter` / `patch_adapter` 写时 `reuse_hints` 复用提示、会话权限模式（`standard` / `full_access` + 一键 `approve_all` + 拒批纠偏意见）、Python AST + 运行时双层删除护栏，以及 `/btw` 排队/插队/附件支线问答与主站锁定自动命名。
 - **协议优先与 CDP 防误关**：能走 HTTP 就不强依赖浏览器；外接 AdsPower / BitBrowser / MoreLogin / Chrome `--cdp` 时仅关闭本轮新建标签页，严格保留用户既有窗口与标签页。
 - **内置资源池**：邮箱、代理（原生内置 **ELEproxy** / **zhizhuip** 动态住宅网关预设）、素材库和 Token 用量都有独立入口，敏感数据按本地规则加密保存。
 - **可复核收口**：产物、服务端回读、失败证据和运行指标分开记录，不用页面文案代替结果。
@@ -163,7 +163,7 @@ flowchart LR
     UI["Studio SPA 工作台<br/>(:18886 暗/亮双主题)"] --> CTRL["零依赖控制平面<br/>server.py + studio_bridge.py"]
     CLI["CLI / 外部 AI IDE<br/>main.py + AGENTS.md + CLAUDE.md"] --> CTRL
 
-    CTRL --> AGENT["全自主 AI Agent<br/>30 工具 · pre_research · DAG 并发 · 6 Skills · /goal"]
+    CTRL --> AGENT["全自主 AI Agent<br/>31 工具 · pre_research · GitHub 预研 · 权限分级 · DAG 并发 · 6 Skills"]
     CTRL --> RUNNER["确定性单线程调度器<br/>StandardRunner + 视窗防切割"]
     CTRL --> POOLS["本地加密双池 (零 Docker)<br/>SQLite WAL + DPAPI"]
 
@@ -182,8 +182,9 @@ flowchart LR
 RegisterHub/
 ├── core/
 │   ├── adapter.py         # 抽象适配器基类 (BaseSiteAdapter) 与生命周期契约
-│   ├── ai_agent.py        # 纯标准库单线程自主 AI Agent（30 工具 / pre_research 三库预研 / 写时 reuse_hints / DAG 只读并发 / 素材库直调与自动去重入库 / 缓存前缀锁 / 检查点 / 双层删除审批护栏）
-│   ├── pre_research.py    # 社区版三库分离离线预研引擎（文档与技能 / 现有 sites/*.py 元数据 / core/* 组件与开源评估）
+│   ├── ai_agent.py        # 纯标准库单线程自主 AI Agent（31 工具 / 权限分级 standard|full_access / AST+运行时双层删除护栏 / 全局总览 SSE / /btw 队列与附件 / pre_research / reuse_hints / DAG 并发 / 素材库直调）
+│   ├── github_research.py # 纯标准库 GitHub 公开仓库只读检索器（自动脱敏查询词 / 代理自适配 / 可选 Token 鉴权）
+│   ├── pre_research.py    # 社区版三库分离预研引擎（文档与技能 / 现有 sites/*.py 元数据 / core/* 组件与可选 GitHub 仓库检索）
 │   ├── knowledge_reuse.py # 写时静态 AST 复用检查器（面向 core.locks / core.pilot / core.solver / core.identity / core.ticket / core.resource_vault 输出非阻塞 reuse_hints）
 │   ├── github_components.py # 纯标准库离线优先开源组件依赖核对与可选公开元数据评估器
 │   ├── resource_vault.py  # 零依赖四板块加密素材库（验证服务/外部接口多 Key 轮换池/主页池/常用资料与卡片）与自动比对清洗入库引擎
@@ -279,9 +280,9 @@ RegisterHub/
 
 开源社区版已完整开放零依赖 Web 工作台、全自主流式 AI Agent、内置加密双池与全部核心引擎，**个人学习研究与单路开发 100% 免费够用**。若你需要多并发批跑、无人值守补货与团队级网关纳管，可选择 **AutoRegister Pro**：
 
-| 能力维度 | RegisterHub 开源社区版 v1.8.0（永久免费） | AutoRegister Pro v3.11.0 商业旗舰版 |
+| 能力维度 | RegisterHub 开源社区版 v1.9.0（永久免费） | AutoRegister Pro v3.11.0 商业旗舰版 |
 | :--- | :--- | :--- |
-| **Web 工作台、Token 看板 & AI Agent** | ✅ 完整开放（30 工具 / 轻量 `pre_research` 三库预研 / 写时 `reuse_hints` / `/usage` 单屏看板 / 四协议多模态识图与流式 / DAG 只读并发 / HAR 1.2 录制 / 素材库自动比对入库 / 6 Skills / 绿色会话状态点 / 脱敏接力单） | ✅ 完整开放 + **35 AI 工具** + **全链路路由选型与证据门禁** + 三库 `pre_research` + `reuse_hints` + CDP 防误关加固 + 多站调度与多协议熔断池 |
+| **Web 工作台、远程访问与 AI Agent** | ✅ 完整开放（31 工具 / `search_github_repos` 公开仓库预研 / 权限分级 `standard`\|`full_access` + AST 删除护栏 / 全局总览 SSE / `/btw` 队列与附件 / `--host 0.0.0.0` 多设备鉴权与 2 分钟扫码快登 / 移动端 PWA / `/usage` 看板 / DAG 并发 / HAR 1.2 / 素材库 / 6 Skills / 主站锁定命名与接力单） | ✅ 完整开放 + **35 AI 工具** + **全链路路由选型与证据门禁** + 三库 `pre_research` + `reuse_hints` + CDP 防误关加固 + 多站调度与多协议熔断池 |
 | **内置加密邮箱池 & 代理池** | ✅ 零 Docker 完整开放（Outlook / iCloud / IMAP + 静态 / **ELEproxy & zhizhuip** 动态住宅预设 / API 提取 + CDP 防误关保护） | ✅ 完整开放 + **Cloudflare 通配企业域 Catch-all** + **受控机场订阅内核托管** |
 | **多通道并发调度池 (`-c 2 / 4 / 8`)** | ❌ 仅确定性单线程串行执行 | ✅ **多通道并发调度池 + 共享待跑队列** |
 | **无人值守定时 & 水位补货** | ❌ 仅手动单次触发 | ✅ **后台定时轮询 & Key 水位线自动补货调度器** |
@@ -307,6 +308,7 @@ RegisterHub/
 ### 常用命令行 (CLI)
 ```bash
 python main.py --web --open                         # 启动 Web 工作台 (:18886，就绪自动打开浏览器；设 REGISTERHUB_NO_BANNER=1 静默横幅)
+python main.py --web --host 0.0.0.0 --port 18886    # 远程/局域网/手机端部署（首次自动生成 16 位初始密码，支持扫码快登与 PWA）
 python main.py --list                               # 查看全部已装载适配器
 python main.py --scaffold my_site --url https://... # 嗅探目标表单并生成适配器骨架
 python main.py --from-har cap.har --site my_site --har-out sites/my_site.py  # 从 HAR 抓包提炼纯协议骨架

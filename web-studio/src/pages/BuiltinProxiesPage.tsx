@@ -1033,19 +1033,19 @@ export function BuiltinProxiesPage({
     <div className="flex h-full min-h-0 flex-1 flex-col gap-2.5 overflow-hidden">
       {/* 单行固定工具栏（左筛选、右固定顺序：[动态源] -> 更多 -> 全部测活 -> 添加代理） */}
       <Card className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-2">
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+        <div className="flex w-full min-w-0 flex-wrap items-center gap-1.5 lg:w-auto lg:flex-1">
           <SearchInput
             value={searchQuery}
             onChange={setSearchQuery}
             placeholder={t('搜名称 / IP / 地区 / 报错…', 'Search label / IP / region / error...')}
             size="sm"
-            className="min-w-[150px] max-w-[220px] flex-1"
+            className="w-full sm:min-w-[150px] sm:max-w-[220px] sm:flex-1"
           />
           <SelectMenu
             size="sm"
             value={kindFilter}
             onChange={setKindFilter}
-            className="w-28 shrink-0"
+            className="w-[calc(50%-0.25rem)] sm:w-28 shrink-0"
             options={[
               { value: 'all', label: t('全部类型', 'All Types') },
               { value: 'static', label: t('静态代理', 'Static') },
@@ -1058,7 +1058,7 @@ export function BuiltinProxiesPage({
             size="sm"
             value={stateFilter}
             onChange={setStateFilter}
-            className="w-28 shrink-0"
+            className="w-[calc(50%-0.25rem)] sm:w-28 shrink-0"
             options={[
               { value: 'all', label: t('全部状态', 'All Status') },
               { value: 'available', label: t('可用', 'Ready') },
@@ -1083,7 +1083,7 @@ export function BuiltinProxiesPage({
           )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           {(sources.length > 0 || kernel.running) && (
             <Button variant="secondary" size="sm" onClick={() => setSourcesOpen(true)}>
               <span
@@ -1173,7 +1173,7 @@ export function BuiltinProxiesPage({
 
       {/* 勾选批量操作条（仅选中时浮现，绝不挤爆工具栏） */}
       {selectedIds.length > 0 && (
-        <div className="flex shrink-0 items-center justify-between rounded-lg border border-sky-200/80 bg-sky-50/70 px-3 py-1.5 text-xs dark:border-sky-900/50 dark:bg-sky-950/30">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-200/80 bg-sky-50/70 px-3 py-1.5 text-xs dark:border-sky-900/50 dark:bg-sky-950/30">
           <span className="font-medium text-sky-900 dark:text-sky-200">
             {isEn ? (
               <>
@@ -1185,7 +1185,7 @@ export function BuiltinProxiesPage({
               </>
             )}
           </span>
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             <Button variant="secondary" size="sm" disabled={probing} onClick={() => void handleProbe(selectedIds)}>
               <ShieldCheck className="h-3 w-3" />
               <span>{t('测活选中', 'Probe')}</span>
@@ -1247,8 +1247,152 @@ export function BuiltinProxiesPage({
             {t('没有符合当前筛选条件的代理条目', 'No proxies match the current filters')}
           </div>
         ) : (
-          <div className="stream-scroller min-h-0 flex-1 overflow-auto">
-            <table className="studio-table w-full table-fixed text-left text-xs">
+          <>
+            {/* 移动端竖屏卡片列表（375px 零横向溢出） */}
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-zinc-200/80 bg-[var(--bg-surface)] px-3 py-2 text-xs dark:border-zinc-800 md:hidden">
+              <div className="inline-flex items-center gap-2">
+                <Checkbox
+                  checked={allSelected}
+                  indeterminate={someSelected}
+                  onChange={(checked) => {
+                    setSelected((prev) => {
+                      const next = { ...prev };
+                      for (const it of pagedItems) {
+                        if (checked) next[it.id] = true;
+                        else delete next[it.id];
+                      }
+                      return next;
+                    });
+                  }}
+                  ariaLabel={t('全选当前页内置代理', 'Select all proxies on page')}
+                />
+                <span className="font-medium text-[var(--text-secondary)]">
+                  {t('全选当前页', 'Select page')}
+                </span>
+              </div>
+              <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+                {selectedIds.length > 0
+                  ? t(`已选 ${selectedIds.length} / ${filteredItems.length}`, `${selectedIds.length} / ${filteredItems.length} selected`)
+                  : t(`共 ${filteredItems.length} 条`, `${filteredItems.length} total`)}
+              </span>
+            </div>
+            <div className="stream-scroller min-h-0 flex-1 divide-y divide-zinc-200/70 overflow-y-auto dark:divide-zinc-800/70 md:hidden">
+              {pagedItems.map((it) => {
+                const km = kindMeta(it.kind, isEn);
+                const ttlStr = formatRemainingTtl(it.expires_at, isEn);
+                return (
+                  <div key={it.id} className="space-y-1.5 px-3 py-2.5 text-xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex min-w-0 flex-1 items-center gap-2">
+                        <Checkbox
+                          checked={Boolean(selected[it.id])}
+                          onChange={(c) => setSelected((prev) => ({ ...prev, [it.id]: c }))}
+                          ariaLabel={t(`选择代理 ${it.label}`, `Select proxy ${it.label}`)}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate font-medium text-[var(--text-primary)]" title={it.label}>
+                            {it.label}
+                          </div>
+                          <div className="truncate font-mono text-[11px] text-zinc-400" title={it.masked_url}>
+                            {it.masked_url}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <ToggleSwitch
+                          size="sm"
+                          checked={it.enabled}
+                          onChange={(checked) => void handleToggle([it.id], checked)}
+                          ariaLabel={t(`启用代理 ${it.label}`, `Toggle proxy ${it.label}`)}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 pl-6">
+                      <Badge tone={km.tone}>{km.label}</Badge>
+                      {ttlStr && <span className="font-mono text-[10px] text-zinc-400">{ttlStr}</span>}
+                      {it.score > 0 ? (
+                        <Badge tone={gradeTone(it.grade)}>
+                          {t(`${it.score}分 · ${it.grade}`, `${it.score} · ${it.grade}`)}
+                        </Badge>
+                      ) : (
+                        <Badge tone={it.available ? 'neutral' : 'rose'}>
+                          {it.available ? t('待测活', 'Pending') : t('不可达', 'Unreachable')}
+                        </Badge>
+                      )}
+                      {it.latency_ms > 0 && (
+                        <span className="font-mono text-[11px] tabular-nums text-zinc-400">
+                          {Math.round(it.latency_ms)}ms
+                        </span>
+                      )}
+                      {it.browser_compatible ? (
+                        <Badge tone="emerald">{t('浏览器+协议', 'Browser + API')}</Badge>
+                      ) : (
+                        <span
+                          className="inline-flex items-center gap-1 text-[11px] text-amber-600 dark:text-amber-400"
+                          title={t(
+                            'Chromium/Playwright 原生不支持带账密 SOCKS5；此类代理仅限纯协议模式 (ProtocolSession)，浏览器请用 HTTP 端口',
+                            'Chromium/Playwright does not natively support authenticated SOCKS5; usable in ProtocolSession only. Use an HTTP port for Browser mode.'
+                          )}
+                        >
+                          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                          <span>{t('仅协议', 'API Only')}</span>
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 pl-6">
+                      <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                        <span
+                          title={
+                            it.exit_ip ||
+                            (it.kind === 'residential_gateway'
+                              ? t('按次轮换', 'Per-run rotation')
+                              : t('未探测', 'Not probed'))
+                          }
+                          className="min-w-0 truncate font-mono text-[11px] text-[var(--text-secondary)]"
+                        >
+                          {it.exit_ip ||
+                            (it.kind === 'residential_gateway'
+                              ? t('按次轮换', 'Per-run rotation')
+                              : t('未探测', 'Not probed'))}
+                        </span>
+                        {it.country && <Badge tone="blue" className="shrink-0">{it.country.toUpperCase()}</Badge>}
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          title={t('立即测活与打分', 'Probe & score now')}
+                          aria-label={t(`测活 ${it.label}`, `Probe ${it.label}`)}
+                          disabled={probing}
+                          onClick={() => void handleProbe([it.id])}
+                          className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-hairline)] text-zinc-500 hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40"
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          title={t('删除代理', 'Delete proxy')}
+                          aria-label={t(`删除 ${it.label}`, `Delete ${it.label}`)}
+                          onClick={() => void handleDelete([it.id])}
+                          className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-hairline)] text-zinc-500 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40 dark:hover:text-rose-400 cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {it.last_error && (
+                      <div className="truncate pl-6 text-[10.5px] text-rose-500" title={it.last_error}>
+                        {it.last_error}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            <div className="stream-scroller hidden min-h-0 flex-1 overflow-x-auto overflow-y-auto md:block">
+              <table className="studio-table w-full min-w-[780px] table-fixed text-left text-xs">
               <colgroup>
                 <col className="w-[36px]" />
                 <col className="w-[12%]" />
@@ -1402,7 +1546,8 @@ export function BuiltinProxiesPage({
                 })}
               </tbody>
             </table>
-          </div>
+            </div>
+          </>
         )}
         {filteredItems.length > PAGE_SIZE && (
           <div className="flex items-center justify-between border-t border-[var(--border-hairline)] px-3 py-2 text-xs text-zinc-500">

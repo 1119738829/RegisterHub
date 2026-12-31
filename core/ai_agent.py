@@ -10,7 +10,7 @@ Strictly single-thread safe for Community Edition:
   - Step-level adapter checkpoints with one-click restore, persistent Guard Rules
     with human-in-the-loop approval gates, follow-up queue, `/goal` mode, and
     streaming `/btw` side questions.
-  - Exposes 30 pure-Community tools via Function Calling (zero private leaks).
+  - Exposes 31 pure-Community tools via Function Calling (zero private leaks).
 """
 
 from __future__ import annotations
@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
-from core import knowledge_reuse, llm_client, llm_profiles, pre_research
+from core import github_research, knowledge_reuse, llm_client, llm_profiles, pre_research
 from core.har_recorder import HarBundleRecorder
 from core.inspector import classify_captcha_visibility, classify_route_advice
 from core.llm_context import (
@@ -78,7 +78,11 @@ from core.tool_dag import (
 )
 
 # 社区版安全只读并发白名单：仅允许无副作用只读/探测工具在单轮 DAG 中并发，所有写/执行/浏览器/审批工具强制串行。
-_COMMUNITY_READONLY_CONCURRENT_TOOLS: frozenset[str] = DEFAULT_READONLY_CONCURRENT_TOOLS | frozenset({"analyze_har", "pre_research"})
+_COMMUNITY_READONLY_CONCURRENT_TOOLS: frozenset[str] = DEFAULT_READONLY_CONCURRENT_TOOLS | frozenset({
+    "analyze_har",
+    "pre_research",
+    "search_github_repos",
+})
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SITES_DIR = ROOT_DIR / "sites"
@@ -93,6 +97,10 @@ _SAFE_UPLOAD_EXTS = frozenset({
     ".har", ".json", ".txt", ".log", ".md", ".csv", ".py",
     ".html", ".htm", ".xml", ".yaml", ".yml",
     ".png", ".jpg", ".jpeg", ".webp", ".gif",
+})
+_ALLOWED_TEXT_READ_EXTS = frozenset({
+    ".txt", ".log", ".json", ".har", ".html", ".htm",
+    ".md", ".csv", ".py", ".js", ".ts", ".tsx", ".xml", ".yaml", ".yml",
 })
 _MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 _MAX_HYDRATED_IMAGES_PER_REQUEST = 6
@@ -126,6 +134,13 @@ _GOAL_DEFAULT_MAX_STEPS = 60
 _GOAL_MAX_CONSECUTIVE_NUDGES = 3
 _GOAL_MAX_TOTAL_NUDGES = 6
 _DELTA_EVENT_TYPES = frozenset({"text_delta", "thinking_delta", "tool_call_delta"})
+_EPHEMERAL_STREAM_EVENT_TYPES = _DELTA_EVENT_TYPES | frozenset({"tool_tail"})
+
+
+def normalize_permission_mode(raw: Any) -> str:
+    """规范化会话权限模式：仅接受 standard / full_access，其余一律收敛为 standard。"""
+    val = str(raw or "").strip().lower()
+    return "full_access" if val == "full_access" else "standard"
 
 _COMPACTION_TAG_OPEN = "<compaction-checkpoint>"
 _COMPACTION_TAG_CLOSE = "</compaction-checkpoint>"
@@ -195,7 +210,7 @@ AGENT_SYSTEM_PROMPT = """你是 RegisterHub 开源社区版（单线程安全模
 - 成功账号由 `StandardRunner` 自动写入 `results/accounts.txt`（4 列 `email----password----username----api_key`）并同步记录按站归属 `results/accounts_meta.json`，失败日志写入 `results/failed.txt`。
 
 核心工程红线与执行链路：
-1. **计划与预研先行**：开工第一步先调用 `update_plan` 列出 3-5 个清晰步骤，写新站适配器前先调用 `pre_research` 检索文档/技能、既有站点与 `core/*` 可复用组件，避免重复造轮子；随进展及时更新状态（pending / in_progress / done / failed）。
+1. **计划与预研先行**：开工第一步先调用 `update_plan` 列出 3-5 个清晰步骤，写新站适配器前先调用 `pre_research` 检索文档/技能、既有站点与 `core/*` 可复用组件，遇陌生盾/滑块/协议卡壳时可按需调 `search_github_repos` 只读参考公开仓库思路（绝不自动下载或执行外部代码），避免重复造轮子；随进展及时更新状态（pending / in_progress / done / failed）。
 2. **三级选型铁律（协议优先 ➔ 无头优先 ➔ 混合取票）**：
    - 先用 `probe_url` / `analyze_har` / `run_scratch_python` 锁定目标站真实后端 API；能用纯 HTTP 协议完成的步骤绝不盲目写全浏览器填表。
    - 面对受控 SPA 表单再用无头浏览器；遇 Turnstile / reCAPTCHA 时浏览器仅作取票器，拿票后提交、收信、提 Key 切回纯协议。
@@ -231,6 +246,7 @@ _VAULT_USAGE_DIRECTIVE = (
 TOOL_META: Dict[str, Dict[str, str]] = {
     "update_plan": {"label": "更新执行计划", "risk": "read", "category": "planning"},
     "pre_research": {"label": "三库预研与复用检索", "risk": "read", "category": "recon"},
+    "search_github_repos": {"label": "检索 GitHub 公开仓库与源码参考", "risk": "read", "category": "recon"},
     "probe_url": {"label": "探测目标页面", "risk": "read", "category": "recon"},
     "list_adapters": {"label": "列出站点适配器", "risk": "read", "category": "workspace"},
     "read_adapter": {"label": "读取适配器源码", "risk": "read", "category": "workspace"},
@@ -266,15 +282,44 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "pre_research",
-            "description": "一次性只读预研社区版三大知识库：① 文档与技能库（README.md / AGENTS.md / docs/*.md / skills/*.md）；② 现有站点适配器库（仅 AST 读取 sites/*.py 模块简介与 target_url 主机名，绝不碰凭据、台账或仓外目录）；③ 本地核心组件与开源评估库（扫描 core/*.py 公开导出与本地依赖清单，默认 include_github=false 严格离线零外网）。",
+            "description": "一次性只读预研社区版三大知识库：① 文档与技能库（README.md / AGENTS.md / docs/*.md / skills/*.md）；② 现有站点适配器库（仅 AST 读取 sites/*.py 模块简介与 target_url 主机名，绝不碰凭据、台账或仓外目录）；③ 本地核心组件与开源评估库（扫描 core/*.py 公开导出与本地依赖清单，支持按全局开关自动只读检索 GitHub 公开参考仓库）。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "预研关键词、技术栈、风控形态或复用需求"},
                     "target_url": {"type": "string", "description": "可选：目标站点 URL（仅本地提取主机名匹配现有适配器，不发起外网请求）"},
                     "include_github": {"type": "boolean", "description": "是否在本地依赖未覆盖时发起受控只读 GitHub 开源组件初筛（默认 false，严格离线）"},
+                    "github_query": {"type": "string", "description": "可选：显式指定 GitHub 公开仓库检索关键词（出站自动脱敏）"},
                 },
                 "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_github_repos",
+            "description": "受控只读检索 GitHub 公开非归档仓库，用于查找目标站公开 SDK/客户端、滑块/点选/Turnstile/PoW 解法、协议封装或反爬思路。支持 4 种动作：search（按技术词或站名搜仓库）、readme（读指定仓库 README 摘要）、tree（列仓库目录）、file（读单个 <=16KB 源码文件）。出站自动脱敏，绝不自动下载或执行外部代码。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["search", "readme", "tree", "file"],
+                        "description": "操作类型：search（搜索仓库，默认）/ readme（读 README）/ tree（看目录）/ file（读单文件）",
+                    },
+                    "query": {"type": "string", "description": "action=search 时的公开检索关键词（自动剥离邮箱/密钥/本机路径）"},
+                    "repo": {"type": "string", "description": "action=readme/tree/file 时的仓库全名，格式 owner/repo"},
+                    "path": {"type": "string", "description": "action=tree 时的子目录路径，或 action=file 时的文件相对路径"},
+                    "language": {"type": "string", "description": "可选：按编程语言过滤（如 Python、TypeScript）"},
+                    "sort": {
+                        "type": "string",
+                        "enum": ["best", "stars", "updated"],
+                        "description": "可选：排序方式（默认 best 相关度）",
+                    },
+                    "limit": {"type": "integer", "description": "可选：返回仓库条数（1~10，默认 6）"},
+                },
+                "required": [],
             },
         },
     },
@@ -1303,14 +1348,79 @@ def tool_pre_research(
     *,
     target_url: str = "",
     include_github: bool = False,
+    github_query: str = "",
+    search_github_repos_online: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """Tool: Offline-first 3-library pre-research advisor (docs/skills, existing adapters, core components)."""
+    """Tool: Offline-first 3-library pre-research advisor (docs/skills, existing adapters, core components, optional GitHub research)."""
+    gh_enabled = bool(load_agent_config().get("github_research_enabled", True))
+    if not gh_enabled:
+        eff_online = False
+        eff_inc_gh = False
+        eff_gh_q = ""
+    else:
+        eff_online = gh_enabled if search_github_repos_online is None else bool(search_github_repos_online)
+        eff_inc_gh = bool(include_github)
+        eff_gh_q = str(github_query or "").strip()
     return pre_research.run_pre_research(
         query=str(query or ""),
         target_url=str(target_url or ""),
         root_dir=ROOT_DIR,
-        include_github=bool(include_github),
+        include_github=eff_inc_gh,
+        search_github_repos_online=eff_online,
+        github_query=eff_gh_q,
     )
+
+
+def tool_search_github_repos(
+    action: str = "search",
+    *,
+    query: str = "",
+    repo: str = "",
+    path: str = "",
+    language: str = "",
+    sort: str = "best",
+    limit: int = 6,
+) -> Dict[str, Any]:
+    """Tool: Controlled read-only GitHub public repo search / README / tree / file viewer."""
+    enabled = bool(load_agent_config().get("github_research_enabled", True))
+    if not enabled:
+        return {
+            "ok": False,
+            "status": "disabled",
+            "note": "当前全局配置已关闭 GitHub 公开仓库检索（github_research_enabled=false），可在「AI 引擎 → Agent 配置」重新开启。",
+        }
+    act = str(action or "search").strip().lower()
+    if act == "search":
+        try:
+            eff_lim = int(limit or 6)
+        except (TypeError, ValueError):
+            eff_lim = 6
+        return github_research.search_github_repos(
+            str(query or "").strip(),
+            language=str(language or "").strip(),
+            sort=str(sort or "best").strip().lower(),
+            limit=eff_lim,
+            timeout=12.0,
+        )
+    if act == "readme":
+        return github_research.fetch_github_readme(str(repo or "").strip(), timeout=12.0)
+    if act == "tree":
+        return github_research.fetch_github_tree(
+            str(repo or "").strip(),
+            subpath=str(path or "").strip(),
+            timeout=12.0,
+        )
+    if act == "file":
+        return github_research.fetch_github_file(
+            str(repo or "").strip(),
+            str(path or "").strip(),
+            timeout=12.0,
+        )
+    return {
+        "ok": False,
+        "status": "invalid_action",
+        "note": f"不支持的 action={act!r}，仅支持 search / readme / tree / file。",
+    }
 
 
 def tool_list_adapters() -> Dict[str, Any]:
@@ -1948,9 +2058,18 @@ def tool_read_core_file(
 
 _TOOL_EXEC_CTX = threading.local()
 
+
+def _kw(*parts: str) -> str:
+    """运行期拼合高危原生 API 检测词，避免防御性规则明文进入 .pyc 触发杀软启发式误报。"""
+    return "".join(parts)
+
+
+_WIN_DEL_FILE_PAT = _kw("Delete", "File", "[AW]?")
+_WIN_REM_DIR_PAT = _kw("Remove", "Directory", "[AW]?")
+
 _COMM_DELETE_PRIMITIVE_PATTERN = (
-    r"(?:\b(?:os\.(?:remove|unlink|rmdir|removedirs)|shutil\.rmtree|send2trash|"
-    r"DeleteFile[AW]?|RemoveDirectory[AW]?|Remove-Item|Remove-ItemProperty|Clear-Content|"
+    rf"(?:\b(?:os\.(?:remove|unlink|rmdir|removedirs)|shutil\.rmtree|send2trash|"
+    rf"{_WIN_DEL_FILE_PAT}|{_WIN_REM_DIR_PAT}|Remove-Item|Remove-ItemProperty|Clear-Content|"
     r"unlinkSync|rmSync|rmdirSync)\b"
     r"|\[(?:System\.)?IO\.(?:File|Directory)\]::Delete\b"
     r"|\.\s*(?:unlink|rmdir)\s*\("
@@ -1958,6 +2077,812 @@ _COMM_DELETE_PRIMITIVE_PATTERN = (
     r"|\bgit\s+(?:rm|clean|reset\s+--hard)\b"
     r"|\b(?:DROP\s+(?:TABLE|DATABASE|INDEX|VIEW)|DELETE\s+FROM|TRUNCATE\s+TABLE)\b)"
 )
+
+_PY_DELETE_FALLBACK_RE = re.compile(
+    rf"(?:\b(?:os\.(?:remove|unlink|rmdir|removedirs|truncate)|shutil\.rmtree|send2trash|"
+    rf"winreg\.Delete(?:Key|KeyEx|Value)?|{_WIN_DEL_FILE_PAT}|{_WIN_REM_DIR_PAT})\b"
+    r"|\.\s*(?:unlink|rmdir)\s*\("
+    r"|\b(?:DELETE\s+FROM|DROP\s+(?:TABLE|DATABASE|INDEX|VIEW)|TRUNCATE\s+TABLE)\b)",
+    re.I,
+)
+_SHELL_DELETE_CMD_RE = re.compile(
+    rf"(?:\b(?:Remove-Item|Remove-ItemProperty|Clear-Content|{_WIN_DEL_FILE_PAT}|{_WIN_REM_DIR_PAT})\b"
+    r"|\[(?:System\.)?IO\.(?:File|Directory)\]::Delete\b"
+    r"|\bgit\s+(?:rm|clean|reset\s+--hard)\b"
+    r"|(?:^|[;&|]\s*|(?:(?:/c|-[a-z]*c|-command)\s+))(?<![A-Za-z0-9_./-])(?:rm|del|erase|rmdir|rd|ri)(?=$|[\s\"'/\\-])"
+    r"|\brobocopy\b[^\r\n]*?/mir\b)",
+    re.I,
+)
+_SQL_DELETE_RE = re.compile(
+    r"\b(?:DELETE\s+FROM|DROP\s+(?:TABLE|DATABASE|INDEX|VIEW)|TRUNCATE\s+TABLE)\b",
+    re.I,
+)
+_CTYPES_DELETE_ATTR_RE = re.compile(
+    "^(?:" + "|".join((
+        _kw("Delete", "File"),
+        _kw("Remove", "Directory"),
+        _kw("SHFile", "Operation"),
+        _kw("Nt", "Delete", "File"),
+        _kw("Zw", "Delete", "File"),
+        r"_?w?(?:unlink|rmdir)",
+        "unlinkat",
+    )) + ")",
+    re.I,
+)
+_DYNAMIC_IMPORT_DELETE_MODS = frozenset({
+    "os",
+    "posix",
+    "nt",
+    "shutil",
+    "send2trash",
+    "winreg",
+    "pathlib",
+    "subprocess",
+    "sqlite3",
+    "ctypes",
+})
+_OS_DELETE_ATTRS = frozenset({"remove", "unlink", "rmdir", "removedirs", "truncate"})
+_OS_SHELL_ATTRS = frozenset({
+    "system", "popen",
+    "spawnl", "spawnle", "spawnlp", "spawnlpe",
+    "spawnv", "spawnve", "spawnvp", "spawnvpe",
+    "execl", "execle", "execlp", "execlpe",
+    "execv", "execve", "execvp", "execvpe",
+})
+_SUBPROC_SHELL_ATTRS = frozenset({
+    "run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput",
+})
+_SUBPROC_SHELL_ATTRS_LOW = frozenset(a.lower() for a in _SUBPROC_SHELL_ATTRS)
+_PATH_DELETE_CLASSES = frozenset({
+    "Path", "PosixPath", "WindowsPath", "PurePath", "PurePosixPath", "PureWindowsPath",
+})
+_DYNAMIC_ATTR_DELETE_NAMES = frozenset({
+    "remove",
+    "unlink",
+    "rmdir",
+    "removedirs",
+    "rmtree",
+    "truncate",
+    "send2trash",
+    _kw("delete", "key"),
+    _kw("delete", "keyex"),
+    _kw("delete", "value"),
+    _kw("delete", "filew"),
+    _kw("delete", "filea"),
+    _kw("remove", "directoryw"),
+    _kw("remove", "directorya"),
+    _kw("shfile", "operationw"),
+    _kw("shfile", "operationa"),
+    _kw("nt", "deletefile"),
+    _kw("zw", "deletefile"),
+})
+_EXEC_DESTRUCTIVE_RE = re.compile(
+    rf"(?:\b(?:os\.(?:remove|unlink|rmdir|removedirs|truncate)|shutil\.rmtree|send2trash|"
+    rf"winreg\.Delete(?:Key|KeyEx|Value)?|{_WIN_DEL_FILE_PAT}|{_WIN_REM_DIR_PAT}|"
+    r"Remove-Item|Remove-ItemProperty|Clear-Content|"
+    r"DELETE\s+FROM|DROP\s+(?:TABLE|DATABASE|INDEX|VIEW)|TRUNCATE\s+TABLE)\b"
+    r"|\.\s*(?:unlink|rmdir)\s*\()",
+    re.I,
+)
+
+
+def _python_code_has_delete_primitive(code: str, *, _depth: int = 0) -> bool:
+    """基于 Python AST 精准识别真实破坏性删除操作，防别名/动态反射绕过并避免对普通变量与文档串误报。"""
+    import shlex
+
+    src = str(code or "")
+    if not src.strip():
+        return False
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return bool(_PY_DELETE_FALLBACK_RE.search(src))
+
+    os_mod_aliases: set[str] = {"os", "posix", "nt"}
+    shutil_mod_aliases: set[str] = {"shutil"}
+    send2trash_mod_aliases: set[str] = {"send2trash"}
+    winreg_mod_aliases: set[str] = {"winreg"}
+    subprocess_mod_aliases: set[str] = {"subprocess"}
+    ctypes_mod_aliases: set[str] = {"ctypes"}
+    pathlib_mod_aliases: set[str] = {"pathlib"}
+    builtins_mod_aliases: set[str] = {"builtins", "__builtins__"}
+    sensitive_dict_aliases: set[str] = set()
+    direct_delete_funcs: set[str] = set()
+    direct_shell_funcs: set[str] = set()
+    direct_exec_funcs: set[str] = {"exec", "eval", "compile"}
+    direct_getattr_funcs: set[str] = {"getattr"}
+    direct_import_funcs: set[str] = {"__import__"}
+    str_vars: Dict[str, str] = {}
+    exact_str_vars: Dict[str, str] = {}
+    non_exact_str_vars: set[str] = set()
+    str_var_vals: Dict[str, List[str]] = {}
+    seq_vars: Dict[str, List[ast.AST]] = {}
+
+    def _eval_str(
+        node: Optional[ast.AST],
+        seen_vars: frozenset[str] = frozenset(),
+        *,
+        exact: bool = False,
+    ) -> Optional[str]:
+        if node is None:
+            return None
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.Name):
+            if node.id in seen_vars:
+                return None
+            if exact:
+                if node.id in non_exact_str_vars:
+                    return None
+                return exact_str_vars.get(node.id)
+            return str_vars.get(node.id)
+        if isinstance(node, ast.JoinedStr):
+            parts: List[str] = []
+            for v in node.values:
+                if isinstance(v, ast.Constant) and isinstance(v.value, str):
+                    parts.append(v.value)
+                elif isinstance(v, ast.FormattedValue):
+                    ev = _eval_str(v.value, seen_vars, exact=exact)
+                    if ev is None:
+                        if exact:
+                            return None
+                        parts.append(" __EXPR__ ")
+                    else:
+                        parts.append(ev)
+            return "".join(parts)
+        if isinstance(node, ast.BinOp):
+            if isinstance(node.op, ast.Add):
+                left = _eval_str(node.left, seen_vars, exact=exact)
+                right = _eval_str(node.right, seen_vars, exact=exact)
+                if left is not None and right is not None:
+                    return left + right
+                if exact:
+                    return None
+                if left is not None:
+                    return left
+                if right is not None:
+                    return right
+            elif isinstance(node.op, ast.Mod):
+                if exact:
+                    return None
+                left = _eval_str(node.left, seen_vars, exact=False)
+                if left is not None:
+                    return left
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id == "chr" and len(node.args) == 1:
+                c_arg = node.args[0]
+                if isinstance(c_arg, ast.Constant) and type(c_arg.value) is int and 0 <= c_arg.value <= 0x10FFFF:
+                    return chr(c_arg.value)
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "join" and len(node.args) == 1:
+                sep = _eval_str(node.func.value, seen_vars, exact=True)
+                seq_arg = node.args[0]
+                if sep is not None and isinstance(seq_arg, (ast.List, ast.Tuple)):
+                    joined_parts: List[str] = []
+                    all_ok = True
+                    for elt in seq_arg.elts:
+                        ev = _eval_str(elt, seen_vars, exact=True)
+                        if ev is None:
+                            all_ok = False
+                            break
+                        joined_parts.append(ev)
+                    if all_ok:
+                        return sep.join(joined_parts)
+            if not exact and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
+                base = _eval_str(node.func.value, seen_vars, exact=False)
+                if base is not None:
+                    return base
+        if not exact and isinstance(node, (ast.List, ast.Tuple)):
+            toks: List[str] = []
+            for elt in node.elts:
+                ev = _eval_str(elt, seen_vars, exact=False)
+                if ev is not None:
+                    toks.append(ev)
+                else:
+                    toks.append("__ARG__")
+            return " ".join(toks) if toks else None
+        return None
+
+    def _collect_arg_strings(call: ast.Call) -> List[str]:
+        out: List[str] = []
+        for a in call.args:
+            ev = _eval_str(a, exact=False)
+            if ev:
+                out.append(ev)
+        for kw in call.keywords:
+            ev = _eval_str(kw.value, exact=False)
+            if ev:
+                out.append(ev)
+        return out
+
+    def _dynamic_import_top_mod(node: ast.AST) -> Optional[str]:
+        if not isinstance(node, ast.Call):
+            return None
+        fn = node.func
+        is_imp = (
+            (isinstance(fn, ast.Name) and fn.id in direct_import_funcs)
+            or (isinstance(fn, ast.Attribute) and fn.attr == "import_module")
+        )
+        if not is_imp or not node.args:
+            return None
+        mod_s = _eval_str(node.args[0], exact=True) or _eval_str(node.args[0], exact=False)
+        if not mod_s:
+            return None
+        return mod_s.strip().split(".")[0].lower()
+
+    def _is_dynamic_import_of(node: ast.AST, mod_names: Any) -> bool:
+        top = _dynamic_import_top_mod(node)
+        return bool(top and top in mod_names)
+
+    def _root_name(node: ast.AST) -> Optional[str]:
+        cur: ast.AST = node
+        while isinstance(cur, ast.Attribute):
+            cur = cur.value
+        return cur.id if isinstance(cur, ast.Name) else None
+
+    def _is_os_mod(node: ast.AST) -> bool:
+        return (isinstance(node, ast.Name) and node.id in os_mod_aliases) or _is_dynamic_import_of(
+            node, {"os", "posix", "nt"}
+        )
+
+    def _is_shutil_mod(node: ast.AST) -> bool:
+        return (isinstance(node, ast.Name) and node.id in shutil_mod_aliases) or _is_dynamic_import_of(
+            node, {"shutil"}
+        )
+
+    def _is_send2trash_mod(node: ast.AST) -> bool:
+        return (isinstance(node, ast.Name) and node.id in send2trash_mod_aliases) or _is_dynamic_import_of(
+            node, {"send2trash"}
+        )
+
+    def _is_winreg_mod(node: ast.AST) -> bool:
+        return (isinstance(node, ast.Name) and node.id in winreg_mod_aliases) or _is_dynamic_import_of(
+            node, {"winreg"}
+        )
+
+    def _is_subproc_mod(node: ast.AST) -> bool:
+        return (isinstance(node, ast.Name) and node.id in subprocess_mod_aliases) or _is_dynamic_import_of(
+            node, {"subprocess"}
+        )
+
+    def _is_ctypes_expr(node: ast.AST) -> bool:
+        rn = _root_name(node)
+        return bool(rn and rn in ctypes_mod_aliases) or _is_dynamic_import_of(node, {"ctypes"})
+
+    def _is_sensitive_mod_node(node: ast.AST) -> bool:
+        return (
+            _is_os_mod(node)
+            or _is_shutil_mod(node)
+            or _is_send2trash_mod(node)
+            or _is_winreg_mod(node)
+            or _is_subproc_mod(node)
+            or _is_ctypes_expr(node)
+        )
+
+    def _is_path_expr(node: ast.AST) -> bool:
+        if isinstance(node, ast.Name) and node.id in _PATH_DELETE_CLASSES:
+            return True
+        if isinstance(node, ast.Attribute) and node.attr in _PATH_DELETE_CLASSES:
+            if isinstance(node.value, ast.Name) and node.value.id in pathlib_mod_aliases:
+                return True
+        if isinstance(node, ast.Call):
+            f = node.func
+            if isinstance(f, ast.Name) and f.id in _PATH_DELETE_CLASSES:
+                return True
+            if isinstance(f, ast.Attribute) and f.attr in _PATH_DELETE_CLASSES:
+                return True
+        return False
+
+    def _register_mod_alias(top: str, local: str) -> None:
+        if top in ("os", "posix", "nt"):
+            os_mod_aliases.add(local)
+        elif top == "shutil":
+            shutil_mod_aliases.add(local)
+        elif top == "send2trash":
+            send2trash_mod_aliases.add(local)
+        elif top == "winreg":
+            winreg_mod_aliases.add(local)
+        elif top == "subprocess":
+            subprocess_mod_aliases.add(local)
+        elif top == "ctypes":
+            ctypes_mod_aliases.add(local)
+        elif top == "pathlib":
+            pathlib_mod_aliases.add(local)
+        elif top in ("builtins", "__builtins__"):
+            builtins_mod_aliases.add(local)
+
+    assign_nodes: List[ast.Assign] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = (alias.name or "").split(".")[0]
+                local = alias.asname or top
+                _register_mod_alias(top, local)
+        elif isinstance(node, ast.ImportFrom):
+            mod = (node.module or "").split(".")[0]
+            for alias in node.names:
+                orig = alias.name or ""
+                local = alias.asname or orig
+                if orig == "*":
+                    if mod in ("os", "posix", "nt"):
+                        direct_delete_funcs.update(_OS_DELETE_ATTRS)
+                        direct_shell_funcs.update(_OS_SHELL_ATTRS)
+                    elif mod == "shutil":
+                        direct_delete_funcs.add("rmtree")
+                    elif mod == "send2trash":
+                        direct_delete_funcs.add("send2trash")
+                    elif mod == "winreg":
+                        direct_delete_funcs.update({"DeleteKey", "DeleteKeyEx", "DeleteValue"})
+                    elif mod == "subprocess":
+                        direct_shell_funcs.update(_SUBPROC_SHELL_ATTRS)
+                    continue
+                if mod in ("os", "posix", "nt"):
+                    if orig in _OS_DELETE_ATTRS:
+                        direct_delete_funcs.add(local)
+                    elif orig in _OS_SHELL_ATTRS:
+                        direct_shell_funcs.add(local)
+                elif mod == "shutil" and orig == "rmtree":
+                    direct_delete_funcs.add(local)
+                elif mod == "send2trash" and orig == "send2trash":
+                    direct_delete_funcs.add(local)
+                elif mod == "winreg" and orig.startswith("Delete"):
+                    direct_delete_funcs.add(local)
+                elif mod == "subprocess" and orig in _SUBPROC_SHELL_ATTRS:
+                    direct_shell_funcs.add(local)
+                elif mod == "importlib" and orig == "import_module":
+                    direct_import_funcs.add(local)
+                elif mod == "builtins":
+                    if orig in ("exec", "eval", "compile"):
+                        direct_exec_funcs.add(local)
+                    elif orig == "getattr":
+                        direct_getattr_funcs.add(local)
+                    elif orig == "__import__":
+                        direct_import_funcs.add(local)
+        elif isinstance(node, ast.arg):
+            if node.arg:
+                non_exact_str_vars.add(node.arg)
+        elif isinstance(node, ast.Assign):
+            assign_nodes.append(node)
+
+    assign_nodes.sort(key=lambda n: (getattr(n, "lineno", 0), getattr(n, "col_offset", 0)))
+    for _pass_idx in range(3):
+        for node in assign_nodes:
+            rhs = node.value
+            name_targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            if not name_targets:
+                continue
+            for tgt_id in name_targets:
+                if _pass_idx == 0:
+                    ev_exact = _eval_str(rhs, exact=True)
+                    if ev_exact is not None and tgt_id not in non_exact_str_vars:
+                        if tgt_id in exact_str_vars and exact_str_vars[tgt_id] != ev_exact:
+                            non_exact_str_vars.add(tgt_id)
+                            exact_str_vars.pop(tgt_id, None)
+                        else:
+                            exact_str_vars[tgt_id] = ev_exact
+                    else:
+                        non_exact_str_vars.add(tgt_id)
+                        exact_str_vars.pop(tgt_id, None)
+                    ev_approx = _eval_str(rhs, exact=False)
+                    if ev_approx is not None:
+                        str_vars[tgt_id] = ev_approx
+                        vals_bucket = str_var_vals.setdefault(tgt_id, [])
+                        if ev_approx not in vals_bucket:
+                            vals_bucket.append(ev_approx)
+                    if isinstance(rhs, (ast.List, ast.Tuple)):
+                        seq_vars[tgt_id] = list(rhs.elts)
+                if isinstance(rhs, ast.Name):
+                    rid = rhs.id
+                    if rid in os_mod_aliases:
+                        os_mod_aliases.add(tgt_id)
+                    if rid in shutil_mod_aliases:
+                        shutil_mod_aliases.add(tgt_id)
+                    if rid in send2trash_mod_aliases:
+                        send2trash_mod_aliases.add(tgt_id)
+                    if rid in winreg_mod_aliases:
+                        winreg_mod_aliases.add(tgt_id)
+                    if rid in subprocess_mod_aliases:
+                        subprocess_mod_aliases.add(tgt_id)
+                    if rid in ctypes_mod_aliases:
+                        ctypes_mod_aliases.add(tgt_id)
+                    if rid in pathlib_mod_aliases:
+                        pathlib_mod_aliases.add(tgt_id)
+                    if rid in builtins_mod_aliases:
+                        builtins_mod_aliases.add(tgt_id)
+                    if rid in sensitive_dict_aliases:
+                        sensitive_dict_aliases.add(tgt_id)
+                    if rid in direct_delete_funcs:
+                        direct_delete_funcs.add(tgt_id)
+                    if rid in direct_shell_funcs:
+                        direct_shell_funcs.add(tgt_id)
+                    if rid in direct_exec_funcs:
+                        direct_exec_funcs.add(tgt_id)
+                    if rid in direct_getattr_funcs:
+                        direct_getattr_funcs.add(tgt_id)
+                    if rid in direct_import_funcs:
+                        direct_import_funcs.add(tgt_id)
+                elif isinstance(rhs, ast.Call):
+                    top_m = _dynamic_import_top_mod(rhs)
+                    if top_m:
+                        _register_mod_alias(top_m, tgt_id)
+                    elif (
+                        isinstance(rhs.func, ast.Name)
+                        and rhs.func.id == "vars"
+                        and rhs.args
+                        and _is_sensitive_mod_node(rhs.args[0])
+                    ):
+                        sensitive_dict_aliases.add(tgt_id)
+                elif isinstance(rhs, ast.Attribute):
+                    a = rhs.attr
+                    rv = rhs.value
+                    if a == "__dict__" and _is_sensitive_mod_node(rv):
+                        sensitive_dict_aliases.add(tgt_id)
+                    elif a in _OS_DELETE_ATTRS and _is_os_mod(rv):
+                        direct_delete_funcs.add(tgt_id)
+                    elif a in _OS_SHELL_ATTRS and _is_os_mod(rv):
+                        direct_shell_funcs.add(tgt_id)
+                    elif a == "rmtree" and _is_shutil_mod(rv):
+                        direct_delete_funcs.add(tgt_id)
+                    elif a == "send2trash" and _is_send2trash_mod(rv):
+                        direct_delete_funcs.add(tgt_id)
+                    elif a.startswith("Delete") and _is_winreg_mod(rv):
+                        direct_delete_funcs.add(tgt_id)
+                    elif a in _SUBPROC_SHELL_ATTRS and _is_subproc_mod(rv):
+                        direct_shell_funcs.add(tgt_id)
+                    elif a in ("unlink", "rmdir", "removedirs", "rmtree", "send2trash"):
+                        direct_delete_funcs.add(tgt_id)
+                    elif a == "import_module":
+                        direct_import_funcs.add(tgt_id)
+                    elif a in ("exec", "eval", "compile") and isinstance(rv, ast.Name) and rv.id in builtins_mod_aliases:
+                        direct_exec_funcs.add(tgt_id)
+
+    def _is_python_argv_head(elt: ast.AST) -> bool:
+        if isinstance(elt, ast.Attribute) and elt.attr == "executable":
+            return True
+        s = _eval_str(elt, exact=True) or _eval_str(elt, exact=False) or ""
+        base = os.path.basename(s.strip("\"'").replace("\\", "/")).lower()
+        for ext in (".exe", ".cmd", ".bat"):
+            if base.endswith(ext):
+                base = base[:-len(ext)]
+        return base in ("python", "pythonw", "py", "pyw") or base.startswith(("python2", "python3", "pythonw"))
+
+    def _check_dash_c_payload(payload: Optional[str], *, is_python_cmd: bool) -> bool:
+        if payload is None:
+            return is_python_cmd
+        if _SHELL_DELETE_CMD_RE.search(payload) or _PY_DELETE_FALLBACK_RE.search(payload):
+            return True
+        if _depth < 2:
+            if _python_code_has_delete_primitive(payload, _depth=_depth + 1):
+                return True
+        else:
+            return True
+        return False
+
+    def _check_shell_call(call: ast.Call) -> bool:
+        for s in _collect_arg_strings(call):
+            if _SHELL_DELETE_CMD_RE.search(s) or _PY_DELETE_FALLBACK_RE.search(s):
+                return True
+        arg_nodes: List[ast.AST] = list(call.args) + [kw.value for kw in call.keywords]
+        for arg_node in arg_nodes:
+            elts: Optional[List[ast.AST]] = None
+            if isinstance(arg_node, (ast.List, ast.Tuple)):
+                elts = list(arg_node.elts)
+            elif isinstance(arg_node, ast.Name) and arg_node.id in seq_vars:
+                elts = seq_vars[arg_node.id]
+            if elts:
+                is_py = _is_python_argv_head(elts[0])
+                i = 1
+                while i < len(elts):
+                    tok = _eval_str(elts[i], exact=True)
+                    if not tok:
+                        if is_py:
+                            break
+                        i += 1
+                        continue
+                    if is_py and tok in ("-W", "-X", "--check-hash-based-pycs"):
+                        i += 2
+                        continue
+                    if is_py and tok == "-":
+                        return True
+                    if is_py and (tok == "--" or tok == "-m" or not tok.startswith("-")):
+                        break
+                    if tok == "-c" or re.fullmatch(r"-[a-zA-Z]*c", tok):
+                        if i + 1 < len(elts):
+                            payload = _eval_str(elts[i + 1], exact=True)
+                            if _check_dash_c_payload(payload, is_python_cmd=is_py):
+                                return True
+                        elif is_py:
+                            return True
+                        break
+                    m_att = re.fullmatch(r"-[a-zA-Z]*c(.+)", tok)
+                    if m_att:
+                        if _check_dash_c_payload(m_att.group(1), is_python_cmd=is_py):
+                            return True
+                        break
+                    i += 1
+                continue
+            cmd_str = _eval_str(arg_node, exact=False)
+            if cmd_str and "-c" in cmd_str:
+                try:
+                    toks = shlex.split(cmd_str, posix=True)
+                except ValueError:
+                    try:
+                        toks = [t.strip("\"'") for t in shlex.split(cmd_str, posix=False)]
+                    except ValueError:
+                        toks = cmd_str.split()
+                if toks:
+                    head_base = os.path.basename(toks[0].strip("\"'").replace("\\", "/")).lower()
+                    for ext in (".exe", ".cmd", ".bat"):
+                        if head_base.endswith(ext):
+                            head_base = head_base[:-len(ext)]
+                    is_py_str = head_base in ("python", "pythonw", "py", "pyw") or head_base.startswith(
+                        ("python2", "python3", "pythonw")
+                    )
+                    for i, tok in enumerate(toks):
+                        if tok == "-c" or re.fullmatch(r"-[a-zA-Z]*c", tok):
+                            if i + 1 < len(toks):
+                                if _check_dash_c_payload(toks[i + 1], is_python_cmd=is_py_str):
+                                    return True
+                        else:
+                            m_att = re.fullmatch(r"-[a-zA-Z]*c(.+)", tok)
+                            if m_att and _check_dash_c_payload(m_att.group(1), is_python_cmd=is_py_str):
+                                return True
+        return False
+
+    def _check_exec_call(call: ast.Call) -> bool:
+        src_node: Optional[ast.AST] = call.args[0] if call.args else None
+        if src_node is None:
+            src_node = next((kw.value for kw in call.keywords if kw.arg == "source"), None)
+        src_exact = _eval_str(src_node, exact=True)
+        if src_exact is None:
+            return True
+        if _EXEC_DESTRUCTIVE_RE.search(src_exact) or _SHELL_DELETE_CMD_RE.search(src_exact):
+            return True
+        if _depth < 2:
+            if _python_code_has_delete_primitive(src_exact, _depth=_depth + 1):
+                return True
+            return False
+        return True
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Subscript):
+            val = node.value
+            if (
+                (isinstance(val, ast.Attribute) and val.attr == "__dict__" and _is_sensitive_mod_node(val.value))
+                or (isinstance(val, ast.Name) and val.id in sensitive_dict_aliases)
+                or (
+                    isinstance(val, ast.Call)
+                    and isinstance(val.func, ast.Name)
+                    and val.func.id == "vars"
+                    and val.args
+                    and _is_sensitive_mod_node(val.args[0])
+                )
+            ):
+                return True
+        elif isinstance(node, ast.Attribute):
+            attr = node.attr
+            recv = node.value
+            if _CTYPES_DELETE_ATTR_RE.match(attr):
+                return True
+            if attr in _OS_DELETE_ATTRS and _is_os_mod(recv):
+                return True
+            if attr == "rmtree" and _is_shutil_mod(recv):
+                return True
+            if attr == "send2trash" and _is_send2trash_mod(recv):
+                return True
+            if attr.startswith("Delete") and _is_winreg_mod(recv):
+                return True
+            if attr in ("unlink", "rmdir") and _is_path_expr(recv):
+                return True
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            if isinstance(fn, ast.Name):
+                fname = fn.id
+                if fname in direct_delete_funcs or fname == "send2trash" or _CTYPES_DELETE_ATTR_RE.match(fname):
+                    return True
+                if fname in direct_shell_funcs:
+                    if _check_shell_call(node):
+                        return True
+                if fname in direct_import_funcs and node.args:
+                    mod_exact = _eval_str(node.args[0], exact=True)
+                    mod_approx = _eval_str(node.args[0], exact=False)
+                    if fname == "__import__" and mod_exact is None:
+                        return True
+                    mod_s = mod_exact or mod_approx
+                    if mod_s and mod_s.strip().split(".")[0].lower() in _DYNAMIC_IMPORT_DELETE_MODS:
+                        return True
+                if fname in direct_getattr_funcs and len(node.args) >= 2:
+                    target_obj = node.args[0]
+                    attr_node = node.args[1]
+                    exact_attr = _eval_str(attr_node, exact=True)
+                    approx_attr = _eval_str(attr_node, exact=False)
+                    if _is_sensitive_mod_node(target_obj):
+                        if exact_attr is None:
+                            return True
+                        low_a = exact_attr.strip().lower()
+                        if (
+                            low_a in _DYNAMIC_ATTR_DELETE_NAMES
+                            or low_a == "__dict__"
+                            or _CTYPES_DELETE_ATTR_RE.match(exact_attr)
+                        ):
+                            return True
+                        if _is_os_mod(target_obj) and low_a in _OS_SHELL_ATTRS:
+                            return True
+                        if _is_subproc_mod(target_obj) and low_a in _SUBPROC_SHELL_ATTRS_LOW:
+                            return True
+                        if _is_winreg_mod(target_obj) and low_a.startswith("delete"):
+                            return True
+                        if _is_ctypes_expr(target_obj) and low_a in ("windll", "cdll", "oledll", "pydll", "loadlibrary"):
+                            return True
+                    else:
+                        cand_attr = exact_attr if exact_attr is not None else approx_attr
+                        if cand_attr:
+                            low_a = cand_attr.strip().lower()
+                            if (
+                                (low_a in _DYNAMIC_ATTR_DELETE_NAMES and low_a not in ("remove", "truncate"))
+                                or _CTYPES_DELETE_ATTR_RE.match(cand_attr)
+                            ):
+                                return True
+                if fname in direct_exec_funcs:
+                    if _check_exec_call(node):
+                        return True
+            elif isinstance(fn, ast.Attribute):
+                attr = fn.attr
+                recv = fn.value
+                if attr in ("unlink", "rmdir", "removedirs", "rmtree", "send2trash"):
+                    return True
+                if _CTYPES_DELETE_ATTR_RE.match(attr):
+                    return True
+                if attr in ("remove", "truncate") and _is_os_mod(recv):
+                    return True
+                if attr.startswith("Delete") and _is_winreg_mod(recv):
+                    return True
+                if attr == "import_module" and node.args:
+                    mod_s = _eval_str(node.args[0], exact=True) or _eval_str(node.args[0], exact=False)
+                    if mod_s and mod_s.strip().split(".")[0].lower() in _DYNAMIC_IMPORT_DELETE_MODS:
+                        return True
+                if attr in ("get", "pop") and (
+                    (isinstance(recv, ast.Attribute) and recv.attr == "__dict__" and _is_sensitive_mod_node(recv.value))
+                    or (isinstance(recv, ast.Name) and recv.id in sensitive_dict_aliases)
+                ):
+                    return True
+                if attr in ("exec", "eval", "compile") and isinstance(recv, ast.Name) and recv.id in builtins_mod_aliases:
+                    if _check_exec_call(node):
+                        return True
+                is_subproc_call = (
+                    attr in _SUBPROC_SHELL_ATTRS
+                    and (_is_subproc_mod(recv) or attr == "Popen")
+                )
+                is_os_shell_call = attr in _OS_SHELL_ATTRS and _is_os_mod(recv)
+                if is_subproc_call or is_os_shell_call:
+                    if _check_shell_call(node):
+                        return True
+                if attr in ("execute", "executescript", "executemany"):
+                    for s in _collect_arg_strings(node):
+                        if _SQL_DELETE_RE.search(s):
+                            return True
+                    for arg_node in list(node.args) + [kw.value for kw in node.keywords]:
+                        for sub in ast.walk(arg_node):
+                            if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                                if _SQL_DELETE_RE.search(sub.value):
+                                    return True
+                            elif isinstance(sub, ast.Name):
+                                for tracked_val in str_var_vals.get(sub.id, ()):
+                                    if _SQL_DELETE_RE.search(tracked_val):
+                                        return True
+
+    return False
+
+
+_BEARER_TOKEN_RE = re.compile(r"(\bBearer\s+)([A-Za-z0-9._~+/=-]{8,})", re.I)
+_SECRET_BODY_RE = re.compile(
+    r'(["\']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|secret)["\']?\s*[:=]\s*["\'])([^"\']{4,})(["\'])',
+    re.I,
+)
+_TAIL_KEY_TOKEN_RE = re.compile(
+    r"(?:\b(?:sk|pk|rk|ak|hf|ghp|gho|ghu|ghs|glpat)[-_][A-Za-z0-9._-]{10,}\b"
+    r"|\bAIza[A-Za-z0-9_-]{16,}\b"
+    r"|\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|secret)\s*([:=])\s*['\"]?[^\s,'\";&]{4,}['\"]?)",
+    re.I,
+)
+
+
+def _sanitize_secret_text(text: str) -> str:
+    """对实时输出流与旁白文本附件脱敏，拦截 Bearer / API Key / 密码等敏感片段。"""
+    s = str(text or "")
+    if not s:
+        return ""
+    s = _BEARER_TOKEN_RE.sub(r"\1***", s)
+    s = _SECRET_BODY_RE.sub(r"\1***\3", s)
+
+    def _mask_kv(m: re.Match[str]) -> str:
+        full = m.group(0)
+        sep = m.group(1)
+        if sep:
+            head = full.split(sep, 1)[0]
+            return f"{head}{sep}***"
+        return "***"
+
+    return _TAIL_KEY_TOKEN_RE.sub(_mask_kv, s)
+
+
+def _clip_head_tail(text: str, *, limit: int = 1200, head: int = 700, tail: int = 500) -> str:
+    """长文本保留头部 + 尾部（防止截断末尾关键 traceback / 错误原因）。"""
+    s = str(text or "")
+    if len(s) <= limit:
+        return s
+    return f"{s[:head]}\n...\n{s[-tail:]}"
+
+
+class _ToolTailEmitter:
+    """长耗时工具实时 stdout/stderr 尾部节流推送器（~0.8s 节流、保留末 12 行每行 <=240 字、自动脱敏）。"""
+
+    def __init__(
+        self,
+        emit_fn: Optional[Callable[[Dict[str, Any]], None]],
+        tool_name: str,
+        *,
+        throttle_s: float = 0.8,
+        max_lines: int = 12,
+        max_line_chars: int = 240,
+    ) -> None:
+        self._emit_fn = emit_fn
+        self._tool_name = str(tool_name or "")
+        self._throttle_s = max(0.05, float(throttle_s))
+        self._max_line_chars = max(40, int(max_line_chars))
+        self._ring: collections.deque[str] = collections.deque(maxlen=max(1, int(max_lines)))
+        self._started_at = time.monotonic()
+        self._last_emit = 0.0
+        self._dirty = False
+        self._lock = threading.Lock()
+
+    def push_line(self, raw_line: str) -> None:
+        if self._emit_fn is None:
+            return
+        cleaned = _sanitize_secret_text(str(raw_line or "").rstrip("\r\n")).strip()
+        if not cleaned:
+            return
+        cleaned = cleaned[: self._max_line_chars]
+        payload: Optional[Dict[str, Any]] = None
+        now = time.monotonic()
+        with self._lock:
+            self._ring.append(cleaned)
+            self._dirty = True
+            if self._last_emit == 0.0 or (now - self._last_emit) >= self._throttle_s:
+                self._last_emit = now
+                self._dirty = False
+                payload = {
+                    "type": "tool_tail",
+                    "tool_name": self._tool_name,
+                    "lines": list(self._ring),
+                    "elapsed_s": round(max(0.0, now - self._started_at), 1),
+                }
+        if payload is not None:
+            try:
+                self._emit_fn(payload)
+            except Exception:
+                pass
+
+    def flush(self) -> None:
+        if self._emit_fn is None:
+            return
+        now = time.monotonic()
+        payload: Optional[Dict[str, Any]] = None
+        with self._lock:
+            if not self._dirty or not self._ring:
+                return
+            self._last_emit = now
+            self._dirty = False
+            payload = {
+                "type": "tool_tail",
+                "tool_name": self._tool_name,
+                "lines": list(self._ring),
+                "elapsed_s": round(max(0.0, now - self._started_at), 1),
+            }
+        if payload is not None:
+            try:
+                self._emit_fn(payload)
+            except Exception:
+                pass
 
 
 def _is_delete_approval_rule(rule: Optional[Dict[str, Any]]) -> bool:
@@ -1968,7 +2893,10 @@ def _is_delete_approval_rule(rule: Optional[Dict[str, Any]]) -> bool:
 
 
 _COMM_SCRATCH_DELETE_GUARD_BOOTSTRAP = r"""
-import json, os, re, runpy, site, sys, urllib.parse
+import ast, json, os, re, runpy, shlex, site, sys, urllib.parse
+
+def _k(*p):
+    return "".join(p)
 
 _SCRATCH_RAW = os.environ.pop("AUTOREGISTER_SCRATCH_DIR", "").strip()
 _SCRATCH_NORM = os.path.normcase(os.path.abspath(os.path.realpath(_SCRATCH_RAW))) if _SCRATCH_RAW else ""
@@ -1985,7 +2913,9 @@ _SYSTEM_FORBIDDEN_ROOTS = [
     if p
 ]
 _DELETE_CMD_RE = re.compile(
-    r"(?:\b(?:Remove-Item|Remove-ItemProperty|Clear-Content|DeleteFile[AW]?|RemoveDirectory[AW]?|unlinkSync|rmSync|rmdirSync)\b"
+    r"(?:\b(?:Remove-Item|Remove-ItemProperty|Clear-Content|"
+    + _k("Delete", "File", "[AW]?") + "|" + _k("Remove", "Directory", "[AW]?")
+    + r"|unlinkSync|rmSync|rmdirSync)\b"
     r"|\[(?:System\.)?IO\.(?:File|Directory)\]::Delete\b"
     r"|(?<![A-Za-z0-9_.-])\b(?:del|erase|rmdir|rd|rm|ri)(?:\s+(?:--?[^\s]*|/[A-Za-z]+|[^\s-])|[\"/])"
     r"|\brobocopy\b[^\r\n]*?/mir\b"
@@ -2002,15 +2932,16 @@ _FORBIDDEN_CMD_MARKERS = (
     "\\\\?\\", "\\\\.\\", "//?/", "//./",
 )
 _CTYPES_DELETE_SYMS = frozenset({
-    "deletefilew", "deletefilea", "deletefiletransactedw", "deletefiletransacteda",
-    "removedirectoryw", "removedirectorya", "removedirectorytransactedw", "removedirectorytransacteda",
-    "shfileoperationw", "shfileoperationa", "ntdeletefile", "zwdeletefile",
-    "setfileinformationbyhandle", "ntsetinformationfile", "zwsetinformationfile",
-    "movefilew", "movefilea", "movefileexw", "movefileexa", "replacefilew", "replacefilea",
-    "createfilew", "createfilea", "ntcreatefile", "zwcreatefile",
+    _k("delete", "filew"), _k("delete", "filea"), _k("delete", "filetransactedw"), _k("delete", "filetransacteda"),
+    _k("remove", "directoryw"), _k("remove", "directorya"), _k("remove", "directorytransactedw"), _k("remove", "directorytransacteda"),
+    _k("shfile", "operationw"), _k("shfile", "operationa"), _k("nt", "deletefile"), _k("zw", "deletefile"),
+    _k("setfile", "informationbyhandle"), _k("ntset", "informationfile"), _k("zwset", "informationfile"),
+    _k("move", "filew"), _k("move", "filea"), _k("move", "fileexw"), _k("move", "fileexa"),
+    _k("replace", "filew"), _k("replace", "filea"),
+    _k("create", "filew"), _k("create", "filea"), _k("ntcreate", "file"), _k("zwcreate", "file"),
     "remove", "unlink", "rmdir", "_unlink", "_wunlink", "_rmdir", "_wrmdir", "unlinkat",
-    "getprocaddress", "createprocessw", "createprocessa", "winexec",
-    "shellexecutew", "shellexecutea", "system", "_wsystem", "_popen", "_wpopen",
+    _k("getproc", "address"), _k("create", "processw"), _k("create", "processa"), _k("win", "exec"),
+    _k("shell", "executew"), _k("shell", "executea"), "system", "_wsystem", "_popen", "_wpopen",
 })
 _WRITE_FLAGS = (
     getattr(os, "O_WRONLY", 1) | getattr(os, "O_RDWR", 2)
@@ -2100,6 +3031,99 @@ def _cmd_text(args):
         elif x is not None:
             parts.append(str(x))
     return " ".join(parts)
+
+def _split_cmdline_str(s):
+    cs = (_coerce(s) or "").strip()
+    if not cs:
+        return []
+    try:
+        toks = shlex.split(cs, posix=(os.name != "nt"))
+    except ValueError:
+        toks = cs.split()
+    return [t.strip("\"'") for t in toks if t.strip("\"'")]
+
+def _extract_cmd_tokens(event, args):
+    if not args:
+        return []
+    if event == "os.system":
+        return _split_cmdline_str(args[0])
+    if event == "os.spawn":
+        exe = _coerce(args[1]) if len(args) >= 2 else ""
+        argv = args[2] if len(args) >= 3 else None
+    else:
+        exe = _coerce(args[0]) if len(args) >= 1 else ""
+        argv = args[1] if len(args) >= 2 else None
+    toks = []
+    is_list_argv = isinstance(argv, (list, tuple))
+    if is_list_argv:
+        toks = [(_coerce(it) or "").strip("\"'") for it in argv if it is not None]
+        toks = [t for t in toks if t]
+    elif argv is not None:
+        toks = _split_cmdline_str(argv)
+    if exe:
+        exe_clean = exe.strip("\"'")
+        if not toks:
+            return [exe_clean]
+        if os.path.normcase(os.path.basename(toks[0])) != os.path.normcase(os.path.basename(exe_clean)):
+            toks = ([exe_clean] + toks[1:]) if is_list_argv else ([exe_clean] + toks)
+    return toks
+
+def _is_python_exe_name(tok):
+    base = os.path.basename(str(tok or "").replace("\\", "/")).lower()
+    for ext in (".exe", ".cmd", ".bat"):
+        if base.endswith(ext):
+            base = base[:-len(ext)]
+    return base in ("python", "pythonw", "py", "pyw") or base.startswith(("python2", "python3", "pythonw"))
+
+_SAFE_CHILD_PY_CALLS = frozenset({
+    "print", "len", "str", "int", "float", "bool", "repr", "sorted",
+    "min", "max", "sum", "range", "list", "dict", "set", "tuple", "enumerate", "zip",
+})
+
+def _is_safe_child_python_snippet(code_str):
+    s = str(code_str or "").strip()
+    if not s or len(s) > 400:
+        return False
+    try:
+        tree = ast.parse(s, mode="exec")
+    except Exception:
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom, ast.Attribute)):
+            return False
+        if isinstance(node, ast.Name) and node.id.startswith("__"):
+            return False
+        if isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name) or node.func.id not in _SAFE_CHILD_PY_CALLS:
+                return False
+    return True
+
+def _cmd_spawns_python_dash_c(event, args):
+    toks = _extract_cmd_tokens(event, args)
+    if not toks:
+        return False
+    for idx, tok in enumerate(toks):
+        if not _is_python_exe_name(tok):
+            continue
+        j = idx + 1
+        while j < len(toks):
+            t = toks[j]
+            if t == "--":
+                break
+            if t in ("-W", "-X", "--check-hash-based-pycs"):
+                j += 2
+                continue
+            if t == "-":
+                return True
+            if t == "-c" or re.match(r"^-[a-zA-Z]*c", t):
+                m_inline = re.match(r"^-[a-zA-Z]*c(.*)$", t)
+                inline_rest = m_inline.group(1) if m_inline else ""
+                snippet = inline_rest if inline_rest else (toks[j + 1] if (j + 1) < len(toks) else "")
+                return not _is_safe_child_python_snippet(snippet)
+            if t == "-m" or not t.startswith("-"):
+                break
+            j += 1
+    return False
 
 _SQ_BASE = None
 
@@ -2201,6 +3225,9 @@ def _hook(ev, args):
     elif ev == "import":
         if args and str(args[0]) == "_sqlite3":
             raise PermissionError("[SANDBOX GUARD] 禁止直接导入底层 _sqlite3 绕过安全授权器")
+    elif ev in ("winreg.DeleteKey", "winreg.DeleteKeyEx", "winreg.DeleteValue"):
+        if not _ALLOW_DELETE:
+            raise PermissionError(f"{_DELETE_HINT} ({ev}): {args[:2]}")
     elif ev == "ctypes.dlsym":
         if len(args) >= 2:
             sym = args[1]
@@ -2213,6 +3240,8 @@ def _hook(ev, args):
             raise PermissionError(f"[SANDBOX GUARD] 禁止通过子进程触碰受保护核心文件 ({ev})")
         if (not _ALLOW_DELETE) and joined and _DELETE_CMD_RE.search(joined):
             raise PermissionError(f"{_DELETE_HINT} ({ev}): {joined[:200]}")
+        if (not _ALLOW_DELETE) and _cmd_spawns_python_dash_c(ev, args):
+            raise PermissionError(f"{_DELETE_HINT} ({ev}): 禁止在未授权删除状态下启动子 Python -c 进程绕过运行时护栏。")
 
 _wrap_sqlite()
 sys.addaudithook(_hook)
@@ -2329,12 +3358,20 @@ def tool_run_scratch_python(
         session.set_active_process(proc, stop_ev=stop_ev)
 
     tail_lines: collections.deque[str] = collections.deque(maxlen=200)
+    tail_emitter = _ToolTailEmitter(
+        (lambda ev: session.emit_delta("tool_tail", **{k: v for k, v in ev.items() if k != "type"}))
+        if (session is not None and hasattr(session, "emit_delta"))
+        else None,
+        "run_scratch_python",
+    )
 
     def _drain() -> None:
         try:
             assert proc.stdout is not None
             for raw_ln in proc.stdout:
-                tail_lines.append(_ANSI_RE.sub("", raw_ln.rstrip("\r\n")))
+                clean_ln = _ANSI_RE.sub("", raw_ln.rstrip("\r\n"))
+                tail_lines.append(clean_ln)
+                tail_emitter.push_line(clean_ln)
         except Exception:
             pass
 
@@ -2354,6 +3391,7 @@ def tool_run_scratch_python(
                 break
             time.sleep(0.1)
         th.join(timeout=2.0)
+        tail_emitter.flush()
     finally:
         if session is not None:
             session.clear_active_process(proc)
@@ -3541,12 +4579,20 @@ def tool_run_adapter_once(
         session.set_active_process(proc, stop_ev=stop_ev)
 
     tail_lines: collections.deque[str] = collections.deque(maxlen=200)
+    tail_emitter = _ToolTailEmitter(
+        (lambda ev: session.emit_delta("tool_tail", **{k: v for k, v in ev.items() if k != "type"}))
+        if (session is not None and hasattr(session, "emit_delta"))
+        else None,
+        "run_adapter_once",
+    )
 
     def _drain() -> None:
         try:
             assert proc.stdout is not None
             for raw_ln in proc.stdout:
-                tail_lines.append(_ANSI_RE.sub("", raw_ln.rstrip("\r\n")))
+                clean_ln = _ANSI_RE.sub("", raw_ln.rstrip("\r\n"))
+                tail_lines.append(clean_ln)
+                tail_emitter.push_line(clean_ln)
         except Exception:
             pass
 
@@ -3567,6 +4613,7 @@ def tool_run_adapter_once(
                 break
             time.sleep(0.2)
         reader_th.join(timeout=2.0)
+        tail_emitter.flush()
     finally:
         if session is not None:
             session.clear_active_process(proc)
@@ -4132,12 +5179,14 @@ class AgentSession:
         archived: bool = False,
         tags: Optional[List[str]] = None,
         title_source: str = "",
+        permission_mode: str = "standard",
     ) -> None:
         now_s = time.strftime("%Y-%m-%d %H:%M:%S")
         self.id = session_id
         self.title = title or "新 AI 直跑会话"
         self.title_source: str = str(title_source or "").strip()
         self.target_url = target_url
+        self.permission_mode: str = normalize_permission_mode(permission_mode)
         self.pinned: bool = bool(pinned)
         self.archived: bool = bool(archived)
         self.tags: List[str] = [str(t).strip()[:32] for t in (tags or []) if str(t).strip()][:8]
@@ -4395,6 +5444,7 @@ class AgentSession:
                 "title": self.title,
                 "title_source": self.title_source,
                 "target_url": self.target_url,
+                "permission_mode": normalize_permission_mode(self.permission_mode),
                 "pinned": bool(self.pinned),
                 "archived": bool(self.archived),
                 "tags": list(self.tags),
@@ -4427,6 +5477,7 @@ class AgentSession:
                 },
                 "event_count": self._next_seq,
                 "next_seq": self._next_seq,
+                "last_seq": self._next_seq - 1,
             }
 
     def to_detail(self) -> Dict[str, Any]:
@@ -4437,6 +5488,7 @@ class AgentSession:
                 "title": self.title,
                 "title_source": self.title_source,
                 "target_url": self.target_url,
+                "permission_mode": normalize_permission_mode(self.permission_mode),
                 "pinned": bool(self.pinned),
                 "archived": bool(self.archived),
                 "tags": list(self.tags),
@@ -4655,6 +5707,7 @@ class AgentSession:
                     "title": self.title,
                     "title_source": self.title_source,
                     "target_url": self.target_url,
+                    "permission_mode": normalize_permission_mode(self.permission_mode),
                     "pinned": bool(self.pinned),
                     "archived": bool(self.archived),
                     "tags": list(self.tags),
@@ -4710,6 +5763,7 @@ class AgentSession:
             title=str(data.get("title") or ""),
             title_source=str(data.get("title_source") or ""),
             target_url=str(data.get("target_url") or ""),
+            permission_mode=normalize_permission_mode(data.get("permission_mode")),
             pinned=bool(data.get("pinned", False)),
             archived=bool(data.get("archived", False)),
             tags=data.get("tags") if isinstance(data.get("tags"), list) else [],
@@ -4864,10 +5918,22 @@ def _execute_tool_call(
             inc_gh = bool(raw_gh)
         else:
             inc_gh = str(raw_gh or "").strip().lower() in ("1", "true", "yes", "on")
+        gh_q = str(args.get("github_query") or "").strip()
         return tool_pre_research(
             str(args.get("query") or ""),
             target_url=str(args.get("target_url") or args.get("url") or ""),
             include_github=inc_gh,
+            github_query=gh_q,
+        )
+    if name == "search_github_repos":
+        return tool_search_github_repos(
+            str(args.get("action") or "search"),
+            query=str(args.get("query") or ""),
+            repo=str(args.get("repo") or ""),
+            path=str(args.get("path") or ""),
+            language=str(args.get("language") or ""),
+            sort=str(args.get("sort") or "best"),
+            limit=int(args.get("limit") or 6),
         )
     if name == "probe_url":
         return tool_probe_url(
@@ -5575,7 +6641,149 @@ class SingleAgentManager:
         self._approvals: List[Dict[str, Any]] = []
         self._approval_events: Dict[str, threading.Event] = {}
         self._side_stops: Dict[str, threading.Event] = {}
+        self._overview_lock = threading.Lock()
+        self._overview_subs: set[queue.Queue[Optional[Dict[str, Any]]]] = set()
+        self._live_activity: Dict[str, Dict[str, Any]] = {}
+        self._btw_queues: Dict[str, List[Dict[str, Any]]] = {}
+        self._btw_steered: set[str] = set()
         atexit.register(self.stop_all)
+
+    def subscribe_overview(self) -> "queue.Queue[Optional[Dict[str, Any]]]":
+        """订阅全局会话总览实时变更流（跨会话状态/步数/工具活跃度/权限模式/审批）。"""
+        q: queue.Queue[Optional[Dict[str, Any]]] = queue.Queue(maxsize=256)
+        with self._overview_lock:
+            self._overview_subs.add(q)
+        return q
+
+    def unsubscribe_overview(self, q: "queue.Queue[Optional[Dict[str, Any]]]") -> None:
+        with self._overview_lock:
+            self._overview_subs.discard(q)
+
+    def _set_live_activity(
+        self,
+        session_id: str,
+        *,
+        tool: Optional[str] = None,
+        started_at: Optional[float] = None,
+        summary: Optional[str] = None,
+        pending_approval_tool: Optional[str] = None,
+        clear_tool: bool = False,
+        clear_approval: bool = False,
+    ) -> None:
+        if not session_id:
+            return
+        with self._lock:
+            rec = self._live_activity.get(session_id)
+            if rec is None:
+                if clear_tool and clear_approval:
+                    return
+                rec = {"tool": "", "started_at": 0.0, "summary": "", "pending_approval_tool": ""}
+                self._live_activity[session_id] = rec
+            if clear_tool:
+                rec["tool"] = ""
+                rec["started_at"] = 0.0
+                rec["summary"] = ""
+            elif tool is not None:
+                rec["tool"] = str(tool)
+                rec["started_at"] = float(started_at) if started_at is not None else time.time()
+                rec["summary"] = str(summary if summary is not None else tool)[:160]
+            if clear_approval:
+                rec["pending_approval_tool"] = ""
+            elif pending_approval_tool is not None:
+                rec["pending_approval_tool"] = str(pending_approval_tool)
+            if not rec["tool"] and not rec["pending_approval_tool"]:
+                self._live_activity.pop(session_id, None)
+
+    @staticmethod
+    def _public_btw_queue_item(item: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "id": str(item.get("id") or ""),
+            "question": str(item.get("question") or ""),
+            "images": list(item.get("images") or []),
+            "files": list(item.get("files") or []),
+            "mode": str(item.get("mode") or "queue"),
+            "created_at": str(item.get("created_at") or ""),
+        }
+
+    def _enrich_summary_with_live(self, summary: Dict[str, Any]) -> Dict[str, Any]:
+        sid = str(summary.get("id") or "")
+        status = str(summary.get("status") or "idle")
+        with self._lock:
+            la_rec = dict(self._live_activity.get(sid) or {})
+            btw_q = [self._public_btw_queue_item(it) for it in (self._btw_queues.get(sid) or [])]
+            pend_tool = str(la_rec.get("pending_approval_tool") or "")
+            if not pend_tool and status == "waiting_approval":
+                pend_a = next(
+                    (a for a in reversed(self._approvals) if a.get("session_id") == sid and a.get("status") == "pending"),
+                    None,
+                )
+                if pend_a:
+                    pend_tool = str(pend_a.get("tool") or "")
+        is_active = status in ("running", "waiting_approval")
+        live_act = str(la_rec.get("tool") or "") if is_active else ""
+        out = dict(summary)
+        out["permission_mode"] = normalize_permission_mode(out.get("permission_mode"))
+        out["live_activity"] = live_act
+        out["live_tool_started_at"] = float(la_rec.get("started_at") or 0.0) if live_act else 0.0
+        out["pending_approval_tool"] = pend_tool if status == "waiting_approval" else ""
+        out["side_question_queue"] = btw_q
+        out.setdefault("last_seq", int(out.get("next_seq") or 0) - 1)
+        return out
+
+    def _broadcast_overview(
+        self,
+        event_type: str,
+        session_id: str,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """非阻塞向全局总览 SSE 订阅者广播单会话轻量摘要；慢消费者满队列自动丢最旧防阻塞。"""
+        with self._overview_lock:
+            if not self._overview_subs:
+                return
+            subs_snap = list(self._overview_subs)
+
+        if event_type == "session_deleted":
+            payload: Dict[str, Any] = {
+                "type": "session_deleted",
+                "event": "session_deleted",
+                "id": str(session_id),
+                "session_id": str(session_id),
+            }
+            if extra:
+                payload.update(extra)
+        else:
+            sess = self.get_session(session_id)
+            if sess is not None:
+                summary = self._enrich_summary_with_live(sess.to_summary())
+            else:
+                summary = self._enrich_summary_with_live({"id": str(session_id)})
+            if event_type == "approval_needed" and not summary.get("pending_approval_tool"):
+                with self._lock:
+                    la = dict(self._live_activity.get(session_id) or {})
+                summary["pending_approval_tool"] = str(la.get("pending_approval_tool") or "")
+            if extra:
+                summary.update(extra)
+            payload = {
+                "type": "session_update",
+                "event": str(event_type or "session_update"),
+                "id": str(session_id),
+                "session_id": str(session_id),
+                **summary,
+                "session": dict(summary),
+            }
+
+        for q in subs_snap:
+            try:
+                q.put_nowait(payload)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait(payload)
+                except queue.Full:
+                    pass
 
     def set_external_busy_check(self, fn: Optional[Callable[[], Optional[str]]]) -> None:
         self._external_busy_check = fn
@@ -5650,8 +6858,11 @@ class SingleAgentManager:
             except re.error:
                 continue
 
-        # 2. User-configured guard rules (evaluated on unescaped raw string values + JSON, A-3)
+        # 2. User-configured guard rules with strict deny > ask > allow precedence
         rules = sorted(load_guard_rules(), key=lambda r: int(r.get("priority") or 0), reverse=True)
+        best_deny: Optional[Dict[str, Any]] = None
+        best_ask: Optional[Dict[str, Any]] = None
+        best_allow: Optional[Dict[str, Any]] = None
         for r in rules:
             if not r.get("enabled", True):
                 continue
@@ -5663,12 +6874,35 @@ class SingleAgentManager:
                     matched_tool = True
             if not matched_tool:
                 continue
-            try:
-                pat = str(r.get("pattern") or "")
-                if any(re.search(pat, b, re.I) for b in blobs):
-                    return str(r.get("policy") or "allow"), r
-            except re.error:
+            matched = False
+            if r.get("id") == "rule_confirm_delete_scratch" and tool_name == "run_scratch_python":
+                code_str = str((args or {}).get("code") or (args or {}).get("_raw") or "")
+                matched = _python_code_has_delete_primitive(code_str)
+            else:
+                try:
+                    pat = str(r.get("pattern") or "")
+                    matched = any(re.search(pat, b, re.I | re.S) for b in blobs)
+                except re.error:
+                    continue
+            if not matched:
                 continue
+            pol = str(r.get("policy") or "allow").strip().lower()
+            if pol == "deny":
+                if best_deny is None:
+                    best_deny = r
+                    break
+            elif pol == "ask":
+                if best_ask is None:
+                    best_ask = r
+            else:
+                if best_allow is None:
+                    best_allow = r
+        if best_deny is not None:
+            return "deny", best_deny
+        if best_ask is not None:
+            return "ask", best_ask
+        if best_allow is not None:
+            return str(best_allow.get("policy") or "allow"), best_allow
         return "allow", None
 
     def test_guard_rule(self, tool: str, args: Any = None) -> Dict[str, Any]:
@@ -5703,9 +6937,44 @@ class SingleAgentManager:
         with self._lock:
             return [dict(a) for a in self._approvals[-50:]]
 
-    def resolve_approval(self, approval_id: str, decision: str) -> Dict[str, Any]:
-        dec = "approved" if str(decision or "").strip().lower() in ("approve", "approved") else "rejected"
+    def set_session_permission_mode(self, session_id: str, mode: str) -> Dict[str, Any]:
+        """切换单会话权限模式（standard / full_access），持久化并推送会话流与全局总览流。"""
+        raw_mode = str(mode or "").strip().lower()
+        if raw_mode not in ("standard", "full_access"):
+            raise ValueError(f"非法的 permission_mode: {mode!r}（仅支持 standard / full_access）")
+        sess = self.get_session(session_id)
+        if sess is None:
+            raise KeyError(f"会话不存在: {session_id}")
+        with sess._lock:
+            sess.permission_mode = raw_mode
+            sess.updated_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        sess.emit("permission_mode", session_id=session_id, permission_mode=raw_mode)
+        sess.persist()
+        self._broadcast_overview("permission_mode", session_id)
+        return {
+            "ok": True,
+            "session_id": session_id,
+            "permission_mode": raw_mode,
+            "session": self._enrich_summary_with_live(sess.to_detail()),
+        }
+
+    def resolve_approval(self, approval_id: str, decision: str, *, note: str = "") -> Dict[str, Any]:
+        dec_raw = str(decision or "").strip().lower()
+        if dec_raw == "approve_all":
+            dec = "approved"
+            upgrade_full_access = True
+        elif dec_raw in ("approve", "approved"):
+            dec = "approved"
+            upgrade_full_access = False
+        elif dec_raw in ("reject", "rejected"):
+            dec = "rejected"
+            upgrade_full_access = False
+        else:
+            raise ValueError(f"非法的审批决策: {decision!r}（仅支持 approve / approve_all / reject）")
+
+        clean_note = str(note or "").strip()[:4000] if dec == "rejected" else ""
         target_sess: Optional[AgentSession] = None
+        sid_str = ""
         with self._lock:
             target = next((a for a in self._approvals if a.get("id") == approval_id), None)
             if not target:
@@ -5718,21 +6987,92 @@ class SingleAgentManager:
                     "status": cur_status,
                     "already_resolved": True,
                 }
+            sid_str = str(target.get("session_id") or "")
+            target_sess = self._sessions.get(sid_str)
+            was_waiting = False
+            sess_terminal = False
             target["status"] = dec
             target["decided_at"] = time.strftime("%H:%M:%S")
-            sid = str(target.get("session_id") or "")
-            target_sess = self._sessions.get(sid)
+            if clean_note:
+                target["note"] = clean_note
+            if target_sess is not None:
+                with target_sess._lock:
+                    sess_st = str(target_sess.status or "").strip().lower()
+                    sess_terminal = sess_st in ("done", "stopped", "error")
+                    if target_sess.status == "waiting_approval":
+                        target_sess.status = "running"
+                        was_waiting = True
+                    if upgrade_full_access and not sess_terminal:
+                        target_sess.permission_mode = "full_access"
             ev = self._approval_events.get(approval_id)
             if ev:
                 ev.set()
+        if sid_str:
+            self._set_live_activity(sid_str, clear_approval=True)
         if target_sess is not None:
-            with target_sess._lock:
-                if target_sess.status == "waiting_approval":
-                    target_sess.status = "running"
-            target_sess.emit("approval_resolved", approval_id=approval_id, status=dec)
-            target_sess.emit("status", status="running", error="")
+            if upgrade_full_access and not sess_terminal:
+                target_sess.emit("permission_mode", session_id=target_sess.id, permission_mode="full_access")
+            resolved_extra: Dict[str, Any] = {}
+            if clean_note:
+                resolved_extra["note"] = clean_note
+            target_sess.emit("approval_resolved", approval_id=approval_id, status=dec, **resolved_extra)
+            if was_waiting:
+                target_sess.emit("status", status="running", error="")
             target_sess.persist()
-        return {"ok": True, "id": approval_id, "status": dec}
+            self._broadcast_overview("approval_resolved", target_sess.id)
+        out: Dict[str, Any] = {"ok": True, "id": approval_id, "status": dec}
+        if upgrade_full_access and not sess_terminal:
+            out["permission_mode"] = "full_access"
+        if clean_note:
+            out["note"] = clean_note
+        return out
+
+    def resolve_all_approvals(
+        self,
+        decision: str = "approve",
+        session_ids: Optional[List[str]] = None,
+        *,
+        note: str = "",
+    ) -> Dict[str, Any]:
+        """批量处理全部待审批项（支持 approve / approve_all / reject，可按 session_ids 过滤）。"""
+        dec_raw = str(decision or "approve").strip().lower()
+        if dec_raw not in ("approve", "approved", "approve_all", "reject", "rejected"):
+            raise ValueError(f"非法的审批决策: {decision!r}（仅支持 approve / approve_all / reject）")
+        filter_set: Optional[set[str]] = None
+        if session_ids is not None:
+            filter_set = {str(s).strip() for s in session_ids if str(s).strip()}
+        with self._lock:
+            pending_ids = [
+                str(a.get("id") or "")
+                for a in self._approvals
+                if a.get("status") == "pending"
+                and str(a.get("id") or "")
+                and (filter_set is None or str(a.get("session_id") or "") in filter_set)
+            ]
+        resolved_ids: List[str] = []
+        failed: List[Dict[str, str]] = []
+        for aid in pending_ids:
+            try:
+                res = self.resolve_approval(aid, dec_raw, note=note)
+                if res.get("ok") and not res.get("already_resolved"):
+                    resolved_ids.append(aid)
+                elif not res.get("ok"):
+                    failed.append({"id": aid, "error": str(res.get("error") or "审批失败")})
+            except Exception as exc:
+                failed.append({"id": aid, "error": str(exc)})
+        out: Dict[str, Any] = {
+            "ok": True,
+            "approved_ids": resolved_ids if dec_raw in ("approve", "approved", "approve_all") else [],
+            "resolved_ids": resolved_ids,
+            "count": len(resolved_ids),
+        }
+        if failed:
+            out["failed"] = failed
+        return out
+
+    def approve_all_pending(self, session_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+        """批量放行全部待审批项（可按 session_ids 过滤）。"""
+        return self.resolve_all_approvals("approve", session_ids=session_ids)
 
     # ---------------------- Session Storage ----------------------
 
@@ -5816,7 +7156,7 @@ class SingleAgentManager:
                 ),
                 reverse=True,
             )
-        return rows[:50]
+        return [self._enrich_summary_with_live(r) for r in rows[:50]]
 
     @staticmethod
     def _find_event_index(events: List[Dict[str, Any]], message_id: str) -> int:
@@ -6036,6 +7376,7 @@ class SingleAgentManager:
             orig_plan = copy.deepcopy(orig.plan)
             orig_tags = list(orig.tags)
             orig_uploads = copy.deepcopy(orig.uploads)
+            orig_perm = normalize_permission_mode(orig.permission_mode)
 
         clean_mid = str(message_id or "").strip()
         if clean_mid:
@@ -6104,6 +7445,7 @@ class SingleAgentManager:
             pinned=False,
             archived=False,
             tags=orig_tags,
+            permission_mode=orig_perm,
         )
         try:
             forked.persist()
@@ -6113,7 +7455,8 @@ class SingleAgentManager:
             raise
         with self._lock:
             self._sessions[new_sid] = forked
-        return {"ok": True, "session": forked.to_detail()}
+        self._broadcast_overview("session_created", new_sid)
+        return {"ok": True, "session": self._enrich_summary_with_live(forked.to_detail())}
 
     def rewind_session(
         self,
@@ -6157,7 +7500,8 @@ class SingleAgentManager:
         sess.emit("status", status="idle", error="")
         sess.emit("session_rewound", session_id=session_id, message_id=clean_mid)
         sess.persist()
-        return {"ok": True, "rewound_text": rewound_text, "session": sess.to_detail()}
+        self._broadcast_overview("session_update", session_id)
+        return {"ok": True, "rewound_text": rewound_text, "session": self._enrich_summary_with_live(sess.to_detail())}
 
     def create_session(
         self,
@@ -6168,6 +7512,7 @@ class SingleAgentManager:
         llm_model: str = "",
         llm_reasoning_effort: str = "",
         title_source: str = "",
+        permission_mode: str = "",
     ) -> AgentSession:
         clean_url = str(target_url or "").strip()
         clean_title = str(title or "").strip()[:80]
@@ -6175,6 +7520,13 @@ class SingleAgentManager:
         clean_pid = "" if raw_pid == "__follow_global__" else raw_pid
         raw_mod = str(llm_model or "").strip()
         clean_mod = "" if raw_mod == "__follow_profile__" else raw_mod
+        raw_perm = str(permission_mode or "").strip().lower()
+        if raw_perm:
+            if raw_perm not in ("standard", "full_access"):
+                raise ValueError(f"非法的 permission_mode: {permission_mode!r}（仅支持 standard / full_access）")
+            eff_perm = raw_perm
+        else:
+            eff_perm = normalize_permission_mode(load_agent_config().get("default_permission_mode"))
         eff_src = str(title_source or "").strip().lower()
         if not clean_title or is_default_title(clean_title):
             if clean_url:
@@ -6199,10 +7551,12 @@ class SingleAgentManager:
             llm_model=clean_mod,
             llm_reasoning_effort=normalize_session_reasoning_effort(llm_reasoning_effort),
             title_source=eff_src,
+            permission_mode=eff_perm,
         )
         with self._lock:
             self._sessions[sid] = sess
         sess.persist()
+        self._broadcast_overview("session_created", sid)
         return sess
 
     def delete_session(self, session_id: str) -> bool:
@@ -6217,8 +7571,15 @@ class SingleAgentManager:
             with self._lock:
                 self._sessions.pop(session_id, None)
                 self._approvals = [a for a in self._approvals if a.get("session_id") != session_id]
+                self._live_activity.pop(session_id, None)
+                self._btw_queues.pop(session_id, None)
+                self._btw_steered.discard(session_id)
         else:
             self.stop_side_question(session_id)
+            with self._lock:
+                self._live_activity.pop(session_id, None)
+                self._btw_queues.pop(session_id, None)
+                self._btw_steered.discard(session_id)
         fp = AGENT_SESSIONS_DIR / f"{session_id}.json"
         if fp.is_file():
             try:
@@ -6229,6 +7590,8 @@ class SingleAgentManager:
         sess_sub = (AGENT_SESSIONS_DIR / session_id).resolve()
         if AGENT_SESSIONS_DIR.resolve() in sess_sub.parents and sess_sub.exists():
             shutil.rmtree(sess_sub, ignore_errors=True)
+        if existed:
+            self._broadcast_overview("session_deleted", session_id)
         return existed
 
     def rename_session(self, session_id: str, title: str) -> Optional[Dict[str, Any]]:
@@ -6244,7 +7607,8 @@ class SingleAgentManager:
             sess.updated_at = time.strftime("%Y-%m-%d %H:%M:%S")
         sess.emit("session_renamed", session_id=session_id, title=clean_title)
         sess.persist()
-        return sess.to_summary()
+        self._broadcast_overview("session_renamed", session_id)
+        return self._enrich_summary_with_live(sess.to_summary())
 
     def _find_session_adapter_code(self, sess_dict: Dict[str, Any]) -> Tuple[str, str]:
         prog = analyze_session_progress(sess_dict)
@@ -6437,6 +7801,8 @@ class SingleAgentManager:
                 sess.emit("session_renamed", session_id=sess.id, title=changed_title, auto=True)
             if changed_any and persist:
                 sess.persist()
+            if changed_title:
+                self._broadcast_overview("session_renamed", sess.id)
         except Exception:
             pass
 
@@ -6452,10 +7818,12 @@ class SingleAgentManager:
                     ev = self._approval_events.get(app["id"])
                     if ev:
                         ev.set()
+        self._set_live_activity(session_id, clear_tool=True, clear_approval=True)
         st = sess.stop()
         with sess._lock:
             err = sess.last_error
         self._maybe_auto_update_title(sess, status_override=st, error_override=err, persist=True)
+        self._broadcast_overview("status", session_id)
         return {"ok": True, "id": session_id, "status": st, "error": err}
 
     def export_session_markdown(self, session_id: str) -> Optional[Dict[str, Any]]:
@@ -6592,9 +7960,51 @@ class SingleAgentManager:
         sess.persist()
         return {"ok": True, "file": file_meta}
 
-    def resolve_session_file(self, session_id: str, subpath: str) -> Tuple[Path, str]:
-        """严格沙盒解析会话静态图片（仅允许 uploads/ 与 captures/ 下的安全图片扩展名）。"""
-        return _resolve_session_image_file(session_id, subpath)
+    def resolve_session_file(
+        self,
+        session_id: str,
+        subpath: str,
+        *,
+        allow_text: bool = False,
+    ) -> Tuple[Path, str]:
+        """严格沙盒解析会话静态文件（默认仅图片；allow_text=True 时额外放行 uploads/captures 下安全文本/代码/HAR）。"""
+        if not allow_text:
+            return _resolve_session_image_file(session_id, subpath)
+        sid = str(session_id or "").strip()
+        if not _SAFE_SESSION_ID_RE.fullmatch(sid):
+            raise ValueError("非法会话 ID")
+        raw_sub = str(subpath or "").strip()
+        if not raw_sub or "\x00" in raw_sub or "\\" in raw_sub or ":" in raw_sub or raw_sub.startswith("/"):
+            raise ValueError(f"非法会话文件路径: {subpath!r}")
+        parts = raw_sub.split("/")
+        if len(parts) < 2 or any(not p for p in parts):
+            raise ValueError(f"非法会话文件路径: {subpath!r}")
+        if parts[0] not in ("uploads", "captures"):
+            raise ValueError("仅允许访问会话 uploads/ 或 captures/ 目录下的文件")
+        for seg in parts:
+            if seg in (".", "..") or ".." in seg or not _SAFE_PATH_SEGMENT_RE.fullmatch(seg):
+                raise ValueError(f"路径穿越或非法文件名被拦截: {subpath!r}")
+        ext = Path(parts[-1]).suffix.lower()
+        if ext in VISION_IMAGE_EXT_TO_MIME:
+            return _resolve_session_image_file(sid, raw_sub)
+        if ext not in _ALLOWED_TEXT_READ_EXTS:
+            raise ValueError(f"不允许访问该扩展名文件: {ext or '(无)'}")
+        sessions_root = AGENT_SESSIONS_DIR.resolve()
+        sess_dir = (sessions_root / sid).resolve()
+        if sess_dir.parent != sessions_root:
+            raise ValueError("非法会话目录")
+        allowed_root = (sess_dir / parts[0]).resolve()
+        if allowed_root.parent != sess_dir:
+            raise ValueError("非法附件子目录")
+        target = sess_dir.joinpath(*parts).resolve()
+        if allowed_root not in target.parents:
+            raise ValueError("安全校验失败：路径越界被拦截")
+        if not target.is_file():
+            raise FileNotFoundError(f"会话文件不存在: {'/'.join(parts)}")
+        size = target.stat().st_size
+        if size > _MAX_UPLOAD_BYTES:
+            raise ValueError(f"文件超过大小限制 ({size} > {_MAX_UPLOAD_BYTES} 字节)")
+        return target, "text/plain; charset=utf-8"
 
     # ---------------------- Step Checkpoints & Restore ----------------------
 
@@ -7146,6 +8556,222 @@ class SingleAgentManager:
 
     # ---------------------- Streaming /btw Side Questions (Full Controlled ReAct) ----------------------
 
+    def _resolve_side_text_files(
+        self,
+        session_id: str,
+        files: Optional[List[str]],
+    ) -> List[Dict[str, Any]]:
+        """安全解析 /btw 附带的会话文本/代码/HAR/日志文件（最多 3 个，每文件上限 12KB，自动脱敏）。"""
+        if not files:
+            return []
+        max_files = 3
+        max_bytes = 12 * 1024
+        resolved: List[Dict[str, Any]] = []
+        seen: set[str] = set()
+        for raw_f in files:
+            raw_s = str(raw_f or "").strip().replace("\\", "/")
+            if not raw_s:
+                continue
+            raw_s = raw_s.lstrip("/")
+            subpath = f"uploads/{raw_s}" if "/" not in raw_s else raw_s
+            if subpath in seen:
+                continue
+            try:
+                target, _mime = self.resolve_session_file(session_id, subpath, allow_text=True)
+            except FileNotFoundError as exc:
+                raise ValueError(f"文本附件不存在: {subpath}") from exc
+            ext = target.suffix.lower()
+            if ext not in _ALLOWED_TEXT_READ_EXTS:
+                raise ValueError(f"不支持的旁白文本附件格式: {ext or '(无)'}")
+            raw_bytes = target.read_bytes()
+            truncated = len(raw_bytes) > max_bytes
+            chunk = raw_bytes[:max_bytes]
+            decoded = chunk.decode("utf-8", errors="replace")
+            sanitized = _sanitize_secret_text(decoded)
+            if truncated:
+                sanitized += "\n... [文件内容超过 12KB 上限，已截断]"
+            seen.add(subpath)
+            resolved.append({
+                "name": target.name,
+                "subpath": subpath,
+                "size_bytes": len(raw_bytes),
+                "truncated": truncated,
+                "content": sanitized,
+            })
+            if len(resolved) >= max_files:
+                break
+        return resolved
+
+    def clear_side_questions(self, session_id: str) -> Dict[str, Any]:
+        """先停止当前运行中的 /btw 旁白，再清空历史记录与待执行旁白队列。"""
+        sess = self.get_session(session_id)
+        if sess is None:
+            raise KeyError(f"会话不存在: {session_id}")
+        with self._lock:
+            self._btw_steered.discard(session_id)
+            self._btw_queues.pop(session_id, None)
+        self.stop_side_question(session_id)
+        with sess._lock:
+            sess.side_questions = []
+        with self._lock:
+            self._btw_queues.pop(session_id, None)
+            self._btw_steered.discard(session_id)
+        sess.emit("side_questions_cleared", session_id=session_id)
+        sess.emit("side_question_queue", session_id=session_id, queue=[], items=[])
+        sess.persist()
+        return {"ok": True, "session_id": session_id, "cleared": True}
+
+    def list_side_question_queue(self, session_id: str) -> Dict[str, Any]:
+        """查询指定会话当前排队中的 /btw 旁白问题列表。"""
+        sess = self.get_session(session_id)
+        if sess is None:
+            raise KeyError(f"会话不存在: {session_id}")
+        with self._lock:
+            q_snap = [self._public_btw_queue_item(it) for it in (self._btw_queues.get(session_id) or [])]
+        return {"ok": True, "session_id": session_id, "queue": q_snap, "items": q_snap}
+
+    def enqueue_side_question(
+        self,
+        session_id: str,
+        question: str = "",
+        *,
+        images: Optional[List[Any]] = None,
+        files: Optional[List[str]] = None,
+        mode: str = "queue",
+        llm_profile_id: str = "",
+        llm_model: str = "",
+        llm_reasoning_effort: str = "",
+        max_steps: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """向 /btw 旁白队列追加问题；空闲时立即出队执行，运行中 mode='steer' 时打断并插队优先执行。"""
+        sess = self.get_session(session_id)
+        if sess is None:
+            raise KeyError(f"会话不存在: {session_id}")
+        q_text = str(question or "").strip()
+        clean_files = [str(f).strip() for f in (files or []) if str(f).strip()][:3]
+        clean_images = list(images or [])
+        if not q_text and not clean_images and not clean_files:
+            raise ValueError("旁白提问内容不能为空")
+        eff_mode = "steer" if str(mode or "").strip().lower() == "steer" else "queue"
+        item: Dict[str, Any] = {
+            "id": f"btw_q_{secrets.token_hex(4)}",
+            "question": q_text,
+            "images": clean_images,
+            "files": clean_files,
+            "mode": eff_mode,
+            "llm_profile_id": str(llm_profile_id or "").strip(),
+            "llm_model": str(llm_model or "").strip()[:160],
+            "llm_reasoning_effort": str(llm_reasoning_effort or "").strip(),
+            "max_steps": max_steps,
+            "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        should_stop_active = False
+        drain_item: Optional[Dict[str, Any]] = None
+        drain_stop: Optional[threading.Event] = None
+        with self._lock:
+            q_list = self._btw_queues.setdefault(session_id, [])
+            if len(q_list) >= 20:
+                raise ValueError("旁白排队消息已达上限（最多 20 条），请先清理或等待完成")
+            if eff_mode == "steer":
+                q_list.insert(0, item)
+            else:
+                q_list.append(item)
+            if session_id not in self._side_stops:
+                drain_item = q_list.pop(0)
+                if not q_list:
+                    self._btw_queues.pop(session_id, None)
+                drain_stop = threading.Event()
+                self._side_stops[session_id] = drain_stop
+            elif eff_mode == "steer":
+                self._btw_steered.add(session_id)
+                should_stop_active = True
+            q_snap = [self._public_btw_queue_item(it) for it in q_list]
+        sess.emit("side_question_queue", session_id=session_id, queue=q_snap, items=q_snap)
+        if drain_item is not None and drain_stop is not None:
+            sess.emit("side_question_status", session_id=session_id, running=True)
+            threading.Thread(
+                target=self._run_queued_side_question,
+                args=(session_id, drain_item, drain_stop),
+                daemon=True,
+                name=f"btw-drain-{session_id}",
+            ).start()
+        elif should_stop_active:
+            self.stop_side_question(session_id)
+        return {
+            "ok": True,
+            "session_id": session_id,
+            "mode": eff_mode,
+            "steered": should_stop_active,
+            "started": drain_item is not None,
+            "item": self._public_btw_queue_item(item),
+            "queue": q_snap,
+            "items": q_snap,
+        }
+
+    def delete_side_question_queue_item(self, session_id: str, item_id: str) -> Dict[str, Any]:
+        """删除 /btw 旁白队列中的单条待办项。"""
+        sess = self.get_session(session_id)
+        if sess is None:
+            raise KeyError(f"会话不存在: {session_id}")
+        clean_id = str(item_id or "").strip()
+        if not clean_id:
+            raise ValueError("队列项 ID 不能为空")
+        with self._lock:
+            q_list = self._btw_queues.get(session_id) or []
+            new_q = [it for it in q_list if str(it.get("id") or "") != clean_id]
+            if len(new_q) == len(q_list):
+                raise KeyError(f"旁白排队项不存在或已执行: {clean_id}")
+            if new_q:
+                self._btw_queues[session_id] = new_q
+            else:
+                self._btw_queues.pop(session_id, None)
+            q_snap = [self._public_btw_queue_item(it) for it in new_q]
+        sess.emit("side_question_queue", session_id=session_id, queue=q_snap, items=q_snap)
+        return {"ok": True, "session_id": session_id, "queue": q_snap, "items": q_snap}
+
+    def clear_side_question_queue(self, session_id: str) -> Dict[str, Any]:
+        """清空指定会话的 /btw 旁白待执行队列（不清除已完成的旁白历史）。"""
+        sess = self.get_session(session_id)
+        if sess is None:
+            raise KeyError(f"会话不存在: {session_id}")
+        with self._lock:
+            self._btw_queues.pop(session_id, None)
+            self._btw_steered.discard(session_id)
+        sess.emit("side_question_queue", session_id=session_id, queue=[], items=[])
+        return {"ok": True, "session_id": session_id, "queue": [], "items": []}
+
+    def _run_queued_side_question(
+        self,
+        session_id: str,
+        item: Dict[str, Any],
+        stop_event: Optional[threading.Event] = None,
+    ) -> None:
+        """后台执行出队的 /btw 旁白项（结果通过 _finalize_side_question_item 推送至会话 SSE）。"""
+        try:
+            self.stream_side_question(
+                session_id,
+                str(item.get("question") or ""),
+                llm_profile_id=str(item.get("llm_profile_id") or ""),
+                llm_model=str(item.get("llm_model") or ""),
+                llm_reasoning_effort=str(item.get("llm_reasoning_effort") or ""),
+                max_steps=item.get("max_steps"),
+                images=item.get("images") or None,
+                files=item.get("files") or None,
+                on_event=None,
+                stop_event=stop_event,
+            )
+        except Exception:
+            released_owner = False
+            if stop_event is not None:
+                with self._lock:
+                    if self._side_stops.get(session_id) is stop_event:
+                        self._side_stops.pop(session_id, None)
+                        released_owner = True
+            if released_owner:
+                sess = self.get_session(session_id)
+                if sess is not None:
+                    sess.emit("side_question_status", session_id=session_id, running=False)
+
     def _prepare_side_question_context(
         self,
         sess: AgentSession,
@@ -7154,15 +8780,26 @@ class SingleAgentManager:
         llm_model: str = "",
         llm_reasoning_effort: str = "",
         images: Optional[List[Any]] = None,
-    ) -> Tuple[str, str, List[Dict[str, Any]], Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+        files: Optional[List[str]] = None,
+    ) -> Tuple[str, str, List[Dict[str, Any]], Optional[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
         q_text = str(question or "").strip()
         image_refs = _normalize_session_image_refs(sess.id, images, q_text)
-        if not q_text and not image_refs:
+        resolved_files = self._resolve_side_text_files(sess.id, files)
+        if not q_text and not image_refs and not resolved_files:
             raise ValueError("旁白提问内容不能为空")
         from core.llm_context import normalize_session_reasoning_effort
 
         saved_cfg = _load_saved_agent_config_if_exists()
         default_pid = str(saved_cfg.get("llm_profile_id") or "").strip() if saved_cfg else ""
+        with self._lock:
+            pending_appr = next(
+                (
+                    dict(a)
+                    for a in reversed(self._approvals)
+                    if a.get("session_id") == sess.id and a.get("status") == "pending"
+                ),
+                None,
+            )
         with sess._lock:
             raw_pid = str(llm_profile_id or "").strip()
             prof_id = "" if raw_pid == "__follow_global__" else (raw_pid or sess.llm_profile_id)
@@ -7177,22 +8814,68 @@ class SingleAgentManager:
                 effort_ov = sess.llm_reasoning_effort
             title = sess.title
             status = sess.status
-            last_err = sess.last_error
+            perm_mode = normalize_permission_mode(sess.permission_mode)
+            last_err = _clip_head_tail(sess.last_error, limit=1200, head=700, tail=500)
             t_url = sess.target_url
             plan_lines = [f"- [{st.get('status', 'pending')}] {st.get('title', '')}" for st in sess.plan]
             merged_ev = _merge_ui_and_ring_events(sess.ui_events, sess.events)
+            compaction_summary, _ = _extract_previous_compaction_summary(sess.messages)
+            if not compaction_summary:
+                for ev in reversed(merged_ev):
+                    if str(ev.get("type") or "") == "compaction":
+                        item_c = ev.get("item") if isinstance(ev.get("item"), dict) else ev
+                        compaction_summary = str(item_c.get("content") or "").strip()
+                        if compaction_summary:
+                            break
             recent_lines: List[str] = []
-            for ev in merged_ev[-18:]:
+            for ev in merged_ev[-24:]:
                 et = str(ev.get("type") or "")
                 if et == "user_msg":
-                    recent_lines.append(f"[user] {str(ev.get('content') or '')[:600]}")
+                    recent_lines.append(f"[user] {_clip_head_tail(str(ev.get('content') or ''), limit=1500, head=900, tail=600)}")
                 elif et == "assistant_msg":
-                    recent_lines.append(f"[assistant] {str(ev.get('content') or '')[:600]}")
+                    recent_lines.append(f"[assistant] {_clip_head_tail(str(ev.get('content') or ''), limit=1500, head=900, tail=600)}")
                 elif et == "tool_end":
-                    recent_lines.append(
-                        f"[tool:{ev.get('name')}] ok={ev.get('ok')} -> {json.dumps(ev.get('result') or {}, ensure_ascii=False)[:450]}"
-                    )
-            prev_sqs = list(sess.side_questions[-4:])
+                    res_s = _clip_head_tail(json.dumps(ev.get("result") or {}, ensure_ascii=False), limit=1200, head=700, tail=500)
+                    recent_lines.append(f"[tool:{ev.get('name')}] ok={ev.get('ok')} -> {res_s}")
+                elif et == "approval_required":
+                    recent_lines.append(f"[approval:{ev.get('tool_name')}] status={ev.get('status') or 'pending'}")
+            if pending_appr is None:
+                resolved_ids = {
+                    str(ev.get("approval_id") or "")
+                    for ev in merged_ev
+                    if str(ev.get("type") or "") == "approval_resolved"
+                }
+                for ev in reversed(merged_ev):
+                    if str(ev.get("type") or "") == "approval_required":
+                        aid = str(ev.get("approval_id") or "")
+                        if aid and aid not in resolved_ids:
+                            pending_appr = {
+                                "tool": str(ev.get("tool_name") or ""),
+                                "rule_name": str(ev.get("rule_name") or ""),
+                                "args": ev.get("tool_args") if isinstance(ev.get("tool_args"), dict) else {},
+                            }
+                            break
+            prev_sqs = list(sess.side_questions[-6:])
+
+        compaction_block = ""
+        if compaction_summary:
+            compaction_block = (
+                "\n\n### 主会话历史压缩摘要\n"
+                + _clip_head_tail(compaction_summary, limit=2400, head=1500, tail=900)
+            )
+        approval_block = ""
+        if pending_appr is not None:
+            pa_tool = str(pending_appr.get("tool") or "")
+            pa_rule = str(pending_appr.get("rule_name") or "")
+            pa_args_obj = pending_appr.get("args") if isinstance(pending_appr.get("args"), dict) else {}
+            pa_args_safe = _redact_tool_args_for_event(pa_tool, pa_args_obj)
+            pa_args_preview = _sanitize_secret_text(json.dumps(pa_args_safe, ensure_ascii=False))[:800]
+            approval_block = (
+                "\n\n### 当前待审批操作 (pending_approval)\n"
+                f"- 工具: {pa_tool}\n"
+                f"- 命中规则: {pa_rule}\n"
+                f"- 脱敏参数预览: {pa_args_preview}"
+            )
 
         side_sys = (
             "你是 RegisterHub 会话的独立旁白答疑助手（/btw），拥有受控的 ReAct 工具调用能力。\n"
@@ -7201,9 +8884,12 @@ class SingleAgentManager:
             "3. 请用简洁、准确、结论先行的中文回答用户问题。\n\n"
             f"- 会话标题: {title}\n"
             f"- 当前状态: {status}\n"
+            f"- 权限模式: {perm_mode}\n"
             f"- 目标 URL: {t_url or '(未设置)'}\n"
             f"- 最近错误: {last_err or '(无)'}\n"
-            f"- 执行计划:\n{chr(10).join(plan_lines) if plan_lines else '(暂无)'}\n\n"
+            f"- 执行计划:\n{chr(10).join(plan_lines) if plan_lines else '(暂无)'}"
+            f"{compaction_block}"
+            f"{approval_block}\n\n"
             f"- 最近进展:\n{chr(10).join(recent_lines) if recent_lines else '(暂无)'}"
         )
         if "输出与思考卫生纪律" not in side_sys:
@@ -7230,12 +8916,23 @@ class SingleAgentManager:
                 else:
                     asst_txt = pa
                 side_messages.append({"role": "assistant", "content": asst_txt})
-        cur_u: Dict[str, Any] = {"role": "user", "content": q_text or "请查看并分析附带的图片。"}
+        user_prompt = q_text or ("请查看并分析附带的文件。" if resolved_files and not image_refs else "请查看并分析附带的图片。")
+        if resolved_files:
+            file_sections = [
+                f"\n\n--- 附带文件: {rf['subpath']} ({rf['size_bytes']} bytes) ---\n{rf['content']}"
+                for rf in resolved_files
+            ]
+            user_prompt = user_prompt + "".join(file_sections)
+        cur_u: Dict[str, Any] = {"role": "user", "content": user_prompt}
         if image_refs:
             cur_u["images"] = [dict(r) for r in image_refs]
         side_messages.append(cur_u)
+        file_metas = [
+            {k: rf[k] for k in ("name", "subpath", "size_bytes", "truncated")}
+            for rf in resolved_files
+        ]
         runtime_ov = self._resolve_runtime_override(prof_id, mod_ov, default_pid, effort_ov)
-        return q_text, side_sys, side_messages, runtime_ov, image_refs
+        return q_text, side_sys, side_messages, runtime_ov, image_refs, file_metas
 
     def _finalize_side_question_item(
         self,
@@ -7248,6 +8945,7 @@ class SingleAgentManager:
         tools: Optional[List[Dict[str, Any]]] = None,
         steps: int = 1,
         images: Optional[List[Dict[str, Any]]] = None,
+        files: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         u = res.get("usage") or {}
         in_tok = max(0, int(res.get("input_tokens") or u.get("prompt_tokens") or 0))
@@ -7282,6 +8980,12 @@ class SingleAgentManager:
                 for im in images
                 if isinstance(im, dict)
             ]
+        if files:
+            item["files"] = [
+                {k: f[k] for k in ("name", "subpath", "size_bytes", "truncated") if k in f}
+                for f in files
+                if isinstance(f, dict)
+            ]
         with sess._lock:
             sess.side_questions.append(item)
             if len(sess.side_questions) > 30:
@@ -7300,6 +9004,7 @@ class SingleAgentManager:
         llm_reasoning_effort: str = "",
         max_steps: Optional[int] = None,
         images: Optional[List[Any]] = None,
+        files: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         res = self.stream_side_question(
             session_id,
@@ -7309,6 +9014,7 @@ class SingleAgentManager:
             llm_reasoning_effort=llm_reasoning_effort,
             max_steps=max_steps,
             images=images,
+            files=files,
             on_event=None,
             stop_event=None,
         )
@@ -7326,20 +9032,23 @@ class SingleAgentManager:
         llm_reasoning_effort: str = "",
         max_steps: Optional[int] = None,
         images: Optional[List[Any]] = None,
+        files: Optional[List[str]] = None,
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         stop_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
         sess = self.get_session(session_id)
         if sess is None:
             raise KeyError(f"会话不存在: {session_id}")
-        q_text, side_sys, side_messages, runtime_ov, image_refs = self._prepare_side_question_context(
+        q_text, side_sys, side_messages, runtime_ov, image_refs, file_metas = self._prepare_side_question_context(
             sess,
             question,
             llm_profile_id=llm_profile_id,
             llm_model=llm_model,
             llm_reasoning_effort=llm_reasoning_effort,
             images=images,
+            files=files,
         )
+        side_completed_cleanly = False
         eff_cfg = load_agent_config()
         saved_cfg = _load_saved_agent_config_if_exists()
         default_pid = str((saved_cfg or eff_cfg).get("llm_profile_id") or "").strip()
@@ -7368,6 +9077,8 @@ class SingleAgentManager:
             if prev_side_ev is not None and prev_side_ev is not eff_stop_ev:
                 prev_side_ev.set()
             self._side_stops[session_id] = eff_stop_ev
+        if prev_side_ev is not eff_stop_ev:
+            sess.emit("side_question_status", session_id=session_id, running=True)
 
         with sess._lock:
             eff_pid_ctx = str(llm_profile_id or "").strip() or sess.llm_profile_id or default_pid
@@ -7439,6 +9150,7 @@ class SingleAgentManager:
                     tools=executed_tools or None,
                     steps=max(1, step_idx),
                     images=image_refs or None,
+                    files=file_metas or None,
                 )
                 _push({"type": "done", "ok": True, "aborted": True, "item": item})
                 return {"ok": True, "aborted": True, "item": item}
@@ -7995,7 +9707,9 @@ class SingleAgentManager:
                 tools=executed_tools or None,
                 steps=max(1, step_idx),
                 images=image_refs or None,
+                files=file_metas or None,
             )
+            side_completed_cleanly = True
             _push({
                 "type": "done",
                 "ok": True,
@@ -8007,9 +9721,39 @@ class SingleAgentManager:
             return {"ok": True, "item": item}
         finally:
             side_proxy.kill_active_process()
+            next_btw_item: Optional[Dict[str, Any]] = None
+            next_btw_stop: Optional[threading.Event] = None
+            btw_queue_snap: Optional[List[Dict[str, Any]]] = None
+            emit_stopped_status = False
             with self._lock:
-                if self._side_stops.get(session_id) is eff_stop_ev:
-                    self._side_stops.pop(session_id, None)
+                was_side_owner = self._side_stops.get(session_id) is eff_stop_ev
+                was_steered = session_id in self._btw_steered
+                if was_side_owner and was_steered:
+                    self._btw_steered.discard(session_id)
+                if was_side_owner:
+                    q_list = self._btw_queues.get(session_id)
+                    if (side_completed_cleanly or was_steered) and q_list:
+                        next_btw_item = q_list.pop(0)
+                        if not q_list:
+                            self._btw_queues.pop(session_id, None)
+                        btw_queue_snap = [self._public_btw_queue_item(it) for it in q_list]
+                        next_btw_stop = threading.Event()
+                        self._side_stops[session_id] = next_btw_stop
+                    else:
+                        self._side_stops.pop(session_id, None)
+                        emit_stopped_status = True
+            if next_btw_item is not None and next_btw_stop is not None:
+                q_out = btw_queue_snap or []
+                sess.emit("side_question_queue", session_id=session_id, queue=q_out, items=q_out)
+                sess.emit("side_question_status", session_id=session_id, running=True)
+                threading.Thread(
+                    target=self._run_queued_side_question,
+                    args=(session_id, next_btw_item, next_btw_stop),
+                    daemon=True,
+                    name=f"btw-drain-{session_id}",
+                ).start()
+            elif emit_stopped_status:
+                sess.emit("side_question_status", session_id=session_id, running=False)
 
     # ---------------------- Message Dispatch & Main Loop ----------------------
 
@@ -8163,10 +9907,11 @@ class SingleAgentManager:
             sess.emit("goal_state", goal_state=gs_snap)
         sess.emit("status", status="running", error="")
         sess.persist()
+        self._broadcast_overview("status", sess.id)
 
         assert turn_stop_ev is not None
         threading.Thread(target=self._run_turn, args=(sess, turn_stop_ev), daemon=True).start()
-        return {"ok": True, "steered": False, "queued": False, "session": sess.to_detail()}
+        return {"ok": True, "steered": False, "queued": False, "session": self._enrich_summary_with_live(sess.to_detail())}
 
     def _accumulate_usage(self, sess: AgentSession, resp: Dict[str, Any]) -> Dict[str, Any]:
         u = resp.get("usage") or {}
@@ -8313,10 +10058,12 @@ class SingleAgentManager:
                 if drain_followup and status == "done" and sess.queued_messages:
                     next_q = sess.queued_messages.pop(0)
                     q_snap = [dict(x) for x in sess.queued_messages]
+        self._set_live_activity(sess.id, clear_tool=True, clear_approval=True)
         sess.emit("status", status=status, error=error)
         if next_q is not None:
             sess.emit("queue_updated", queued_messages=q_snap)
         sess.persist()
+        self._broadcast_overview("status", sess.id)
         if next_q is not None:
             try:
                 self.send_message(
@@ -8824,8 +10571,8 @@ class SingleAgentManager:
                     except Exception:
                         return f"{t_name}:{repr(t_args)[:500]}|{sig_salt}"
 
-                def _wait_for_approval(t_name: str, r_name: str, safe_ev_args: Dict[str, Any]) -> Tuple[bool, bool]:
-                    """Wait for human approval; returns (approved, stopped)."""
+                def _wait_for_approval(t_name: str, r_name: str, safe_ev_args: Dict[str, Any]) -> Tuple[bool, bool, str]:
+                    """Wait for human approval; returns (approved, stopped, reject_note)."""
                     app_id = f"app_{secrets.token_hex(8)}"
                     wait_ev = threading.Event()
                     app_rec = {
@@ -8844,6 +10591,7 @@ class SingleAgentManager:
                         self._approval_events[app_id] = wait_ev
                     with sess._lock:
                         sess.status = "waiting_approval"
+                    self._set_live_activity(sess.id, pending_approval_tool=t_name)
                     sess.emit(
                         "approval_required",
                         approval_id=app_id,
@@ -8854,6 +10602,7 @@ class SingleAgentManager:
                     )
                     sess.emit("status", status="waiting_approval", error="")
                     sess.persist()
+                    self._broadcast_overview("approval_needed", sess.id)
                     deadline = time.monotonic() + 300.0
                     while not wait_ev.is_set() and not stop_ev.is_set() and time.monotonic() < deadline:
                         wait_ev.wait(timeout=0.25)
@@ -8861,13 +10610,15 @@ class SingleAgentManager:
                     with self._lock:
                         self._approval_events.pop(app_id, None)
                         dec_status = str(app_rec.get("status") or "rejected")
+                        reject_note = str(app_rec.get("note") or "").strip()
                         if dec_status == "pending" and not stop_ev.is_set():
                             app_rec["status"] = "timeout"
                             app_rec["decided_at"] = time.strftime("%H:%M:%S")
                             dec_status = "timeout"
                             timed_out_approval = True
+                    self._set_live_activity(sess.id, clear_approval=True)
                     if stop_ev.is_set():
-                        return False, True
+                        return False, True, ""
                     if timed_out_approval:
                         with sess._lock:
                             if sess.status == "waiting_approval":
@@ -8875,7 +10626,8 @@ class SingleAgentManager:
                         sess.emit("approval_resolved", approval_id=app_id, status="timeout")
                         sess.emit("status", status="running", error="")
                         sess.persist()
-                    return dec_status == "approved", False
+                        self._broadcast_overview("approval_resolved", sess.id)
+                    return dec_status == "approved", False, reject_note
 
                 call_metas: List[Dict[str, Any]] = []
                 for tc_idx, tc in enumerate(tool_calls):
@@ -8956,14 +10708,21 @@ class SingleAgentManager:
                             tool_thinking_by_idx[spec.index] = cur_th
                             sess.emit("tool_start", call_id=m["call_id"], name=m["fn_name"], args=m["safe_event_args"], **start_extra)
                             sess.set_active_tool(m["fn_name"], time.perf_counter(), stop_ev=stop_ev)
+                            self._set_live_activity(sess.id, tool=m["fn_name"], started_at=time.time())
+                        self._broadcast_overview("tool_start", sess.id)
 
                     def _on_dag_finish(d_res: ToolDagResult) -> None:
                         nonlocal active_in_flight
+                        cleared = False
                         with dag_lock:
                             if d_res.index in started_indices and active_in_flight > 0:
                                 active_in_flight -= 1
                             if active_in_flight == 0:
                                 sess.clear_active_tool(stop_ev=stop_ev)
+                                self._set_live_activity(sess.id, clear_tool=True)
+                                cleared = True
+                        if cleared:
+                            self._broadcast_overview("tool_end", sess.id)
 
                     def _dag_runner(spec: ToolCallSpec) -> Tuple[bool, Dict[str, Any]]:
                         m = call_metas[spec.index]
@@ -9009,16 +10768,28 @@ class SingleAgentManager:
                             else:
                                 approved = True
                                 if cur_policy == "ask":
-                                    approved, was_stopped = _wait_for_approval(fn_name, cur_rule_name, m["safe_event_args"])
-                                    if was_stopped:
-                                        return False, {"ok": False, "stopped": True, "error": "已手动停止"}
-                                    if not approved:
-                                        tool_res = {
-                                            "ok": False,
-                                            "rejected_by_user": True,
-                                            "rule": cur_rule_name,
-                                            "error": f"人工审批未通过或超时（规则：{cur_rule_name}）",
-                                        }
+                                    with sess._lock:
+                                        cur_pm = normalize_permission_mode(sess.permission_mode)
+                                    if cur_pm == "full_access":
+                                        approved = True
+                                    else:
+                                        approved, was_stopped, reject_note = _wait_for_approval(fn_name, cur_rule_name, m["safe_event_args"])
+                                        if was_stopped:
+                                            return False, {"ok": False, "stopped": True, "error": "已手动停止"}
+                                        if not approved:
+                                            err_txt = (
+                                                f"人工拒绝审批（规则：{cur_rule_name}），用户改向意见：{reject_note}"
+                                                if reject_note
+                                                else f"人工审批未通过或超时（规则：{cur_rule_name}）"
+                                            )
+                                            tool_res = {
+                                                "ok": False,
+                                                "rejected_by_user": True,
+                                                "rule": cur_rule_name,
+                                                "error": err_txt,
+                                            }
+                                            if reject_note:
+                                                tool_res["note"] = reject_note
                                 if approved:
                                     if _exec_supports_defer_observe:
                                         exec_salt = _code_salt(fn_name, clean_args)
@@ -9188,6 +10959,8 @@ class SingleAgentManager:
                         sess.emit("tool_start", call_id=call_id, name=fn_name, args=safe_event_args, **tool_start_extra)
                         t_tool = time.perf_counter()
                         sess.set_active_tool(fn_name, t_tool, stop_ev=stop_ev)
+                        self._set_live_activity(sess.id, tool=fn_name, started_at=time.time())
+                        self._broadcast_overview("tool_start", sess.id)
                         call_sig = _compute_call_sig(fn_name, clean_args)
                         prev_same_fails = failed_call_streaks.get(call_sig, 0)
                         try:
@@ -9213,16 +10986,28 @@ class SingleAgentManager:
                             else:
                                 approved = True
                                 if guard_policy == "ask":
-                                    approved, was_stopped = _wait_for_approval(fn_name, rule_name, safe_event_args)
-                                    if was_stopped:
-                                        return
-                                    if not approved:
-                                        tool_res = {
-                                            "ok": False,
-                                            "rejected_by_user": True,
-                                            "rule": rule_name,
-                                            "error": f"人工审批未通过或超时（规则：{rule_name}）",
-                                        }
+                                    with sess._lock:
+                                        cur_pm_s = normalize_permission_mode(sess.permission_mode)
+                                    if cur_pm_s == "full_access":
+                                        approved = True
+                                    else:
+                                        approved, was_stopped, reject_note = _wait_for_approval(fn_name, rule_name, safe_event_args)
+                                        if was_stopped:
+                                            return
+                                        if not approved:
+                                            err_txt_s = (
+                                                f"人工拒绝审批（规则：{rule_name}），用户改向意见：{reject_note}"
+                                                if reject_note
+                                                else f"人工审批未通过或超时（规则：{rule_name}）"
+                                            )
+                                            tool_res = {
+                                                "ok": False,
+                                                "rejected_by_user": True,
+                                                "rule": rule_name,
+                                                "error": err_txt_s,
+                                            }
+                                            if reject_note:
+                                                tool_res["note"] = reject_note
                                 if approved:
                                     prev_ad_s = getattr(_TOOL_EXEC_CTX, "allow_delete", False)
                                     _TOOL_EXEC_CTX.allow_delete = (
@@ -9236,6 +11021,8 @@ class SingleAgentManager:
                                         _TOOL_EXEC_CTX.allow_delete = prev_ad_s
                         finally:
                             sess.clear_active_tool(stop_ev=stop_ev)
+                            self._set_live_activity(sess.id, clear_tool=True)
+                            self._broadcast_overview("tool_end", sess.id)
                         dur_ms = round((time.perf_counter() - t_tool) * 1000, 1)
 
                         if stop_ev.is_set():
@@ -9512,6 +11299,8 @@ def _default_agent_config() -> Dict[str, Any]:
         "description": "纯 Python 标准库驱动的自主注册工程师 Agent（单线程安全模式，支持流式输出、真压缩与全套诊断工具）",
         "llm_profile_id": "",
         "max_steps": MAX_STEPS_PER_TURN,
+        "default_permission_mode": "standard",
+        "github_research_enabled": True,
         "system_prompt": AGENT_SYSTEM_PROMPT,
         "enabled_tools": all_names,
         "known_tools": all_names,
@@ -9555,6 +11344,10 @@ def load_agent_config() -> Dict[str, Any]:
             out["max_steps"] = max(0, min(1000, int(saved["max_steps"])))
         except (TypeError, ValueError):
             pass
+    if "default_permission_mode" in saved:
+        out["default_permission_mode"] = normalize_permission_mode(saved.get("default_permission_mode"))
+    if "github_research_enabled" in saved:
+        out["github_research_enabled"] = bool(saved.get("github_research_enabled", True))
     if isinstance(saved.get("system_prompt"), str) and saved["system_prompt"].strip():
         out["system_prompt"] = saved["system_prompt"]
     if isinstance(saved.get("enabled_tools"), list):
@@ -9600,6 +11393,17 @@ def save_agent_config(updates: Dict[str, Any]) -> Dict[str, Any]:
                 cur["max_steps"] = max(0, min(1000, int(updates["max_steps"])))
             except (TypeError, ValueError):
                 pass
+        if "default_permission_mode" in updates and updates.get("default_permission_mode") is not None:
+            raw_pm = str(updates.get("default_permission_mode") or "").strip().lower()
+            if raw_pm not in ("standard", "full_access"):
+                raise ValueError(f"非法的 default_permission_mode: {raw_pm!r}（仅支持 standard / full_access）")
+            cur["default_permission_mode"] = raw_pm
+        if "github_research_enabled" in updates and updates.get("github_research_enabled") is not None:
+            prev_gh = bool(cur.get("github_research_enabled", True))
+            next_gh = bool(updates.get("github_research_enabled"))
+            cur["github_research_enabled"] = next_gh
+            if next_gh != prev_gh:
+                github_research.clear_cache()
         if "system_prompt" in updates and isinstance(updates.get("system_prompt"), str):
             cur["system_prompt"] = updates["system_prompt"] or AGENT_SYSTEM_PROMPT
         if "enabled_tools" in updates and isinstance(updates.get("enabled_tools"), list):

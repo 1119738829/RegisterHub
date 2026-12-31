@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, Languages, ListChecks, Monitor, Moon, Palette, Sun } from 'lucide-react';
+import { playSoftChime, requestDesktopNotifyPermission, saveAgentNotifyPref } from '../lib/agentNotify';
 import { useI18n, type LanguageMode } from '../lib/i18n';
 import {
   PALETTE_PRESETS,
@@ -301,6 +302,30 @@ export function PreferencesPopover({
                 checked={prefs.autoRefresh}
                 onChange={(autoRefresh) => onChange({ autoRefresh })}
                 ariaLabel={t('切换 15 秒自动刷新', 'Toggle 15s auto-refresh')}
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2.5">
+              <div>
+                <div className="text-xs font-medium text-[var(--text-primary)]">
+                  {t('待审批桌面提醒与提示音', 'Approval Alerts & Chime')}
+                </div>
+                <div className="text-[10.5px] text-zinc-400 dark:text-zinc-500">
+                  {t('后台会话等待审批时弹出本地通知并轻响', 'Local notification & soft chime on background approvals')}
+                </div>
+              </div>
+              <ToggleSwitch
+                size="sm"
+                checked={Boolean(prefs.desktopNotifyOnApproval)}
+                onChange={(next) => {
+                  onChange({ desktopNotifyOnApproval: next });
+                  saveAgentNotifyPref(next);
+                  if (next) {
+                    void requestDesktopNotifyPermission();
+                    playSoftChime('attention');
+                  }
+                }}
+                ariaLabel={t('切换待审批桌面提醒与提示音', 'Toggle approval alerts and chime')}
               />
             </div>
 

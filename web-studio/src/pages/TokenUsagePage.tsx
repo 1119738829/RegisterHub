@@ -11,7 +11,7 @@ export function TokenUsagePage({
   onInspectLogs?: (query: string) => void;
 }) {
   return (
-    <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden">
+    <div className="flex h-full min-h-0 flex-1 flex-col overflow-y-auto lg:overflow-hidden">
       <LlmUsagePanel
         refreshTick={refreshTick}
         onNavigate={onNavigate}

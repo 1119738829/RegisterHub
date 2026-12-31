@@ -14,6 +14,7 @@ import {
   KeyRound,
   Languages,
   LayoutDashboard,
+  Loader2,
   Mail,
   Moon,
   Network,
@@ -84,6 +85,8 @@ export function AppShell({
   prefs,
   onUpdatePrefs,
   health,
+  agentRunningCount = 0,
+  agentWaitingApprovalCount = 0,
   onOpenCmd,
   onOpenOnboarding,
   onPreloadOnboarding,
@@ -101,6 +104,8 @@ export function AppShell({
   health: ServicesHealthResponse | null;
   activeJobs?: number;
   retriableCount?: number;
+  agentRunningCount?: number;
+  agentWaitingApprovalCount?: number;
   onOpenCmd: () => void;
   onOpenOnboarding?: () => void;
   onPreloadOnboarding?: () => void;
@@ -123,8 +128,8 @@ export function AppShell({
     return () => media.removeEventListener('change', resize);
   }, []);
   useEffect(() => setNavOpen(false), [route, narrow]);
-  // 在手机上切换设置页或会话，不占用桌面侧栏宽度，也不改桌面偏好。
-  const mobileDrawer = narrow && !tourOpen && (meta?.edition === 'mother' || route === 'agent');
+  // 在手机上切换任意页面统一使用抽屉侧栏，不占用桌面侧栏宽度，也不改桌面偏好。
+  const mobileDrawer = narrow && !tourOpen;
   const collapsed = tourOpen ? false : mobileDrawer ? !navOpen : prefs.sidebarCollapsed;
   const toggleSidebar = React.useCallback(() => {
     if (tourOpen) return;
@@ -253,10 +258,18 @@ export function AppShell({
         </div>
         {visible.map((item) => {
           const active = route === item.id;
+          const isAgentNav = item.id === 'agent';
+          const hasAgentApproval = isAgentNav && agentWaitingApprovalCount > 0;
+          const hasAgentRunning = isAgentNav && !hasAgentApproval && agentRunningCount > 0;
+          const navTooltipLabel = hasAgentApproval
+            ? `${heading} · ${item.label} (${t(`待审批 ${agentWaitingApprovalCount}`, `${agentWaitingApprovalCount} approval`)})`
+            : hasAgentRunning
+              ? `${heading} · ${item.label} (${t(`运行中 ${agentRunningCount}`, `${agentRunningCount} running`)})`
+              : `${heading} · ${item.label}`;
           return (
             <InstantTooltip
               key={item.id}
-              label={`${heading} · ${item.label}`}
+              label={navTooltipLabel}
               side="right"
               disabled={!collapsed}
               className="w-full"
@@ -268,10 +281,11 @@ export function AppShell({
                   if (mobileDrawer) setNavOpen(false);
                   onNavigate(item.id);
                 }}
-                aria-label={collapsed ? `${heading} · ${item.label}` : undefined}
+                aria-label={collapsed ? navTooltipLabel : undefined}
                 aria-current={active ? 'page' : undefined}
                 className={cn(
-                  'relative flex h-8 w-full items-center gap-2.5 overflow-hidden rounded-lg pr-2.5 text-[13px] leading-5 font-medium transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)]/50 cursor-pointer',
+                  'relative flex min-h-[40px] w-full items-center gap-2.5 rounded-lg py-1.5 pr-2.5 text-[13px] leading-5 font-medium transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)]/50 md:h-8 md:min-h-0 md:py-0 cursor-pointer',
+                  collapsed ? 'overflow-visible' : 'overflow-hidden',
                   floating ? 'pl-[13px]' : 'pl-[14px]',
                   active
                     ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent-text)]'
@@ -286,6 +300,20 @@ export function AppShell({
                 )}
                 <span className="relative flex h-4 w-4 shrink-0 items-center justify-center">
                   {item.icon}
+                  {collapsed && hasAgentApproval && (
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute -top-1.5 -right-1.5 flex h-3.5 min-w-[14px] items-center justify-center rounded-full bg-amber-500 px-1 font-mono text-[9px] leading-none font-bold text-white ring-2 ring-[var(--bg-mantle)]"
+                    >
+                      {agentWaitingApprovalCount > 9 ? '9+' : agentWaitingApprovalCount}
+                    </span>
+                  )}
+                  {collapsed && hasAgentRunning && (
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-sky-500 ring-2 ring-[var(--bg-mantle)]"
+                    />
+                  )}
                 </span>
                 <span
                   aria-hidden={collapsed}
@@ -297,6 +325,27 @@ export function AppShell({
                   )}
                 >
                   <span className="min-w-0 flex-1 truncate text-left">{item.label}</span>
+                  {hasAgentApproval && (
+                    <span
+                      title={t(`${agentWaitingApprovalCount} 个会话等待审批`, `${agentWaitingApprovalCount} awaiting approval`)}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-500/18 px-1.5 py-0.5 font-mono text-[10px] leading-none font-semibold tabular-nums text-amber-700 dark:text-amber-300"
+                    >
+                      <span className="relative flex h-1.5 w-1.5">
+                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-400 opacity-75" />
+                        <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-amber-500" />
+                      </span>
+                      <span>{agentWaitingApprovalCount}</span>
+                    </span>
+                  )}
+                  {hasAgentRunning && (
+                    <span
+                      title={t(`${agentRunningCount} 个会话运行中`, `${agentRunningCount} running`)}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-full bg-sky-500/14 px-1.5 py-0.5 font-mono text-[10px] leading-none font-semibold tabular-nums text-sky-700 dark:text-sky-300"
+                    >
+                      <Loader2 className="h-2.5 w-2.5 animate-spin text-sky-500" />
+                      <span>{agentRunningCount}</span>
+                    </span>
+                  )}
                 </span>
               </button>
             </InstantTooltip>
@@ -346,7 +395,7 @@ export function AppShell({
         : rawMetaRoute;
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <div className="flex h-[100dvh] w-full max-w-full overflow-hidden overflow-x-clip bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* 左侧导航栏（Mantle 第二层表面，280ms Spring 缓出 + 图标零位移） */}
       {mobileDrawer && navOpen && (
         <button type="button" aria-label={t('关闭导航', 'Close navigation')}
@@ -381,7 +430,10 @@ export function AppShell({
             <InstantTooltip label={t('返回仪表盘', 'Back to Dashboard')} side="right" disabled={!collapsed} className="w-full min-w-0">
               <button
                 type="button"
-                onClick={() => onNavigate('dashboard')}
+                onClick={() => {
+                  if (mobileDrawer) setNavOpen(false);
+                  onNavigate('dashboard');
+                }}
                 aria-label={t('返回仪表盘', 'Back to Dashboard')}
                 className="flex w-full min-w-0 items-center gap-2.5 rounded-lg py-0.5 text-left transition-opacity hover:opacity-85 focus:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/70 cursor-pointer"
               >
@@ -412,12 +464,15 @@ export function AppShell({
           </nav>
 
           {/* 底部紧凑水电心跳卡 + 版本（平滑 grid-rows 收展，零瞬切） */}
-          <div className="shrink-0 border-t border-zinc-200/80 p-2 dark:border-zinc-800/80">
+          <div className="shrink-0 border-t border-zinc-200/80 p-2 pb-safe dark:border-zinc-800/80">
             <div data-tour="sidebar-heartbeat">
               <ServiceHeartbeatCard
                 health={health}
                 collapsed={collapsed}
-                onOpenServices={() => onNavigate('services')}
+                onOpenServices={() => {
+                  if (mobileDrawer) setNavOpen(false);
+                  onNavigate('services');
+                }}
               />
             </div>
             <div
@@ -430,7 +485,7 @@ export function AppShell({
               <div className="overflow-hidden">
                 <div className="flex w-full items-center justify-between whitespace-nowrap px-1 text-[11px] text-zinc-500 dark:text-zinc-400">
                   <span className="font-mono">v{meta?.version || '3.1.0'}</span>
-                  {meta?.edition === 'mother' && !f?.demo_mode ? (
+                  {meta && ['mother', 'pro', 'community'].includes(meta.edition) && !f?.demo_mode ? (
                     <button
                       type="button"
                       title={t('控制台访问密码', 'Console password')}
@@ -467,9 +522,9 @@ export function AppShell({
 
       {/* 右侧单屏主画布 */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-        {/* 48px 顶栏 */}
-        <header className="z-30 flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]/90 px-2 backdrop-blur-md sm:gap-3 sm:px-4">
-          <div className="flex min-w-0 items-center gap-2.5">
+        {/* 44px 移动 / 48px 桌面顶栏 */}
+        <header className="z-30 flex h-11 w-full min-w-0 shrink-0 items-center justify-between gap-1.5 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]/90 px-2 backdrop-blur-md sm:h-12 sm:gap-3 sm:px-4">
+          <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-2.5">
             <InstantTooltip
               label={collapsed ? t('展开侧边栏', 'Expand sidebar') : t('收起侧边栏', 'Collapse sidebar')}
               shortcut="⌘B"
@@ -509,7 +564,7 @@ export function AppShell({
                 </h1>
                 <Badge
                   tone={meta?.edition === 'community' ? 'emerald' : meta?.edition === 'pro' ? 'violet' : 'neutral'}
-                  className={cn('shrink-0 whitespace-nowrap', mobileDrawer && 'hidden!')}
+                  className={cn('hidden shrink-0 whitespace-nowrap sm:inline-flex', mobileDrawer && 'hidden!')}
                 >
                   {meta?.edition === 'community'
                     ? t('开源社区版', 'Community')
@@ -528,7 +583,7 @@ export function AppShell({
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-1 sm:gap-2">
             {f?.demo_mode && (
               <a
                 href={f.github_url || 'https://github.com/waw666waw666/RegisterHub'}
@@ -565,7 +620,10 @@ export function AppShell({
                 type="button"
                 onClick={onRefresh}
                 aria-label={t('刷新数据', 'Refresh data')}
-                className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-[color,background-color,transform] duration-100 hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] active:translate-y-px focus:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/70 cursor-pointer"
+                className={cn(
+                  'relative h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-[color,background-color,transform] duration-100 hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] active:translate-y-px focus:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/70 cursor-pointer',
+                  route === 'agent' ? 'hidden sm:flex' : 'flex'
+                )}
               >
                 <RefreshCw className={cn('h-3.5 w-3.5', refreshing && 'animate-spin')} />
                 {prefs.autoRefresh && (
@@ -584,7 +642,7 @@ export function AppShell({
                   onClick={onOpenOnboarding}
                   onMouseEnter={onPreloadOnboarding}
                   aria-label={t('实操引导向导', 'Onboarding tour')}
-                  className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/70 cursor-pointer"
+                  className="hidden h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/70 md:inline-flex cursor-pointer"
                 >
                   <Compass className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                   <span className="hidden xl:inline">{t('向导', 'Tour')}</span>
@@ -628,8 +686,8 @@ export function AppShell({
           </div>
         </header>
 
-        {/* 主内容区（严格 100% 视窗高度，零外层滚动） */}
-        <main className={cn('flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden', isFullBleed ? 'p-2.5' : 'p-3')}>
+        {/* 主内容区（严格 100% 视窗高度，零外层滚动；移动端 AI 对话全宽铺满） */}
+        <main className={cn('flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden', isFullBleed ? 'p-0 sm:p-2.5' : 'p-2 sm:p-3')}>
           <div className="mx-auto flex h-full min-h-0 w-full max-w-none flex-1 flex-col overflow-hidden">
             <div key={route} className="anim-view-in flex h-full min-h-0 flex-1 flex-col overflow-hidden">
               {children}

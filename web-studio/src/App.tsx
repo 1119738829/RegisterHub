@@ -10,9 +10,21 @@ import {
   useEffect,
   useRef,
   useState,
+  useSyncExternalStore,
 } from 'react';
+import { AlertTriangle } from 'lucide-react';
 import { ApiError, apiFetch, getAuthToken, onAccessChange, onUnauthorized, setAuthToken } from './lib/api';
 import { accessLabel, accessMode, type VerifiedAccess } from './lib/consoleAccess';
+import { extractQuickLoginCodeFromSearch } from './lib/qrSvg';
+import { loadAgentNotifyPref, NOTIFY_PREF_EVENT, notifyAgentEvent } from './lib/agentNotify';
+import {
+  buildDynamicDocumentTitle,
+  getGlobalSessionsSnapshot,
+  onGlobalApprovalNeeded,
+  shouldNotifyApprovalNow,
+  startGlobalSessionLive,
+  subscribeGlobalSessions,
+} from './lib/sessionLiveStore';
 import { getViewCache, setViewCache } from './lib/cache';
 import { getCurrentLang, getEditionDocumentTitle, I18nProvider, useI18n } from './lib/i18n';
 import { applyThemeToDom, loadPrefs, savePrefs, type StudioPrefs } from './lib/theme';
@@ -32,7 +44,8 @@ import { AppShell } from './components/AppShell';
 import { CommandPalette } from './components/CommandPalette';
 import { LoginScreen } from './components/LoginScreen';
 import { hasCompletedSpotlightTour, SpotlightTour } from './components/OnboardingGuide';
-import { ConfirmProvider, ToastProvider } from './components/UiPrimitives';
+import { ConfirmProvider, ToastProvider, useToast } from './components/UiPrimitives';
+import { ConsoleAccessNoticeContext } from './pages/ConsoleAccessPage';
 import type { FleetTab } from './pages/FleetPage';
 import type { MailHubTab } from './pages/MailHubPage';
 import type { AssetsTab } from './pages/AssetsHubPage';
@@ -302,9 +315,74 @@ function writeRouteUrl(target: string, replace = false): void {
   }
 }
 
+// 启动时一次性捕获并立即从地址栏剥离 ?ql=，兼容 React StrictMode 双挂载且避免单次码滞留历史/Referer
+let pendingBootQuickCode: string | null = null;
+let bootQuickLoginPromise: Promise<{ ok: boolean; error?: string }> | null = null;
+
+function captureBootQuickLoginCode(): string {
+  if (pendingBootQuickCode !== null) return pendingBootQuickCode;
+  if (typeof window === 'undefined') {
+    pendingBootQuickCode = '';
+    return '';
+  }
+  const code = extractQuickLoginCodeFromSearch(window.location.search);
+  if (!code) {
+    pendingBootQuickCode = '';
+    return '';
+  }
+  const params = new URLSearchParams(window.location.search);
+  params.delete('ql');
+  const qs = params.toString();
+  const cleanUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`;
+  window.history.replaceState(null, '', cleanUrl);
+  pendingBootQuickCode = code;
+  return code;
+}
+
+function exchangeBootQuickLoginCode(code: string): Promise<{ ok: boolean; error?: string }> {
+  if (bootQuickLoginPromise) return bootQuickLoginPromise;
+  bootQuickLoginPromise = apiFetch<{ ok?: boolean; token?: string }>('/api/auth/exchange-quick-code', {
+    method: 'POST',
+    body: JSON.stringify({ code, remember_days: 30 }),
+    skipAuthRedirect: true,
+  })
+    .then((res) => {
+      if (res?.ok && typeof res.token === 'string' && res.token.trim()) {
+        setAuthToken(res.token);
+        if (getAuthToken() !== res.token) {
+          return {
+            ok: false,
+            error: '浏览器本地存储不可用，无法保存登录会话，请关闭无痕模式或检查存储权限。',
+          };
+        }
+        return { ok: true };
+      }
+      return { ok: false, error: '快捷登录码无效或已过期，请重新扫码或输入密码登录。' };
+    })
+    .catch((err) => ({
+      ok: false,
+      error: err instanceof Error && err.message ? err.message : '快捷登录码无效、已过期或已被使用，请重新扫码或输入密码登录。',
+    }));
+  return bootQuickLoginPromise;
+}
+
 function StudioRoot() {
   const initialLoc = parseLocation();
-  const [prefs, setPrefs] = useState<StudioPrefs>(() => loadPrefs());
+  const [prefs, setPrefs] = useState<StudioPrefs>(() => {
+    const loaded = loadPrefs();
+    try {
+      const rawNotify = window.localStorage.getItem('rh:agent:notify_enabled');
+      if (rawNotify === '1' || rawNotify === '0') {
+        return { ...loaded, desktopNotifyOnApproval: rawNotify === '1' };
+      }
+      if (loaded.desktopNotifyOnApproval) {
+        window.localStorage.setItem('rh:agent:notify_enabled', '1');
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return loaded;
+  });
   const [route, setRoute] = useState<HubRouteId>(initialLoc.hub);
   const [fleetTab, setFleetTab] = useState<FleetTab>(() =>
     initialLoc.hub === 'fleet' && initialLoc.subTab && FLEET_TABS.includes(initialLoc.subTab as FleetTab)
@@ -357,13 +435,21 @@ function StudioRoot() {
       : 'profile'
   );
 
-  const { lang, t } = useI18n();
+  const { lang, t, localizeText } = useI18n();
+  const { push: pushToast } = useToast();
   const langRef = useRef(lang);
   langRef.current = lang;
   const tRef = useRef(t);
   tRef.current = t;
+  const localizeRef = useRef(localizeText);
+  localizeRef.current = localizeText;
+  const pushToastRef = useRef(pushToast);
+  pushToastRef.current = pushToast;
   const [meta, setMeta] = useState<ConsoleMeta | null>(null);
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const [mustChangePassword, setMustChangePassword] = useState(false);
+  const [quickLoginError, setQuickLoginError] = useState('');
+  const quickLoginNotifiedRef = useRef(false);
   const access = accessMode(meta, authStatus);
   const accessText = accessLabel(access, t);
   const accessRevision = useRef(0);
@@ -393,6 +479,16 @@ function StudioRoot() {
   const [pendingAutofix, setPendingAutofix] = useState<AgentAutofixPayload | null>(null);
   const autoRefreshRef = useRef(prefs.autoRefresh);
   autoRefreshRef.current = prefs.autoRefresh;
+  const desktopNotifyApprovalRef = useRef(Boolean(prefs.desktopNotifyOnApproval));
+  desktopNotifyApprovalRef.current = Boolean(prefs.desktopNotifyOnApproval);
+  const routeRef = useRef(route);
+  routeRef.current = route;
+
+  const liveSessionsSnap = useSyncExternalStore(
+    subscribeGlobalSessions,
+    getGlobalSessionsSnapshot,
+    getGlobalSessionsSnapshot
+  );
 
   const [, setSystemDark] = useState<boolean>(() =>
     typeof window !== 'undefined' && window.matchMedia
@@ -404,6 +500,31 @@ function StudioRoot() {
     applyThemeToDom(prefs.theme, prefs.palette);
     savePrefs(prefs);
   }, [prefs]);
+
+  useEffect(() => {
+    const syncNotify = (enabled: boolean) => {
+      setPrefs((prev) =>
+        Boolean(prev.desktopNotifyOnApproval) === enabled
+          ? prev
+          : { ...prev, desktopNotifyOnApproval: enabled }
+      );
+    };
+    const onPrefChanged = (e: Event) => {
+      const detail = (e as CustomEvent<boolean>).detail;
+      syncNotify(typeof detail === 'boolean' ? detail : loadAgentNotifyPref());
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === 'rh:agent:notify_enabled') {
+        syncNotify(loadAgentNotifyPref());
+      }
+    };
+    window.addEventListener(NOTIFY_PREF_EVENT, onPrefChanged);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(NOTIFY_PREF_EVENT, onPrefChanged);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
 
   useEffect(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return;
@@ -617,29 +738,58 @@ function StudioRoot() {
     onUnauthorized(() => {
       const revision = ++accessRevision.current;
       setAuthToken('');
+      setMustChangePassword(false);
+      setQuickLoginError('');
       setBooting(false);
       setBootError('');
       setNeedsLogin(true);
       apiFetch<AuthStatus>('/api/auth/status', { skipAuthRedirect: true })
-        .then((st) => { if (revision === accessRevision.current) setAuthStatus(st); })
+        .then((st) => {
+          if (revision === accessRevision.current) {
+            setAuthStatus(st);
+            if (typeof st?.must_change_password === 'boolean') {
+              setMustChangePassword(st.must_change_password);
+            }
+          }
+        })
         .catch(() => {});
     });
   }, []);
 
   const onVerified = useCallback((verified?: VerifiedAccess) => {
-    accessRevision.current++;
+    const revision = ++accessRevision.current;
     if (verified) {
       setMeta(verified.meta);
       setAuthStatus(verified.status);
+      if (typeof verified.status.must_change_password === 'boolean') {
+        setMustChangePassword(verified.status.must_change_password);
+      }
     }
+    setQuickLoginError('');
     setNeedsLogin(false);
     setBooting(false);
     setBootError('');
     setRefreshTick((v) => v + 1);
+    apiFetch<{ authenticated?: boolean; must_change_password?: boolean }>('/api/auth/me', {
+      skipAuthRedirect: true,
+      cache: 'no-store',
+    })
+      .then((me) => {
+        if (revision !== accessRevision.current) return;
+        if (typeof me?.must_change_password === 'boolean') {
+          setMustChangePassword(me.must_change_password);
+        }
+      })
+      .catch(() => {});
   }, []);
 
   const bootstrap = useCallback(async () => {
     const revision = ++accessRevision.current;
+    // 在发起任何网络请求前先剥离地址栏中的一次性 ?ql= 登录码
+    const bootQlCode = captureBootQuickLoginCode();
+    if (!bootQlCode) {
+      setQuickLoginError('');
+    }
     setBooting(true);
     setBootError('');
     try {
@@ -679,39 +829,92 @@ function StudioRoot() {
       }
 
       if (!m.features.demo_mode) {
+        let qlResult: { ok: boolean; error?: string } | null = null;
+        if (bootQlCode) {
+          qlResult = await exchangeBootQuickLoginCode(bootQlCode);
+          if (revision !== accessRevision.current) return;
+          pendingBootQuickCode = '';
+          bootQuickLoginPromise = null;
+        }
+
         try {
+          const supportsManagedAccess = Boolean(
+            ['mother', 'pro', 'community'].includes(m.edition) && !m.features.demo_mode
+          );
           const st = await apiFetch<AuthStatus>('/api/auth/status', { skipAuthRedirect: true, cache: 'no-store' });
           if (revision !== accessRevision.current) return;
-          if (m.edition === 'mother' && accessMode(m, st) === 'unknown') {
+          if (supportsManagedAccess && accessMode(m, st) === 'unknown') {
             throw new Error(tRef.current('控制台访问状态未确认', 'Console access status unconfirmed'));
           }
           setAuthStatus(st);
+          setMustChangePassword(Boolean(st.must_change_password));
+
+          if (qlResult && !qlResult.ok) {
+            const msg = localizeRef.current(
+              qlResult.error || tRef.current('快捷登录码已过期或已被使用，请重新扫码或输入密码登录。', 'Quick-login code expired or already used.')
+            );
+            setQuickLoginError(msg);
+            if (!quickLoginNotifiedRef.current) {
+              quickLoginNotifiedRef.current = true;
+              pushToastRef.current(msg, 'error');
+            }
+          }
+
           if (st.auth_required) {
             const existingToken = getAuthToken();
             if (!existingToken || !st.initialized) {
               setNeedsLogin(true);
             } else {
               try {
-                const me = await apiFetch<{ authenticated?: boolean }>('/api/auth/me', { skipAuthRedirect: true, cache: 'no-store' });
+                const me = await apiFetch<{ authenticated?: boolean; must_change_password?: boolean }>(
+                  '/api/auth/me',
+                  { skipAuthRedirect: true, cache: 'no-store' }
+                );
                 if (revision !== accessRevision.current) return;
-                if (m.edition === 'mother' && me?.authenticated !== true) {
+                if (supportsManagedAccess && me?.authenticated !== true) {
+                  setAuthToken('');
                   setNeedsLogin(true);
                   return;
+                }
+                if (typeof me?.must_change_password === 'boolean') {
+                  setMustChangePassword(me.must_change_password);
+                }
+                if (qlResult?.ok && !quickLoginNotifiedRef.current) {
+                  quickLoginNotifiedRef.current = true;
+                  setQuickLoginError('');
+                  pushToastRef.current(
+                    tRef.current('快捷登录成功，已记住本设备 30 天', 'Quick sign-in succeeded. Device remembered for 30 days.'),
+                    'success'
+                  );
                 }
                 setNeedsLogin(false);
               } catch (err) {
                 if (revision !== accessRevision.current) return;
                 if (!(err instanceof ApiError) || ![401, 403].includes(err.status)) throw err;
                 setAuthToken('');
+                if (qlResult?.ok && !quickLoginNotifiedRef.current) {
+                  quickLoginNotifiedRef.current = true;
+                  const msg = tRef.current('快捷登录验证失败，请重新扫码或输入密码登录。', 'Quick sign-in verification failed.');
+                  setQuickLoginError(msg);
+                  pushToastRef.current(msg, 'error');
+                }
                 setNeedsLogin(true);
               }
             }
           } else {
+            if (qlResult?.ok && !quickLoginNotifiedRef.current) {
+              quickLoginNotifiedRef.current = true;
+              setQuickLoginError('');
+              pushToastRef.current(
+                tRef.current('快捷登录成功，已记住本设备 30 天', 'Quick sign-in succeeded. Device remembered for 30 days.'),
+                'success'
+              );
+            }
             setNeedsLogin(false);
           }
         } catch (authErr) {
           if (revision !== accessRevision.current) return;
-          if (m.edition !== 'mother' && authErr instanceof ApiError && authErr.status === 404) {
+          if (!['mother', 'pro', 'community'].includes(m.edition) && authErr instanceof ApiError && authErr.status === 404) {
             setNeedsLogin(false);
           } else {
             throw authErr;
@@ -731,8 +934,46 @@ function StudioRoot() {
 
   useEffect(() => {
     if (!meta) return;
-    document.title = getEditionDocumentTitle(meta.edition, meta.brand, meta.subtitle, meta.features.demo_mode, lang);
-  }, [meta, lang]);
+    const baseTitle = getEditionDocumentTitle(meta.edition, meta.brand, meta.subtitle, meta.features.demo_mode, lang);
+    document.title = buildDynamicDocumentTitle(
+      baseTitle,
+      {
+        runningCount: liveSessionsSnap.runningCount,
+        waitingApprovalCount: liveSessionsSnap.waitingApprovalCount,
+      },
+      lang
+    );
+  }, [meta, lang, liveSessionsSnap.runningCount, liveSessionsSnap.waitingApprovalCount]);
+
+  // 全局 Agent 会话实时流（驱动左侧导航角标、动态标签标题与跨页待审批提醒）
+  useEffect(() => {
+    const enabled = !booting && !bootError && !needsLogin && meta?.features.ai_agent !== false;
+    return startGlobalSessionLive({ enabled, demoMode: Boolean(meta?.features.demo_mode) });
+  }, [booting, bootError, needsLogin, meta?.features.ai_agent, meta?.features.demo_mode]);
+
+  useEffect(() => {
+    return onGlobalApprovalNeeded((session) => {
+      if (!desktopNotifyApprovalRef.current) return;
+      const hidden = typeof document !== 'undefined' && document.hidden;
+      const awayFromChat = routeRef.current !== 'agent';
+      if (!hidden && !awayFromChat) return;
+      if (!shouldNotifyApprovalNow(session.id)) return;
+      const title = session.title || tRef.current('AI 会话', 'AI Session');
+      const toolLabel = session.pending_approval_tool
+        ? ` (${session.pending_approval_tool})`
+        : '';
+      notifyAgentEvent(
+        tRef.current('AutoRegister Studio 等待审批', 'AutoRegister Studio Approval Needed'),
+        tRef.current(
+          `${title}${toolLabel} 触发安全守卫，等待你批准或拒绝。`,
+          `${title}${toolLabel} triggered a guard rule and awaits your approval.`
+        ),
+        'attention',
+        `registerhub-agent-${session.id}-waiting_approval`,
+        { allowWhenVisible: awayFromChat }
+      );
+    });
+  }, []);
 
   useEffect(() => {
     void bootstrap();
@@ -896,9 +1137,10 @@ function StudioRoot() {
   const handleThemeChange = useCallback((theme: StudioPrefs['theme']) => updatePrefs({ theme }), [updatePrefs]);
   const editingAccess = route === 'settings' && settingsTab === 'access';
 
-  // 首次进入自动开启一次交互式聚光灯实操向导（在线演示模式不主动弹窗遮挡，可点顶栏「向导」随时触发）
+  // 首次进入自动开启一次交互式聚光灯实操向导（在线演示模式及手机窄屏不主动弹窗遮挡，可点顶栏「向导」随时触发）
   useEffect(() => {
     if (booting || bootError || needsLogin || editingAccess || !meta || meta.features.demo_mode) return;
+    if (typeof window !== 'undefined' && window.innerWidth < 768) return;
     if (hasCompletedSpotlightTour()) return;
     const t = window.setTimeout(() => {
       setOnboardingOpen(true);
@@ -944,7 +1186,7 @@ function StudioRoot() {
 
   if (booting) {
     return (
-      <div className="flex h-screen w-screen items-center justify-center overflow-hidden bg-[var(--bg-canvas)] text-xs text-[var(--text-secondary)]">
+      <div className="flex h-[100dvh] w-screen items-center justify-center overflow-hidden bg-[var(--bg-canvas)] text-xs text-[var(--text-secondary)]">
         {t('正在连接 AutoRegister Studio 控制平面…', 'Connecting to Studio control plane...')}
       </div>
     );
@@ -975,6 +1217,7 @@ function StudioRoot() {
         authStatus={authStatus || { auth_required: true, initialized: true, env_managed: false }}
         onSuccess={onVerified}
         onRecheck={bootstrap}
+        initialError={quickLoginError}
       />
     );
   }
@@ -1008,7 +1251,7 @@ function StudioRoot() {
     : (dashboard?.top_projects || []).map((p) => p.project);
 
   return (
-    <>
+    <ConsoleAccessNoticeContext.Provider value={{ mustChangePassword }}>
       <AppShell
         meta={meta}
         accessText={accessText}
@@ -1019,6 +1262,8 @@ function StudioRoot() {
         health={health}
         activeJobs={dashboard?.kpi.active_jobs || 0}
         retriableCount={dashboard?.kpi.retriable_count || 0}
+        agentRunningCount={liveSessionsSnap.runningCount}
+        agentWaitingApprovalCount={liveSessionsSnap.waitingApprovalCount}
         onOpenCmd={handleOpenCmd}
         onOpenOnboarding={handleOpenOnboarding}
         onPreloadOnboarding={preloadTourChunksAndData}
@@ -1026,6 +1271,35 @@ function StudioRoot() {
         refreshing={refreshing}
         tourOpen={onboardingOpen}
       >
+        {meta &&
+          ['mother', 'pro', 'community'].includes(meta.edition) &&
+          !meta.features.demo_mode &&
+          mustChangePassword &&
+          access === 'password' &&
+          meta.features.password_change === true &&
+          !editingAccess && (
+          <div
+            role="status"
+            className="mb-2.5 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200/90 bg-amber-50/90 px-3 py-2 text-xs text-amber-800 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span className="leading-5">
+                {t(
+                  '当前正在使用服务器生成的初始密码，建议立即修改为个人访问密码。',
+                  'You are using a server-generated initial password. Please replace it now.'
+                )}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => navigate('settings', 'access')}
+              className="shrink-0 rounded-md border border-amber-300/90 bg-white/80 px-2.5 py-1 text-[11.5px] font-medium text-amber-900 transition-colors hover:bg-white dark:border-amber-700/80 dark:bg-amber-900/50 dark:text-amber-100 dark:hover:bg-amber-900 cursor-pointer"
+            >
+              {t('立即修改密码', 'Change now')}
+            </button>
+          </div>
+        )}
         <ErrorBoundary resetKey={route} onResetRoute={() => navigate('dashboard')}>
           <Suspense fallback={<RouteFallback />}>
           {route === 'dashboard' && (
@@ -1193,7 +1467,7 @@ function StudioRoot() {
         onNavigate={navigate}
         onEnsureSidebarExpanded={ensureSidebarExpanded}
       />
-    </>
+    </ConsoleAccessNoticeContext.Provider>
   );
 }
 

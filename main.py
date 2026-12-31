@@ -196,6 +196,7 @@ def main():
     parser.add_argument("--calibrate-url", type=str, default="", help="Optional URL to load inside --calibrate")
     parser.add_argument("-c", "--concurrency", type=int, default=1, help="Window count for --calibrate (1/2/4/6)")
     parser.add_argument("--web", action="store_true", help="Launch RegisterHub Lite Web Workbench (zero-dependency stdlib server)")
+    parser.add_argument("--host", type=str, default=None, help="Bind host for --web (default: AUTOREGISTER_HOST -> REGISTERHUB_HOST -> 127.0.0.1; use 0.0.0.0 for LAN/server)")
     parser.add_argument("--port", type=int, default=18886, help="Port for --web Lite Workbench (default: 18886)")
     parser.add_argument("--open", action="store_true", help="Auto-open default browser once --web /health is ready")
     parser.add_argument("--from-har", type=str, default=None, help="Extract signup/auth API steps & Python skeleton from a .har capture file")
@@ -206,8 +207,15 @@ def main():
     args = parser.parse_args()
 
     if args.web or args.command == "web":
+        import os
         from web.server import start_server
-        start_server(host="127.0.0.1", port=args.port, open_browser=bool(args.open))
+
+        bind_host = (
+            args.host
+            if args.host is not None
+            else (os.environ.get("AUTOREGISTER_HOST") or os.environ.get("REGISTERHUB_HOST") or "127.0.0.1")
+        ).strip() or "127.0.0.1"
+        start_server(host=bind_host, port=args.port, open_browser=bool(args.open))
         return
 
     if args.from_har:

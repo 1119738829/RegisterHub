@@ -1886,7 +1886,7 @@ export function FleetPage({
                 value={siteQuery}
                 onChange={setSiteQuery}
                 placeholder={t('搜站点 / 标签 / 备注 (/)…', 'Search sites / tags / notes (/)…')}
-                className="w-52"
+                className="w-full min-w-0 sm:w-52"
                 size="sm"
               />
             </div>
@@ -2377,12 +2377,142 @@ export function FleetPage({
               )}
             </div>
           ) : (
-            /* 紧凑列表视图：独立滚动容器保证 sticky thead 真正吸顶，接入 .studio-table 响应密度设置 */
+            /* 紧凑列表视图：移动端自适应堆叠卡片防 375px 横向溢出，平板/桌面端独立滚动容器保证 sticky thead 真正吸顶 */
             <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-hidden">
               {visibleProjects.length > 0 && (
                 <Card className="flex min-h-0 flex-1 flex-col overflow-hidden">
-                  <div className="stream-scroller min-h-0 flex-1 overflow-auto">
-                    <table className="studio-table w-full table-fixed text-left text-xs">
+                  {/* 手机竖屏紧凑堆叠列表（零横向溢出） */}
+                  <div className="stream-scroller min-h-0 flex-1 divide-y divide-zinc-100 overflow-y-auto dark:divide-zinc-800/70 md:hidden">
+                    {visibleProjects.map((p) => {
+                      const runningJob = jobs.find((j) => j.project === p.project && j.status === 'running');
+                      const extProc = externalProcs.find((e) => e.project === p.project);
+                      const isPinned = pinnedSet.has(p.project);
+                      const pTags = ws.tags[p.project] || [];
+                      const pNote = ws.notes[p.project] || '';
+                      return (
+                        <div
+                          key={p.project}
+                          className={cn(
+                            'space-y-2 px-3 py-2.5 text-xs',
+                            isPinned && 'bg-amber-50/30 dark:bg-amber-950/15'
+                          )}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => togglePinSite(p.project)}
+                                aria-label={isPinned ? t('取消置顶', 'Unpin') : t('置顶', 'Pin')}
+                                className={cn(
+                                  'shrink-0 rounded p-1 cursor-pointer',
+                                  isPinned ? 'text-amber-500' : 'text-zinc-400 dark:text-zinc-500'
+                                )}
+                              >
+                                <Pin className={cn('h-3.5 w-3.5', isPinned && 'fill-current')} />
+                              </button>
+                              <span className="truncate font-mono font-semibold text-zinc-900 dark:text-zinc-100" title={p.project}>
+                                {p.project}
+                              </span>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1">
+                              {runningJob && <Badge tone="blue" className="text-[10px]">{t('运行中', 'Running')}</Badge>}
+                              {extProc && <Badge tone="amber" className="text-[10px]">{t('外部', 'Ext')}</Badge>}
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                className="h-7 px-2 text-xs"
+                                onClick={() => void openSubprojectDrawer(p.project, isPro ? 'accounts' : 'queue')}
+                              >
+                                {isPro ? t('产出', 'Logs') : t('管控', 'Manage')}
+                              </Button>
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                className="h-7 px-2.5 text-xs"
+                                onClick={() => openLaunchModal(p.project)}
+                              >
+                                <Play className="h-3 w-3 text-emerald-500" />
+                                <span>{t('启动', 'Run')}</span>
+                              </Button>
+                              <button
+                                type="button"
+                                onClick={(e) => openSiteContextMenu(e, p)}
+                                title={t('更多操作（文件 / 标签 / 归档）', 'More actions (files / tags / archive)')}
+                                aria-label={t(`更多操作 ${p.project}`, `More actions for ${p.project}`)}
+                                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-100 hover:text-zinc-900 dark:hover:bg-zinc-800 dark:hover:text-zinc-100 cursor-pointer"
+                              >
+                                <MoreHorizontal className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                          {(pTags.length > 0 || p.retriable_count > 0) && (
+                            <div className="flex flex-wrap items-center gap-1 pl-6">
+                              {pTags.map((tg) => (
+                                <Badge key={tg} tone={tagTone(tg)} className="text-[10px]">
+                                  {localizeSiteTag(tg, isEn)}
+                                </Badge>
+                              ))}
+                              {p.retriable_count > 0 &&
+                                (meta?.features.recycle ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => setTab('recycle')}
+                                    title={t('点击前往失败回炉', 'Click to open Recycle')}
+                                    className="inline-flex items-center gap-1 rounded-md border border-amber-300/80 bg-amber-500/12 px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-amber-700 hover:bg-amber-500/20 dark:border-amber-700/60 dark:text-amber-300 cursor-pointer"
+                                  >
+                                    <span>{t('可回炉', 'Retry')}</span>
+                                    <span>{p.retriable_count}</span>
+                                  </button>
+                                ) : (
+                                  <Badge tone="amber" className="font-mono text-[10px] tabular-nums">
+                                    {t('可回炉', 'Retry')} {p.retriable_count}
+                                  </Badge>
+                                ))}
+                            </div>
+                          )}
+                          {pNote && (
+                            <div className="truncate pl-6 text-[11px] text-zinc-500 dark:text-zinc-400" title={pNote}>
+                              {pNote}
+                            </div>
+                          )}
+                          <div className="grid grid-cols-4 gap-1.5 pl-6 font-mono text-[11px] tabular-nums">
+                            <button
+                              type="button"
+                              onClick={() => void openSubprojectDrawer(p.project, isPro ? 'accounts' : 'queue')}
+                              className="rounded border border-[var(--border-hairline)] bg-[var(--bg-mantle)]/60 px-1.5 py-1 text-left cursor-pointer"
+                            >
+                              <div className="text-[9.5px] text-[var(--text-muted)]">{t('队列', 'Q')}</div>
+                              <div className="font-semibold text-[var(--text-primary)]">{p.queue_count}</div>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void openSubprojectDrawer(p.project, 'accounts')}
+                              className="rounded border border-[var(--border-hairline)] bg-[var(--bg-mantle)]/60 px-1.5 py-1 text-left cursor-pointer"
+                            >
+                              <div className="text-[9.5px] text-[var(--text-muted)]">{t('成号', 'OK')}</div>
+                              <div className="font-semibold text-emerald-600 dark:text-emerald-400">{p.ok_total}</div>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onOpenKeysForProject?.(p.project)}
+                              className="rounded border border-[var(--border-hairline)] bg-[var(--bg-mantle)]/60 px-1.5 py-1 text-left cursor-pointer"
+                            >
+                              <div className="text-[9.5px] text-[var(--text-muted)]">Key</div>
+                              <div className="font-semibold text-sky-600 dark:text-sky-400">{p.valid_keys}</div>
+                            </button>
+                            <div className="rounded border border-[var(--border-hairline)] bg-[var(--bg-mantle)]/60 px-1.5 py-1">
+                              <div className="text-[9.5px] text-[var(--text-muted)]">{t('成功率', 'Rate')}</div>
+                              <div className="font-semibold text-[var(--text-secondary)]">
+                                {p.metrics.success_rate !== null ? `${p.metrics.success_rate}%` : '—'}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div className="stream-scroller hidden min-h-0 flex-1 overflow-x-auto overflow-y-auto md:block">
+                    <table className="studio-table w-full min-w-[760px] table-fixed text-left text-xs">
                       <colgroup>
                         <col className="w-14" />
                         <col />
@@ -2725,8 +2855,8 @@ export function FleetPage({
 
       {/* Tab 2: SSE 实时日志与持久化历史日志终端 */}
       {tab === 'logs' && (
-        <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-hidden lg:grid-cols-4">
-          <Card className="flex min-h-0 flex-col overflow-hidden p-3 lg:col-span-1">
+        <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-y-auto lg:grid-cols-4 lg:overflow-hidden">
+          <Card className="flex max-h-52 min-h-0 flex-col overflow-hidden p-3 lg:col-span-1 lg:max-h-none">
             <div className="mb-2 shrink-0 px-1 text-xs font-semibold text-zinc-700 dark:text-zinc-300">
               {t('任务历史与实时进程', 'Jobs & Live Processes')}
             </div>
@@ -2776,7 +2906,7 @@ export function FleetPage({
             )}
           </Card>
 
-          <Card className="flex min-h-0 flex-col overflow-hidden lg:col-span-3">
+          <Card className="flex min-h-[320px] flex-col overflow-hidden lg:col-span-3 lg:min-h-0">
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-200 px-4 py-2 dark:border-zinc-800">
               <div className="flex min-w-0 items-center gap-2 text-xs font-medium text-zinc-700 dark:text-zinc-200">
                 <Terminal className="h-3.5 w-3.5 shrink-0" />
@@ -4035,7 +4165,7 @@ export function FleetPage({
                 : { left: filePopover.left, top: filePopover.top }
             }
             onClick={(e) => e.stopPropagation()}
-            className="anim-pop fixed z-[75] w-[376px] overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-xs shadow-2xl"
+            className="anim-pop fixed z-[75] w-[min(376px,calc(100vw-24px))] overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-xs shadow-2xl"
           >
             <div className="flex items-center justify-between gap-2 border-b border-zinc-100 px-3 py-2 dark:border-zinc-800">
               <div className="flex min-w-0 items-center gap-1.5">

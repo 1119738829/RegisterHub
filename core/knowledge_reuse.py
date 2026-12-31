@@ -137,12 +137,22 @@ def check_adapter_reuse(code: str, tree: ast.Module | None = None) -> list[dict[
                     "from core.ticket import grab_ticket",
                     f"检测到自写 Hash PoW 求解函数 `{node.name}` 且未导入 `core.ticket` / `core.solver`，请先核实是否可复用内置挑战取票或提取为公共工具。",
                 )
-            if not has_solver and any(k in name_low for k in ("slider_gap", "find_gap", "bezier_track", "slider_drag")):
+            if not has_solver and (
+                "slider_gap" in name_low
+                or "find_gap" in name_low
+                or "bezier_track" in name_low
+                or "slider_drag" in name_low
+                or "solve_slider" in name_low
+                or "aliyun_slider" in name_low
+                or "masked_ncc" in name_low
+                or "drag_slider" in name_low
+                or ("slider" in name_low and any(k in name_low for k in ("solve", "detect", "gap", "drag", "crack", "ncc", "iou")))
+            ):
                 _add(
                     "duplicate_slider_solver",
                     node.lineno,
                     "from core.solver import generate_bezier_track, simulate_drag",
-                    f"检测到自写滑块缺口/轨迹函数 `{node.name}` 且未导入 `core.solver`，建议直接复用 `core.solver.generate_bezier_track` 与 `simulate_drag`。",
+                    f"检测到自写滑块缺口识别/轨迹拖动函数 `{node.name}` 且未导入 `core.solver`，建议直接复用 `core.solver.generate_bezier_track` 与 `simulate_drag`。",
                 )
             if not (has_solver or has_ticket) and any(k in name_low for k in ("solve_turnstile", "cf_solved")):
                 _add(

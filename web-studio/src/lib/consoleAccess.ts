@@ -28,6 +28,8 @@ export function accessMode(meta: ConsoleMeta | null, status: AuthStatus | null):
   return status.initialized ? 'password' : 'unconfigured';
 }
 
+const MANAGED_ACCESS_EDITIONS = new Set(['mother', 'pro', 'community']);
+
 // 改密会撤销旧会话。先显式核对新会话，不能用浏览器仍保存的旧状态代替回执。
 export async function confirmAccess(reply: unknown, previous: string, passwordChanged = false): Promise<VerifiedAccess> {
   const receipt = reply as { ok?: boolean; token?: string } | null;
@@ -44,7 +46,8 @@ export async function confirmAccess(reply: unknown, previous: string, passwordCh
     apiFetch<ConsoleMeta>('/api/console/meta', options),
   ]);
   const mode = accessMode(meta, status);
-  if (meta?.edition !== 'mother' || !meta.features || me?.authenticated !== true ||
+  if (!meta || !MANAGED_ACCESS_EDITIONS.has(meta.edition) || !meta.features || meta.features.demo_mode ||
+      me?.authenticated !== true ||
       (mode !== 'password' && mode !== 'managed') || getAuthToken() !== previous ||
       (passwordChanged && (mode !== 'password' || meta.features.password_change !== true))) {
     throw new Error('Unconfirmed access');

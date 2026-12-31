@@ -327,9 +327,9 @@ class CleanReuseAdapter(BaseSiteAdapter):
 
 
 def test_community_30_tools_and_pre_research_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert len(ai_agent.TOOL_SCHEMAS) == 30
+    assert len(ai_agent.TOOL_SCHEMAS) == 31
     meta_list = ai_agent.get_available_tools_meta()
-    assert len(meta_list) == 30
+    assert len(meta_list) == 31
     assert ai_agent.TOOL_META["pre_research"] == {
         "label": "三库预研与复用检索",
         "risk": "read",
@@ -507,7 +507,7 @@ def test_runner_cdp_anti_close_preserves_user_context_and_tabs(
 
 
 def test_v18_stdlib_gate_version_and_zero_private_leaks() -> None:
-    assert core.__version__ == "1.8.0"
+    assert core.__version__ == "1.9.0"
 
     stdlib_names = set(getattr(sys, "stdlib_module_names", ()))
     for rel in ("core/github_components.py", "core/knowledge_reuse.py", "core/pre_research.py"):
@@ -586,8 +586,8 @@ def test_v18_stdlib_gate_version_and_zero_private_leaks() -> None:
     readme_en = (ROOT / "README_EN.md").read_text(encoding="utf-8")
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     chat_test = (ROOT / "web-studio" / "tests" / "chat-composer.test.mjs").read_text(encoding="utf-8")
-    assert "Release-v1.8.0" in readme_zh
-    assert "Release-v1.8.0" in readme_en
+    assert "Release-v1.9.0" in readme_zh
+    assert "Release-v1.9.0" in readme_en
     assert "--manual-demo" not in readme_zh
     assert "--manual-demo" not in readme_en
     assert "## [v1.8.0] - 2026-12-30" in changelog

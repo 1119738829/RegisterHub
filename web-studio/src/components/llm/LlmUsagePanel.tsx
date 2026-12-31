@@ -1194,7 +1194,7 @@ export function LlmUsagePanel({
 
   if (loading && !data) {
     return (
-      <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-hidden">
+      <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto lg:overflow-hidden">
         <div className="h-11 shrink-0 animate-pulse rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]" />
         <div className="grid shrink-0 grid-cols-2 gap-2.5 md:grid-cols-5">
           {Array.from({ length: 5 }).map((_, i) => (
@@ -1621,7 +1621,7 @@ export function LlmUsagePanel({
             </div>
           ) : (
             <div className="stream-scroller min-h-0 flex-1 overflow-auto">
-              <table className="studio-table w-full table-fixed text-left text-xs">
+              <table className="studio-table w-full min-w-[520px] table-fixed text-left text-xs">
                 <colgroup>
                   <col />
                   <col className="w-[96px]" />

@@ -119,6 +119,56 @@ export function approvalDecisionStatus(expectedId: string, response: unknown): S
   return state === 'pending' ? 'unknown' : state;
 }
 
+export type ApprovalDecisionAction = 'approve' | 'approve_all' | 'reject';
+
+export interface ApprovalActionOutcome {
+  status: State;
+  permissionMode: 'full_access' | null;
+}
+
+export function approvalGrantedPermissionMode(response: unknown): 'full_access' | null {
+  const rec = record(response);
+  if (rec.ok !== true) return null;
+  const inner = record(rec.approval);
+  const mode = rec.permission_mode ?? inner.permission_mode;
+  if (mode === 'full_access') return 'full_access';
+  return null;
+}
+
+export function resolveApprovalActionResult(
+  expectedId: string,
+  decision: ApprovalDecisionAction,
+  response: unknown
+): ApprovalActionOutcome {
+  const rec = record(response);
+  if (rec.ok !== true) return { status: 'unknown', permissionMode: null };
+  const status = approvalDecisionStatus(expectedId, response);
+  const explicitMode = approvalGrantedPermissionMode(response);
+  if (status !== 'unknown') {
+    return {
+      status,
+      permissionMode:
+        status === 'approved'
+          ? (explicitMode ?? (decision === 'approve_all' ? 'full_access' : null))
+          : null,
+    };
+  }
+  // 兼容极简回执：{ ok: true, decision, permission_mode? }（未携带 id/status 字段，无冲突）
+  const hasIdOrStatus =
+    'id' in rec || 'approval_id' in rec || 'status' in rec || 'approval' in rec;
+  if (!hasIdOrStatus && rec.decision === decision) {
+    const inferred: State = decision === 'reject' ? 'rejected' : 'approved';
+    return {
+      status: inferred,
+      permissionMode:
+        inferred === 'approved'
+          ? (explicitMode ?? (decision === 'approve_all' ? 'full_access' : null))
+          : null,
+    };
+  }
+  return { status: 'unknown', permissionMode: null };
+}
+
 export function approvalUpdate(eventType: string, payload: unknown, previous?: AgentMessage): AgentMessage | null {
   const { id, status, fields, conflict } = unpack(payload);
   const old = previous && unpack(previous);
@@ -152,6 +202,7 @@ export function approvalUpdate(eventType: string, payload: unknown, previous?: A
   if (typeof rule === 'string' && rule.trim()) message.rule_name = rule;
   if (typeof fields.rule_id === 'string' && fields.rule_id.trim()) message.rule_id = fields.rule_id;
   if (typeof fields.reason === 'string' && fields.reason) message.reason = fields.reason;
+  if (typeof fields.note === 'string' && fields.note.trim()) message.note = fields.note.trim();
   if ((typeof args === 'string' && args.trim()) || (args && typeof args === 'object' && !Array.isArray(args))) {
     message.tool_args = args as AgentMessage['tool_args'];
   }

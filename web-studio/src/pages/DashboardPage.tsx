@@ -247,7 +247,7 @@ export function DashboardPage({
 
   if (loading && !data) {
     return (
-      <div className="flex h-full min-h-0 flex-1 flex-col gap-2.5 overflow-hidden">
+      <div className="flex h-full min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto lg:overflow-hidden">
         {/* Row 1: 5 KPI 卡片骨架 */}
         <div className="grid shrink-0 grid-cols-2 gap-2.5 md:grid-cols-5">
           {Array.from({ length: 5 }).map((_, i) => (
@@ -266,8 +266,8 @@ export function DashboardPage({
         </div>
 
         {/* Row 2: 紧凑 188px 2:1 图表与 Key 构成骨架 */}
-        <div className="grid shrink-0 grid-cols-3 gap-2.5 overflow-hidden lg:h-[188px]">
-          <div className="col-span-2 flex min-h-0 flex-col rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-mantle)] p-3">
+        <div className="grid shrink-0 grid-cols-1 gap-2.5 overflow-visible lg:h-[188px] lg:grid-cols-3 lg:overflow-hidden">
+          <div className="flex min-h-[160px] flex-col rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-mantle)] p-3 lg:col-span-2 lg:min-h-0">
             <div className="mb-2 flex shrink-0 items-center justify-between">
               <div className="h-3.5 w-36 animate-pulse rounded bg-zinc-200/80 dark:bg-zinc-800" />
               <div className="h-3 w-20 animate-pulse rounded bg-zinc-100 dark:bg-zinc-800/70" />
@@ -283,7 +283,7 @@ export function DashboardPage({
             </div>
           </div>
 
-          <div className="col-span-1 flex min-h-0 flex-col rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-mantle)] p-3">
+          <div className="flex min-h-0 flex-col rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-mantle)] p-3 lg:col-span-1">
             <div className="h-3.5 w-28 animate-pulse rounded bg-zinc-200/80 dark:bg-zinc-800" />
             <div className="mt-2.5 h-2 w-full animate-pulse rounded-full bg-zinc-200/75 dark:bg-zinc-800" />
             <div className="mt-2.5 space-y-1.5">
@@ -484,7 +484,7 @@ export function DashboardPage({
 
       {/* 条件渲染：强化外部桌面终端看门狗（1280px 严格单行不折行，最多内联 2 枚 + 溢出归拢） */}
       {externalRunning.length > 0 && (
-        <div className="flex h-9 shrink-0 items-center justify-between gap-2 overflow-hidden rounded-lg border border-amber-200/90 bg-amber-50/85 px-3 text-xs dark:border-amber-900/50 dark:bg-amber-950/30">
+        <div className="flex min-h-9 h-auto shrink-0 flex-wrap items-center justify-between gap-2 gap-y-1 overflow-hidden rounded-lg border border-amber-200/90 bg-amber-50/85 px-3 py-1.5 text-xs sm:h-9 sm:flex-nowrap sm:py-0 dark:border-amber-900/50 dark:bg-amber-950/30">
           <div className="flex min-w-0 items-center gap-2 overflow-hidden text-amber-900 dark:text-amber-200">
             <span className="relative flex h-2 w-2 shrink-0">
               <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-500 opacity-75" />
@@ -492,7 +492,7 @@ export function DashboardPage({
             </span>
             <Radio className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
             <span className="shrink-0 font-semibold">{t('外部终端看门狗', 'External Watchdog')}</span>
-            <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
+            <div className="flex min-w-0 items-center gap-1.5 overflow-x-auto no-scrollbar">
               {externalRunning.slice(0, 2).map((ep) => {
                 const delta = Math.max(0, ep.ok_total - (extBaselineRef.current[ep.project] ?? ep.ok_total));
                 return (
@@ -555,13 +555,13 @@ export function DashboardPage({
       )}
 
       {externalRunning.length === 0 && activeSchedules.length > 0 && (
-        <div className="flex h-8 shrink-0 items-center justify-between gap-2 overflow-hidden rounded-lg border border-blue-200/80 bg-blue-50/60 px-3 text-xs dark:border-blue-900/40 dark:bg-blue-950/20">
+        <div className="flex min-h-8 h-auto shrink-0 flex-wrap items-center justify-between gap-2 gap-y-1 overflow-hidden rounded-lg border border-blue-200/80 bg-blue-50/60 px-3 py-1.5 text-xs sm:h-8 sm:flex-nowrap sm:py-0 dark:border-blue-900/40 dark:bg-blue-950/20">
           <div className="flex min-w-0 items-center gap-2 text-blue-900 dark:text-blue-200">
             <Clock className="h-3.5 w-3.5 shrink-0 text-blue-500" />
             <span className="shrink-0 font-medium">
               {t('无人值守调度', 'Active Schedules')} ({activeSchedules.length})
             </span>
-            <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
+            <div className="flex min-w-0 items-center gap-1.5 overflow-x-auto no-scrollbar">
               {activeSchedules.slice(0, 4).map((s) => (
                 <Badge key={s.id} tone="blue" className="shrink-0">
                   {s.site} ·{' '}
@@ -744,7 +744,7 @@ export function DashboardPage({
       {/* Row 3: 自适应首屏主工作区 — 左【站点产能排行】/ 右【最新产出 | 近期任务】 */}
       <div className="grid shrink-0 grid-cols-1 gap-2.5 overflow-visible lg:min-h-0 lg:flex-1 lg:grid-cols-2 lg:overflow-hidden">
         <Card className="flex min-h-[260px] flex-col overflow-hidden lg:min-h-0">
-          <div className="flex h-10 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] px-3.5">
+          <div className="flex min-h-10 h-auto shrink-0 flex-wrap items-center justify-between gap-2 gap-y-1 border-b border-[var(--border-hairline)] px-3.5 py-1.5 sm:h-10 sm:flex-nowrap sm:py-0">
             <div className="flex items-center gap-2">
               <h2 className="text-[13px] font-semibold text-[var(--text-primary)]">
                 {t('站点产能排行', 'Site Output Leaderboard')}
@@ -803,13 +803,13 @@ export function DashboardPage({
               />
             </div>
           ) : (
-            <div className="stream-scroller min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
-              <table className="studio-table w-full table-fixed text-left text-[12.5px]">
+            <div className="stream-scroller min-h-0 flex-1 overflow-x-auto overflow-y-auto">
+              <table className="studio-table w-full min-w-[340px] table-fixed text-left text-[12.5px]">
                 <colgroup>
                   <col />
-                  <col className="w-[82px]" />
-                  <col className="w-[94px]" />
-                  <col className="w-[74px]" />
+                  <col className="w-[66px] sm:w-[82px]" />
+                  <col className="w-[74px] sm:w-[94px]" />
+                  <col className="w-[60px] sm:w-[74px]" />
                 </colgroup>
                 <thead className="sticky top-0 z-10 bg-[var(--bg-surface)]/95 backdrop-blur-xs shadow-[inset_0_-1px_0_0_var(--border-hairline)]">
                   <tr className="text-[11px] text-[var(--text-secondary)]">
@@ -892,7 +892,7 @@ export function DashboardPage({
         </Card>
 
         <Card className="flex min-h-[260px] flex-col overflow-hidden lg:min-h-0">
-          <div className="flex h-10 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] px-3">
+          <div className="flex min-h-10 h-auto shrink-0 flex-wrap items-center justify-between gap-2 gap-y-1 border-b border-[var(--border-hairline)] px-3 py-1.5 sm:h-10 sm:flex-nowrap sm:py-0">
             <div className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-mantle)] p-0.5">
               <button
                 type="button"

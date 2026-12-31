@@ -760,7 +760,10 @@
 
   html, body, #root {
     height: 100%;
+    height: 100dvh;
+    max-width: 100%;
     overflow: hidden;
+    overflow-x: clip;
   }
 
   html, body {
@@ -814,6 +817,19 @@
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
 }
 
 /* 精致细滚动条 */

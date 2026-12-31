@@ -91,16 +91,24 @@ def _is_loopback_client(handler: Any) -> bool:
     loopbacks = {"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"}
     headers = getattr(handler, "headers", None)
     if headers is not None:
+        from web import server as _srv
+
         for hdr in ("X-Forwarded-For", "X-Real-IP"):
-            raw = headers.get(hdr)
-            if raw:
-                hops = [h.strip().strip('"').strip("'").lower() for h in str(raw).split(",") if h.strip()]
+            vals = _srv._get_header_values(headers, hdr)
+            if vals:
+                hops = [
+                    h.strip().strip('"').strip("'").lower()
+                    for raw in vals
+                    for h in str(raw).split(",")
+                    if h.strip()
+                ]
                 if not hops or any(h not in loopbacks for h in hops):
                     return False
-        fwd = headers.get("Forwarded")
-        if fwd:
+        fwd_vals = _srv._get_header_values(headers, "Forwarded")
+        if fwd_vals:
             matches = [
                 m.strip().strip('"').strip("'").strip("[]").lower()
+                for fwd in fwd_vals
                 for m in re.findall(r"(?:^|[;,\s])for=([^;,\s]+)", str(fwd), re.I)
             ]
             if not matches or any(m not in loopbacks for m in matches):
@@ -459,6 +467,12 @@ def enrich_agent_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
     out["last_tok_s"] = last_tok_s
     out["last_ttft_ms"] = last_ttft_ms
     out.setdefault("model", "")
+    out["permission_mode"] = str(out.get("permission_mode") or "standard")
+    out.setdefault("live_activity", "")
+    out.setdefault("live_tool_started_at", 0.0)
+    out.setdefault("pending_approval_tool", "")
+    if not isinstance(out.get("side_question_queue"), list):
+        out["side_question_queue"] = []
     out.setdefault("pinned", False)
     out.setdefault("archived", False)
     if not isinstance(out.get("tags"), list):
@@ -645,6 +659,8 @@ def enrich_agent_detail(detail: Dict[str, Any]) -> Dict[str, Any]:
             if isinstance(aid, str) and aid in approval_by_id:
                 state = str(ev.get("status") or "").strip().lower()
                 merge_approval(aid, state if state in approval_states else "unknown", ev)
+                if ev.get("note"):
+                    approval_by_id[aid]["note"] = str(ev["note"])
         elif et == "tool_start":
             cid = str(ev.get("call_id") or f"tc_{idx}")
             entry = {
@@ -759,7 +775,96 @@ def _build_community_profiles_meta() -> Dict[str, Dict[str, Any]]:
 def handle_studio_get(handler: Any, srv: Any, path: str, qs: Dict[str, List[str]]) -> bool:
     """Handle Studio GET routes. Returns True if handled, False to fall through."""
     if path == "/api/console/meta":
-        handler._send_json(COMMUNITY_META)
+        import core as _core_pkg
+
+        env_on = bool(srv._configured_web_token())
+        try:
+            file_on = srv._load_auth_config() is not None
+        except srv.AuthStorageCorruptError:
+            file_on = False
+        meta = {
+            **COMMUNITY_META,
+            "version": getattr(_core_pkg, "__version__", _COMMUNITY_VERSION),
+            "features": {
+                **COMMUNITY_META["features"],
+                "password_change": bool(file_on and not env_on),
+            },
+        }
+        handler._send_json(meta)
+        return True
+
+    if path == "/api/auth/status":
+        env_on = bool(srv._configured_web_token())
+        try:
+            auth_rec = srv._load_auth_config()
+        except srv.AuthStorageCorruptError as exc:
+            handler._send_json({"ok": False, "detail": str(exc), "error": str(exc)}, status=503)
+            return True
+        file_on = auth_rec is not None
+        loopback = srv.is_loopback_request(handler)
+        auth_req = bool(env_on or file_on or (not loopback))
+        handler._send_json({
+            "auth_required": auth_req,
+            "initialized": bool(env_on or file_on or loopback),
+            "env_managed": env_on,
+            "must_change_password": bool((not env_on) and (auth_rec or {}).get("must_change", False)),
+        })
+        return True
+
+    if path == "/api/auth/me":
+        env_on = bool(srv._configured_web_token())
+        try:
+            auth_rec = srv._load_auth_config()
+        except srv.AuthStorageCorruptError as exc:
+            handler._send_json({"ok": False, "detail": str(exc), "error": str(exc)}, status=503)
+            return True
+        handler._send_json({
+            "authenticated": True,
+            "edition": "community",
+            "must_change_password": bool((not env_on) and (auth_rec or {}).get("must_change", False)),
+        })
+        return True
+
+    if path == "/api/auth/sessions":
+        cand = srv._extract_auth_token_from_headers(handler.headers)
+        sessions = srv.list_active_sessions(current_token=cand)
+        handler._send_json({"ok": True, "sessions": sessions, "count": len(sessions)})
+        return True
+
+    if path == "/api/agent/sessions/events":
+        q = srv.agent_manager.subscribe_overview()
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        handler.send_header("Cache-Control", "no-cache")
+        handler.send_header("Connection", "keep-alive")
+        handler.send_header("X-Accel-Buffering", "no")
+        if hasattr(handler, "_emit_cors_headers"):
+            handler._emit_cors_headers()
+        handler.end_headers()
+        try:
+            handler.wfile.write(f"data: {json.dumps({'type': 'connected'}, ensure_ascii=False)}\n\n".encode("utf-8"))
+            handler.wfile.flush()
+            last_keepalive = time.monotonic()
+            while True:
+                try:
+                    ev = q.get(timeout=0.5)
+                except queue.Empty:
+                    now_m = time.monotonic()
+                    if (now_m - last_keepalive) >= 15.0:
+                        last_keepalive = now_m
+                        handler.wfile.write(f"data: {json.dumps({'type': 'ping'}, ensure_ascii=False)}\n\n".encode("utf-8"))
+                        handler.wfile.flush()
+                    continue
+                if ev is None:
+                    break
+                last_keepalive = time.monotonic()
+                handler.wfile.write(f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8"))
+                handler.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            srv.agent_manager.unsubscribe_overview(q)
+            handler.close_connection = True
         return True
 
     if path == "/api/dashboard":
@@ -1343,6 +1448,89 @@ def handle_studio_get(handler: Any, srv: Any, path: str, qs: Dict[str, List[str]
             handler._send_json({"ok": False, "error": str(e)}, status=404)
         return True
 
+    m_ag_btw_q_get = re.fullmatch(r"/api/agent/sessions/([A-Za-z0-9_-]+)/side-question/queue", path)
+    if m_ag_btw_q_get:
+        try:
+            handler._send_json(srv.agent_manager.list_side_question_queue(m_ag_btw_q_get.group(1)))
+        except KeyError as e:
+            handler._send_json({"ok": False, "error": str(e)}, status=404)
+        except ValueError as e:
+            handler._send_json({"ok": False, "error": str(e)}, status=400)
+        return True
+
+    m_ag_preview = re.fullmatch(r"/api/agent/sessions/([A-Za-z0-9_-]+)/file-preview", path)
+    if m_ag_preview:
+        sid = m_ag_preview.group(1)
+        subpath = str((qs.get("subpath") or [""])[0] or "").strip()
+        if not subpath:
+            handler._send_json({"ok": False, "error": "缺少 subpath 参数"}, status=400)
+            return True
+        try:
+            target, _mime = srv.agent_manager.resolve_session_file(sid, subpath, allow_text=True)
+            raw_bytes = target.read_bytes()
+            max_preview = 512 * 1024
+            truncated = len(raw_bytes) > max_preview
+            content = raw_bytes[:max_preview].decode("utf-8", errors="replace")
+            handler._send_json({
+                "ok": True,
+                "name": target.name,
+                "subpath": subpath,
+                "size_bytes": len(raw_bytes),
+                "truncated": truncated,
+                "text": content,
+                "content": content,
+            })
+        except ValueError as ve:
+            handler._send_json({"ok": False, "error": str(ve)}, status=400)
+        except (KeyError, FileNotFoundError) as fnf:
+            handler._send_json({"ok": False, "error": str(fnf)}, status=404)
+        return True
+
+    m_fleet_preview = re.fullmatch(r"/api/fleet/([^/]+)/file-preview", path)
+    if m_fleet_preview:
+        root = Path(srv.ROOT_DIR).resolve()
+        rel_raw = str((qs.get("rel_path") or [""])[0] or "").strip().replace("\\", "/")
+        if (
+            not rel_raw
+            or rel_raw.startswith("/")
+            or ":" in rel_raw
+            or ".." in rel_raw.split("/")
+            or any(ch in _UNSAFE_REL_CHARS for ch in rel_raw)
+        ):
+            handler._send_json({"ok": False, "error": "非法的相对文件路径"}, status=400)
+            return True
+        low_parts = [p.lower() for p in rel_raw.split("/") if p]
+        if (
+            any(p.startswith(".env") for p in low_parts)
+            or (len(low_parts) >= 1 and low_parts[0] == "data" and any(k in low_parts[-1] for k in ("web_auth", "web_sessions", "web_quick")))
+        ):
+            handler._send_json({"ok": False, "error": "禁止预览敏感凭据文件"}, status=403)
+            return True
+        target = (root / rel_raw).resolve()
+        if target == root or root not in target.parents:
+            handler._send_json({"ok": False, "error": "路径越界：仅允许预览工程目录内的文件"}, status=400)
+            return True
+        if not target.is_file():
+            handler._send_json({"ok": False, "error": f"文件不存在: {rel_raw}"}, status=404)
+            return True
+        if target.suffix.lower() not in _SAFE_OPEN_EXTS:
+            handler._send_json({"ok": False, "error": "仅允许预览文本/代码/数据文件"}, status=400)
+            return True
+        raw_bytes = target.read_bytes()
+        max_preview = 512 * 1024
+        truncated = len(raw_bytes) > max_preview
+        text = raw_bytes[:max_preview].decode("utf-8", errors="replace")
+        handler._send_json({
+            "ok": True,
+            "name": target.name,
+            "rel_path": rel_raw,
+            "size_bytes": len(raw_bytes),
+            "truncated": truncated,
+            "text": text,
+            "content": text,
+        })
+        return True
+
     m_ag_evs = re.fullmatch(r"/api/agent/sessions/([A-Za-z0-9_-]+)/events", path)
     if m_ag_evs:
         sess = srv.agent_manager.get_session(m_ag_evs.group(1))
@@ -1510,6 +1698,261 @@ def handle_studio_get(handler: Any, srv: Any, path: str, qs: Dict[str, List[str]
 
 def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) -> bool:
     """Handle Studio POST routes. Returns True if handled, False to fall through."""
+    if path == "/api/auth/setup":
+        from core.locks import interprocess_file_lock
+
+        if not srv.is_loopback_request(handler):
+            handler._send_json(
+                {"ok": False, "detail": "首次初始化主密码仅允许从本机回环地址 (127.0.0.1 / ::1) 发起"},
+                status=403,
+            )
+            return True
+        pw = str(body.get("password") or "")
+        if len(pw) < 4 or len(pw) > 256:
+            handler._send_json({"ok": False, "detail": "密码长度须在 4 至 256 位之间"}, status=400)
+            return True
+        days = srv._clamp_remember_days(body.get("remember_days", 7))
+        auth_file = srv.get_auth_file()
+        try:
+            auth_file.parent.mkdir(parents=True, exist_ok=True)
+            with interprocess_file_lock(auth_file):
+                if srv._is_auth_initialized():
+                    handler._send_json({"ok": False, "detail": "访问密码已初始化，请直接登录"}, status=409)
+                    return True
+                salt = srv.secrets.token_hex(16)
+                rec = {
+                    "salt": salt,
+                    "hash": srv._hash_password(pw, salt),
+                    "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "must_change": False,
+                }
+                srv._save_auth_config(rec)
+        except srv.AuthStorageCorruptError as exc:
+            handler._send_json({"ok": False, "detail": str(exc)}, status=503)
+            return True
+        try:
+            tok = srv._issue_session_token(remember_days=days, handler=handler)
+        except RuntimeError as exc:
+            handler._send_json({"ok": False, "detail": str(exc)}, status=503)
+            return True
+        handler._send_json({
+            "ok": True,
+            "token": tok,
+            "remember_days": days,
+            "expires_in": days * 86400,
+        })
+        return True
+
+    if path == "/api/auth/login":
+        pw = str(body.get("password") or "")
+        if not pw or len(pw) > 256:
+            handler._send_json({"ok": False, "detail": "请输入访问密码"}, status=400)
+            return True
+        days = srv._clamp_remember_days(body.get("remember_days", 7))
+        try:
+            if not srv._is_auth_initialized():
+                handler._send_json({"ok": False, "detail": "尚未初始化访问密码"}, status=409)
+                return True
+            retry_after = srv.auth_login_retry_after(handler)
+            if retry_after:
+                handler._send_json(
+                    {"ok": False, "detail": "登录失败次数过多，请稍后重试"},
+                    status=429,
+                    extra_headers={"Retry-After": str(retry_after)},
+                )
+                return True
+            if not srv._verify_master_password(pw):
+                retry_after = srv.record_auth_login_failure(handler)
+                if retry_after:
+                    handler._send_json(
+                        {"ok": False, "detail": "登录失败次数过多，请稍后重试"},
+                        status=429,
+                        extra_headers={"Retry-After": str(retry_after)},
+                    )
+                    return True
+                handler._send_json({"ok": False, "detail": "访问密码错误"}, status=401)
+                return True
+            srv.clear_auth_login_failures(handler)
+        except srv.AuthStorageCorruptError as exc:
+            handler._send_json({"ok": False, "detail": str(exc)}, status=503)
+            return True
+        try:
+            tok = srv._issue_session_token(remember_days=days, handler=handler)
+        except RuntimeError as exc:
+            handler._send_json({"ok": False, "detail": str(exc)}, status=503)
+            return True
+        handler._send_json({
+            "ok": True,
+            "token": tok,
+            "remember_days": days,
+            "expires_in": days * 86400,
+        })
+        return True
+
+    if path == "/api/auth/logout":
+        cand = srv._extract_auth_token_from_headers(handler.headers)
+        if cand:
+            try:
+                srv._revoke_session_token(cand)
+            except RuntimeError as exc:
+                handler._send_json({"ok": False, "detail": str(exc)}, status=503)
+                return True
+        handler._send_json({"ok": True})
+        return True
+
+    if path == "/api/auth/change-password":
+        from core.locks import interprocess_file_lock
+
+        if srv._configured_web_token():
+            handler._send_json(
+                {"ok": False, "detail": "当前由环境变量 REGISTERHUB_API_TOKEN / AUTOREGISTER_WEB_TOKEN 托管，请在环境变量中修改"},
+                status=400,
+            )
+            return True
+        cur_pw = str(body.get("current_password") or "")
+        new_pw = str(body.get("new_password") or "")
+        if not cur_pw or len(new_pw) < 4 or len(new_pw) > 256:
+            handler._send_json({"ok": False, "detail": "请填写当前密码及 4~256 位新密码"}, status=400)
+            return True
+        retry_after = srv.auth_login_retry_after(handler)
+        if retry_after:
+            handler._send_json(
+                {"ok": False, "detail": "登录失败次数过多，请稍后重试"},
+                status=429,
+                extra_headers={"Retry-After": str(retry_after)},
+            )
+            return True
+        auth_file = srv.get_auth_file()
+        try:
+            with interprocess_file_lock(auth_file):
+                old_rec = srv._load_auth_config()
+                if srv._configured_web_token():
+                    handler._send_json({"ok": False, "detail": "当前由环境变量托管，无法在线修改"}, status=400)
+                    return True
+                if not srv._verify_master_password(cur_pw):
+                    retry_after = srv.record_auth_login_failure(handler)
+                    if retry_after:
+                        handler._send_json(
+                            {"ok": False, "detail": "登录失败次数过多，请稍后重试"},
+                            status=429,
+                            extra_headers={"Retry-After": str(retry_after)},
+                        )
+                        return True
+                    handler._send_json({"ok": False, "detail": "当前密码不正确"}, status=401)
+                    return True
+                srv.clear_auth_login_failures(handler)
+                salt = srv.secrets.token_hex(16)
+                rec = {
+                    "salt": salt,
+                    "hash": srv._hash_password(new_pw, salt),
+                    "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "must_change": False,
+                }
+                if old_rec and old_rec.get("created_at"):
+                    rec["created_at"] = old_rec["created_at"]
+                srv._save_auth_config(rec)
+        except srv.AuthStorageCorruptError as exc:
+            handler._send_json({"ok": False, "detail": str(exc)}, status=503)
+            return True
+        cand = srv._extract_auth_token_from_headers(handler.headers)
+        remember_days = srv.get_session_remember_days(cand, default=7)
+        try:
+            srv._clear_all_sessions()
+            tok = srv._issue_session_token(remember_days=remember_days, handler=handler)
+        except RuntimeError as exc:
+            handler._send_json({"ok": False, "detail": str(exc)}, status=503)
+            return True
+        handler._send_json({
+            "ok": True,
+            "token": tok,
+            "must_change_password": False,
+            "remember_days": remember_days,
+            "expires_in": remember_days * 86400,
+        })
+        return True
+
+    if path == "/api/auth/sessions/revoke-all":
+        keep_current = bool(body.get("keep_current", True))
+        cand = srv._extract_auth_token_from_headers(handler.headers)
+        try:
+            revoked_count = srv.revoke_all_sessions(keep_token=cand if keep_current else "")
+        except RuntimeError as exc:
+            handler._send_json({"ok": False, "detail": str(exc)}, status=503)
+            return True
+        handler._send_json({
+            "ok": True,
+            "revoked_count": revoked_count,
+            "kept_current": keep_current,
+        })
+        return True
+
+    if path == "/api/auth/quick-login-code":
+        try:
+            if not srv._is_auth_initialized():
+                handler._send_json({"ok": False, "detail": "请先设置访问密码后再生成手机快捷登录码"}, status=400)
+                return True
+        except srv.AuthStorageCorruptError as exc:
+            handler._send_json({"ok": False, "detail": str(exc)}, status=503)
+            return True
+        try:
+            code, ttl, exp_ts = srv.issue_quick_login_code(created_by_ip=srv._extract_client_ip(handler))
+        except RuntimeError as exc:
+            handler._send_json({"ok": False, "detail": str(exc)}, status=503)
+            return True
+        handler._send_json({"ok": True, "code": code, "expires_in": ttl, "expires_at": exp_ts})
+        return True
+
+    if path == "/api/auth/exchange-quick-code":
+        code = str(body.get("code") or "").strip()
+        if not code or len(code) > 64:
+            handler._send_json({"ok": False, "detail": "请输入快捷登录码"}, status=400)
+            return True
+        days = srv._clamp_remember_days(body.get("remember_days", 30))
+        try:
+            if not srv._is_auth_initialized():
+                handler._send_json({"ok": False, "detail": "尚未初始化访问密码"}, status=409)
+                return True
+            retry_after = srv.auth_login_retry_after(handler)
+            if retry_after:
+                handler._send_json(
+                    {"ok": False, "detail": "登录失败次数过多，请稍后重试"},
+                    status=429,
+                    extra_headers={"Retry-After": str(retry_after)},
+                )
+                return True
+            if not srv.consume_quick_login_code(code):
+                retry_after = srv.record_auth_login_failure(handler)
+                if retry_after:
+                    handler._send_json(
+                        {"ok": False, "detail": "登录失败次数过多，请稍后重试"},
+                        status=429,
+                        extra_headers={"Retry-After": str(retry_after)},
+                    )
+                    return True
+                handler._send_json({"ok": False, "detail": "快捷登录码无效、已过期或已被使用"}, status=401)
+                return True
+            srv.clear_auth_login_failures(handler)
+        except srv.AuthStorageCorruptError as exc:
+            handler._send_json({"ok": False, "detail": str(exc)}, status=503)
+            return True
+        try:
+            tok = srv._issue_session_token(remember_days=days, handler=handler)
+        except RuntimeError as exc:
+            handler._send_json({"ok": False, "detail": str(exc)}, status=503)
+            return True
+        handler._send_json({
+            "ok": True,
+            "token": tok,
+            "remember_days": days,
+            "expires_in": days * 86400,
+        })
+        return True
+
+    if path == "/api/auth/stream-ticket":
+        ticket, ttl = srv.issue_stream_ticket()
+        handler._send_json({"ok": True, "ticket": ticket, "expires_in": ttl})
+        return True
+
     if path == "/api/jobs/start":
         from sites import discover_adapters
 
@@ -2160,6 +2603,8 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
         handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
         handler.send_header("Cache-Control", "no-cache")
         handler.send_header("Connection", "close")
+        if hasattr(handler, "_emit_cors_headers"):
+            handler._emit_cors_headers()
         handler.end_headers()
 
         live_cnt = 0
@@ -2753,6 +3198,35 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
             handler._send_json({"ok": False, "error": str(e)}, status=500)
         return True
 
+    m_ag_btw_q_post = re.fullmatch(r"/api/agent/sessions/([A-Za-z0-9_-]+)/side-question/queue", path)
+    if m_ag_btw_q_post:
+        sid = m_ag_btw_q_post.group(1)
+        raw_ms_q = body.get("max_steps")
+        max_steps_q: Optional[int] = None
+        if raw_ms_q is not None and raw_ms_q != "" and not isinstance(raw_ms_q, bool):
+            try:
+                max_steps_q = max(0, min(1000, int(raw_ms_q)))
+            except (TypeError, ValueError):
+                max_steps_q = None
+        try:
+            res = srv.agent_manager.enqueue_side_question(
+                sid,
+                str(body.get("question") or ""),
+                images=body.get("images") if isinstance(body.get("images"), list) else None,
+                files=body.get("files") if isinstance(body.get("files"), list) else None,
+                mode=str(body.get("mode") or "queue"),
+                llm_profile_id=str(body.get("llm_profile_id") or body.get("profile_id") or ""),
+                llm_model=str(body.get("llm_model") or ""),
+                llm_reasoning_effort=str(body.get("llm_reasoning_effort") or body.get("reasoning_effort") or ""),
+                max_steps=max_steps_q,
+            )
+            handler._send_json(res)
+        except KeyError as e:
+            handler._send_json({"ok": False, "error": str(e)}, status=404)
+        except ValueError as e:
+            handler._send_json({"ok": False, "error": str(e)}, status=400)
+        return True
+
     m_ag_btw_stop = re.fullmatch(r"/api/agent/sessions/([A-Za-z0-9_-]+)/side-question/stop", path)
     if m_ag_btw_stop:
         sid = m_ag_btw_stop.group(1)
@@ -2772,6 +3246,7 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
             return True
         question = str(body.get("question") or "").strip()
         raw_images = body.get("images") if isinstance(body.get("images"), list) else None
+        raw_files = [str(f) for f in body.get("files") if str(f or "").strip()] if isinstance(body.get("files"), list) else None
         if raw_images:
             from core.ai_agent import _normalize_session_image_refs
 
@@ -2782,7 +3257,7 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
                 return True
         else:
             norm_imgs = []
-        if not question and not norm_imgs:
+        if not question and not norm_imgs and not raw_files:
             handler._send_json({"ok": False, "error": "提问内容不能为空"}, status=400)
             return True
 
@@ -2802,6 +3277,8 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
         handler.send_header("Cache-Control", "no-cache")
         handler.send_header("Connection", "close")
         handler.send_header("X-Accel-Buffering", "no")
+        if hasattr(handler, "_emit_cors_headers"):
+            handler._emit_cors_headers()
         handler.end_headers()
 
         stop_ev = threading.Event()
@@ -2828,6 +3305,7 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
                     llm_reasoning_effort=effort_ov,
                     max_steps=max_steps_ov,
                     images=raw_images,
+                    files=raw_files,
                     on_event=_enqueue,
                     stop_event=stop_ev,
                 )
@@ -2880,6 +3358,7 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
             except (TypeError, ValueError):
                 max_steps_ov_sync = 24
         raw_images_sync = body.get("images") if isinstance(body.get("images"), list) else None
+        raw_files_sync = [str(f) for f in body.get("files") if str(f or "").strip()] if isinstance(body.get("files"), list) else None
         try:
             res = srv.agent_manager.ask_side_question(
                 sid,
@@ -2889,6 +3368,7 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
                 llm_reasoning_effort=str(body.get("llm_reasoning_effort") or body.get("reasoning_effort") or ""),
                 max_steps=max_steps_ov_sync,
                 images=raw_images_sync,
+                files=raw_files_sync,
             )
             handler._send_json(res)
         except KeyError as e:
@@ -2969,10 +3449,19 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
         handler._send_json(srv.agent_manager.test_guard_rule(str(body.get("tool") or "*"), body.get("args")))
         return True
 
+    if path == "/api/agent/approvals/approve-all":
+        raw_sids = body.get("session_ids") if isinstance(body.get("session_ids"), list) else None
+        handler._send_json(srv.agent_manager.approve_all_pending(session_ids=raw_sids))
+        return True
+
     m_ag_app = re.fullmatch(r"/api/agent/approvals/([A-Za-z0-9_-]+)", path)
     if m_ag_app:
         try:
-            res = srv.agent_manager.resolve_approval(m_ag_app.group(1), str(body.get("decision") or "reject"))
+            res = srv.agent_manager.resolve_approval(
+                m_ag_app.group(1),
+                str(body.get("decision") or "reject"),
+                note=str(body.get("note") or ""),
+            )
             handler._send_json(res)
         except KeyError as e:
             handler._send_json({"ok": False, "error": str(e)}, status=404)
@@ -3816,6 +4305,22 @@ def handle_studio_put(handler: Any, srv: Any, path: str, body: Dict[str, Any]) -
 
 def handle_studio_patch(handler: Any, srv: Any, path: str, body: Dict[str, Any]) -> bool:
     """Handle Studio PATCH routes."""
+    m_ag_pm = re.fullmatch(r"/api/agent/sessions/([A-Za-z0-9_-]+)/permission-mode", path)
+    if m_ag_pm:
+        try:
+            res = srv.agent_manager.set_session_permission_mode(
+                m_ag_pm.group(1),
+                str(body.get("permission_mode") or ""),
+            )
+            if isinstance(res.get("session"), dict):
+                res["session"] = enrich_agent_detail(res["session"])
+            handler._send_json(res)
+        except KeyError as e:
+            handler._send_json({"ok": False, "error": str(e)}, status=404)
+        except ValueError as e:
+            handler._send_json({"ok": False, "error": str(e)}, status=400)
+        return True
+
     m_prof = re.fullmatch(r"/api/llm/profiles/([^/]+)", path)
     if m_prof:
         from core import llm_profiles
@@ -3837,6 +4342,45 @@ def handle_studio_delete(
     qs: Optional[Dict[str, List[str]]] = None,
 ) -> bool:
     """Handle Studio DELETE routes."""
+    m_auth_sess_del = re.fullmatch(r"/api/auth/sessions/([^/]+)", path)
+    if m_auth_sess_del:
+        sid = unquote(m_auth_sess_del.group(1))
+        try:
+            revoked = srv.revoke_session_by_id(sid)
+        except RuntimeError as exc:
+            handler._send_json({"ok": False, "detail": str(exc)}, status=503)
+            return True
+        if not revoked:
+            handler._send_json({"ok": False, "detail": f"未找到活跃会话: {sid}"}, status=404)
+            return True
+        handler._send_json({"ok": True, "revoked": True, "session_id": sid})
+        return True
+
+    m_ag_btw_clear = re.fullmatch(r"/api/agent/sessions/([A-Za-z0-9_-]+)/side-questions", path)
+    if m_ag_btw_clear:
+        try:
+            handler._send_json(srv.agent_manager.clear_side_questions(m_ag_btw_clear.group(1)))
+        except KeyError as e:
+            handler._send_json({"ok": False, "error": str(e)}, status=404)
+        except ValueError as e:
+            handler._send_json({"ok": False, "error": str(e)}, status=400)
+        return True
+
+    m_ag_btw_q_del = re.fullmatch(r"/api/agent/sessions/([A-Za-z0-9_-]+)/side-question/queue/([A-Za-z0-9_-]+)", path)
+    if m_ag_btw_q_del:
+        try:
+            handler._send_json(
+                srv.agent_manager.delete_side_question_queue_item(
+                    m_ag_btw_q_del.group(1),
+                    m_ag_btw_q_del.group(2),
+                )
+            )
+        except KeyError as e:
+            handler._send_json({"ok": False, "error": str(e)}, status=404)
+        except ValueError as e:
+            handler._send_json({"ok": False, "error": str(e)}, status=400)
+        return True
+
     m_prof = re.fullmatch(r"/api/llm/profiles/([^/]+)", path)
     if m_prof:
         from core import llm_profiles

@@ -24,6 +24,7 @@ import {
   Download,
   FileCode2,
   FileUp,
+  Filter,
   GitBranch,
   Globe,
   Hash,
@@ -47,6 +48,7 @@ import {
   RotateCcw,
   Search,
   Share2,
+  Shield,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -55,6 +57,7 @@ import {
   Target,
   Terminal,
   Trash2,
+  Unlock,
   WrapText,
   Wrench,
   X,
@@ -71,6 +74,7 @@ import {
   saveLastActiveSession,
 } from '../lib/agentDrafts';
 import {
+  NOTIFY_PREF_EVENT,
   loadAgentNotifyPref,
   notifyAgentEvent,
   playSoftChime,
@@ -80,11 +84,46 @@ import {
 import {
   confirmedStops,
   latestSession,
+  mergePartialSessionUpdate,
   mergeSessionListItem,
   sessionEventCursor,
   sessionOutcome,
 } from '../lib/agentOutcome';
-import { approvalDecisionStatus, approvalIdOf, approvalUpdate, approvalView, currentApprovalId } from '../lib/agentApproval';
+import {
+  type ApprovalDecisionAction,
+  approvalIdOf,
+  approvalUpdate,
+  approvalView,
+  currentApprovalId,
+  resolveApprovalActionResult,
+} from '../lib/agentApproval';
+import {
+  BTW_ACCEPT_ATTR,
+  buildBtwBridgeMessage,
+  isBtwAllowedFile,
+  isBtwImageFile,
+  normalizeBtwFileNames,
+  normalizeBtwQueue,
+  removeBtwQueueItem,
+  splitBtwUploads,
+} from '../lib/btwHelpers';
+import {
+  formatLiveElapsed,
+  onGlobalSessionEvent,
+  patchGlobalSession,
+  shouldNotifyApprovalNow,
+  syncGlobalSessionsFromPage,
+} from '../lib/sessionLiveStore';
+import {
+  type ChatViewFilter,
+  type InterruptedResumeAction,
+  type LocalFilePathHint,
+  type QuickCommandPreset,
+  QUICK_COMMAND_PRESETS,
+  detectInterruptedResumeBanner,
+  detectLocalFilePathPaste,
+  filterChatMessages,
+} from '../lib/mobileChatHelpers';
 import { ApiError, apiFetch, getAuthToken, openAuthedEventSource, streamPostSSE } from '../lib/api';
 import { getViewCache, setViewCache } from '../lib/cache';
 import { copyText } from '../lib/clipboard';
@@ -108,17 +147,21 @@ import {
 import type {
   AgentApproval,
   AgentAutofixPayload,
+  AgentConfigResponse,
   AgentGoalState,
   AgentMessage,
   AgentMessageImage,
   AgentMessageMetrics,
+  AgentPermissionMode,
   AgentPlanStep,
   AgentQueuedMessage,
   AgentSessionDetail,
   AgentSessionSummary,
   AgentSessionUpload,
   AgentSideQuestion,
+  AgentSideQuestionQueueItem,
   AgentSideQuestionTool,
+  AgentToolTailState,
   ConsoleMeta,
   LlmProfile,
   LlmProfilesResponse,
@@ -1059,6 +1102,14 @@ const ToolExecutionCard = React.memo(function ToolExecutionCard({
             </span>
           )}
           <div className="ml-auto flex shrink-0 items-center gap-2">
+            {msg.auto_approved && (
+              <span
+                title={t('本会话处于完全权限模式，已自动放行', 'Auto-approved under Full Access mode')}
+                className="inline-flex shrink-0 items-center rounded bg-[var(--bg-muted)] px-1.5 py-0.5 font-sans text-[10px] font-medium text-[var(--text-muted)]"
+              >
+                {t('自动放行', 'Auto-approved')}
+              </span>
+            )}
             {thinkingText && (
               <span
                 title={t(
@@ -1427,18 +1478,23 @@ function ToolExecutionGroup({
                 `正在执行 ${summary.currentRunningName || '工具'} (${items.length - summary.runningCount + 1}/${items.length})`,
                 `Running ${summary.currentRunningName || 'tool'} (${items.length - summary.runningCount + 1}/${items.length})`
               )
-            : t(
-                `已调用 ${items.length} 个工具`,
-                items.length === 1 ? 'Called 1 tool' : `Called ${items.length} tools`
+            : isEn ? (
+                items.length === 1 ? '1 tool' : `${items.length} tools`
+              ) : (
+                <>
+                  <span className="hidden sm:inline">已调用 </span>
+                  {items.length}
+                  <span className="hidden sm:inline"> 个</span>工具
+                </>
               )}
         </span>
         <span
           title={summary.previewNames}
-          className="min-w-0 flex-1 truncate font-mono text-[11px] text-zinc-500 dark:text-zinc-400"
+          className="hidden min-w-0 flex-1 truncate font-mono text-[11px] text-zinc-500 sm:inline dark:text-zinc-400"
         >
           {summary.previewNames}
         </span>
-        <div className="ml-auto flex shrink-0 items-center gap-2">
+        <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-2">
           {summary.hasThinking && (
             <span
               title={
@@ -1450,9 +1506,18 @@ function ToolExecutionGroup({
             >
               <Brain className="h-2.5 w-2.5 shrink-0 opacity-80" />
               <span>
-                {isEn
-                  ? `Thought ${formatCompactTokens(summary.thinkingChars)}`
-                  : `含思考 ${formatCompactTokens(summary.thinkingChars)}字`}
+                {isEn ? (
+                  <>
+                    <span className="hidden sm:inline">Thought </span>
+                    {formatCompactTokens(summary.thinkingChars)}
+                  </>
+                ) : (
+                  <>
+                    <span className="hidden sm:inline">含思考 </span>
+                    {formatCompactTokens(summary.thinkingChars)}
+                    <span className="hidden sm:inline">字</span>
+                  </>
+                )}
               </span>
             </span>
           )}
@@ -1477,11 +1542,13 @@ function ToolExecutionGroup({
                 cacheHitToneClass(summary.batchCachePct)
               )}
             >
-              {t('缓存', 'Cache')} {summary.batchCachePct}%
+              <span className="hidden sm:inline">{t('缓存 ', 'Cache ')}</span>
+              <span className="sm:hidden">{t('缓', 'C')}</span>
+              {summary.batchCachePct}%
             </span>
           )}
           {durationText && (
-            <span className="font-mono text-[10.5px] tabular-nums text-zinc-400 dark:text-zinc-500">
+            <span className="hidden font-mono text-[10.5px] tabular-nums text-zinc-400 sm:inline dark:text-zinc-500">
               {durationText}
             </span>
           )}
@@ -1489,7 +1556,12 @@ function ToolExecutionGroup({
             {anyRunning
               ? t('运行中…', 'Running…')
               : anyFailed
-                ? t(`${summary.failedCount} 项异常`, `${summary.failedCount} failed`)
+                ? (
+                  <>
+                    <span className="hidden sm:inline">{t(`${summary.failedCount} 项异常`, `${summary.failedCount} failed`)}</span>
+                    <span className="sm:hidden">{summary.failedCount}{t('错', 'err')}</span>
+                  </>
+                )
                 : '✓'}
           </span>
         </div>
@@ -2041,12 +2113,13 @@ function ApprovalInlineCard({
     toolName: string;
     ruleName: string;
     reason?: string;
+    note?: string;
     args?: unknown;
     status: string;
     ts?: string;
   };
   busyId: string | null;
-  onDecision: (approvalId: string, approved: boolean) => void;
+  onDecision: (approvalId: string, decision: ApprovalDecisionAction) => void;
   canDecide: boolean;
 }) {
   const { t } = useI18n();
@@ -2055,16 +2128,28 @@ function ApprovalInlineCard({
   const argsPretty = useMemo(() => formatJsonPretty(approval.args), [approval.args]);
 
   if (!view.actionable) {
+    const noteText = approval.note?.trim();
     return (
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-200/80 bg-zinc-50/70 px-3.5 py-2.5 text-xs dark:border-zinc-800 dark:bg-zinc-900/50">
-        <div className="flex flex-wrap items-center gap-2">
-          <ShieldAlert className="h-3.5 w-3.5 text-zinc-400" />
-          <span className="font-mono font-semibold text-zinc-800 dark:text-zinc-200">{approval.toolName}</span>
-          {approval.ruleName && <Badge tone="neutral">{approval.ruleName}</Badge>}
+      <div className="rounded-xl border border-zinc-200/80 bg-zinc-50/70 px-3.5 py-2.5 text-xs dark:border-zinc-800 dark:bg-zinc-900/50">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <ShieldAlert className="h-3.5 w-3.5 text-zinc-400" />
+            <span className="font-mono font-semibold text-zinc-800 dark:text-zinc-200">{approval.toolName}</span>
+            {approval.ruleName && <Badge tone="neutral">{approval.ruleName}</Badge>}
+          </div>
+          <Badge tone={view.tone}>
+            <span>{view.label}</span>
+          </Badge>
         </div>
-        <Badge tone={view.tone}>
-          <span>{view.label}</span>
-        </Badge>
+        {noteText && (
+          <div className="mt-1.5 flex items-start gap-1.5 border-t border-zinc-200/70 pt-1.5 text-[11.5px] leading-4.5 text-zinc-600 dark:border-zinc-800/80 dark:text-zinc-300">
+            <CornerDownRight className="mt-0.5 h-3 w-3 shrink-0 text-rose-500/80 dark:text-rose-400/80" />
+            <span className="min-w-0 break-words [overflow-wrap:anywhere] whitespace-pre-wrap">
+              {t('改向意见：', 'Redirect note: ')}
+              {noteText}
+            </span>
+          </div>
+        )}
       </div>
     );
   }
@@ -2072,11 +2157,11 @@ function ApprovalInlineCard({
   return (
     <div className="rounded-xl border border-amber-300 bg-amber-50/90 p-4 shadow-xs dark:border-amber-800/80 dark:bg-amber-950/35">
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="flex items-start gap-2.5">
+        <div className="flex min-w-0 flex-1 items-start gap-2.5">
           <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-amber-300/80 bg-amber-100 text-amber-700 dark:border-amber-800 dark:bg-amber-900/60 dark:text-amber-300">
             <ShieldAlert className="h-4 w-4" />
           </div>
-          <div>
+          <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-xs font-semibold text-amber-950 dark:text-amber-100">
                 {t('高危操作等待人工审批', 'Approval required')}
@@ -2085,10 +2170,10 @@ function ApprovalInlineCard({
                 {approval.toolName}
               </Badge>
               {approval.ruleName && (
-                <Badge tone="neutral">
+                <span className="inline-block max-w-full rounded-md border border-zinc-200/80 bg-zinc-100 px-2 py-0.5 text-[11px] font-medium leading-snug text-zinc-700 whitespace-normal break-words dark:border-zinc-700/80 dark:bg-zinc-800/80 dark:text-zinc-300">
                   {t('命中规则：', 'Rule: ')}
                   {approval.ruleName}
-                </Badge>
+                </span>
               )}
             </div>
             {approval.reason && (
@@ -2097,12 +2182,13 @@ function ApprovalInlineCard({
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="grid w-full shrink-0 grid-cols-1 gap-1.5 sm:flex sm:w-auto sm:flex-wrap sm:items-center">
           <Button
             variant="danger"
             size="sm"
             disabled={Boolean(busyId)}
-            onClick={() => onDecision(approval.id, false)}
+            onClick={() => onDecision(approval.id, 'reject')}
+            className="min-h-[40px] w-full justify-center sm:min-h-0 sm:w-auto"
           >
             <X className="h-3.5 w-3.5" />
             <span>{t('拒绝', 'Reject')}</span>
@@ -2111,10 +2197,25 @@ function ApprovalInlineCard({
             variant="success"
             size="sm"
             disabled={Boolean(busyId)}
-            onClick={() => onDecision(approval.id, true)}
+            onClick={() => onDecision(approval.id, 'approve')}
+            className="min-h-[40px] w-full justify-center sm:min-h-0 sm:w-auto"
           >
             {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
             <span>{t('仅批准本次', 'Approve once')}</span>
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={Boolean(busyId)}
+            onClick={() => onDecision(approval.id, 'approve_all')}
+            title={t(
+              '批准本次并将本会话切换为完全权限，后续免逐条确认',
+              'Approve and enable Full Access for this session'
+            )}
+            className="min-h-[40px] w-full justify-center border-amber-400/80 bg-amber-500/15 text-amber-900 hover:bg-amber-500/25 sm:min-h-0 sm:w-auto dark:border-amber-600/75 dark:bg-amber-500/20 dark:text-amber-100 dark:hover:bg-amber-500/30"
+          >
+            <Unlock className="h-3.5 w-3.5" />
+            <span>{t('完全批准', 'Approve all')}</span>
           </Button>
         </div>
       </div>
@@ -2132,6 +2233,75 @@ function ApprovalInlineCard({
     </div>
   );
 }
+
+/* ---------- Collapsible Live Tool Tail Terminal Box ---------- */
+
+const ToolLiveTailBox = React.memo(function ToolLiveTailBox({
+  tail,
+  collapsed,
+  onToggleCollapse,
+}: {
+  tail: AgentToolTailState;
+  collapsed: boolean;
+  onToggleCollapse: () => void;
+}) {
+  const { t, isEn } = useI18n();
+  const preRef = useRef<HTMLPreElement>(null);
+  const stickBottomRef = useRef(true);
+  const visibleLines = useMemo(() => tail.lines.slice(-40), [tail.lines]);
+  const text = useMemo(() => visibleLines.join('\n'), [visibleLines]);
+
+  useEffect(() => {
+    if (collapsed || !stickBottomRef.current) return;
+    const el = preRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [text, collapsed]);
+
+  if (!tail.lines.length) return null;
+
+  return (
+    <div
+      data-tool-live-tail="true"
+      className="mt-1.5 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-zinc-950/92 text-zinc-200 dark:bg-zinc-950/95"
+    >
+      <div className="flex items-center justify-between gap-2 border-b border-zinc-800/90 px-2.5 py-1.5 text-[11px]">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <Terminal className="h-3 w-3 shrink-0 text-sky-400" />
+          <span className="truncate font-mono font-medium text-zinc-100">{tail.tool_name}</span>
+          {typeof tail.elapsed_s === 'number' && Number.isFinite(tail.elapsed_s) && tail.elapsed_s >= 1 && (
+            <span className="shrink-0 font-mono text-[10px] tabular-nums text-zinc-400">
+              {Math.round(tail.elapsed_s)}s
+            </span>
+          )}
+          <span className="shrink-0 font-mono text-[10px] tabular-nums text-zinc-500">
+            {isEn ? `${tail.lines.length} lines` : `${tail.lines.length} 行`}
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={onToggleCollapse}
+          className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
+        >
+          <ChevronRight className={cn('h-3 w-3 transition-transform duration-150', !collapsed && 'rotate-90')} />
+          <span>{collapsed ? t('展开实时日志', 'Expand live log') : t('收起实时日志', 'Collapse live log')}</span>
+        </button>
+      </div>
+      {!collapsed && (
+        <pre
+          ref={preRef}
+          onScroll={() => {
+            const el = preRef.current;
+            if (!el) return;
+            stickBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+          }}
+          className="stream-scroller m-0 max-h-[160px] overflow-auto px-3 py-2 font-mono text-[11px] leading-4 whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-zinc-200"
+        >
+          {text}
+        </pre>
+      )}
+    </div>
+  );
+});
 
 /* ---------- Inline <think>/<thinking> Extractor (Code-Fence & Backtick Safe, Streaming-Aware) ---------- */
 
@@ -2543,6 +2713,9 @@ const AgentModelPicker = React.memo(function AgentModelPicker({
   onSelectModel,
   onResetToProfileDefault,
   onRefreshModels,
+  profileOptions,
+  selectedProfileId,
+  onSelectProfile,
 }: {
   profile: LlmProfile;
   selectedModel?: string;
@@ -2552,6 +2725,9 @@ const AgentModelPicker = React.memo(function AgentModelPicker({
   onSelectModel: (model: string) => void;
   onResetToProfileDefault?: () => void;
   onRefreshModels: () => Promise<void>;
+  profileOptions?: Array<{ value: string; label: string; hint?: string }>;
+  selectedProfileId?: string;
+  onSelectProfile?: (nextProfileId: string) => void;
 }) {
   const { t, isEn } = useI18n();
   const effectiveModel = (selectedModel || profile.model || '').trim();
@@ -2628,6 +2804,10 @@ const AgentModelPicker = React.memo(function AgentModelPicker({
       return true;
     });
   }, [allModels, prefix, pinnedSet, query]);
+
+  useEffect(() => {
+    setPrefix('all');
+  }, [profile.id]);
 
   useEffect(() => {
     setActiveIdx(0);
@@ -2707,9 +2887,10 @@ const AgentModelPicker = React.memo(function AgentModelPicker({
   };
 
   const showChannelTag = isSearching || prefix === 'all' || prefix === '__pinned__';
+  const shortTriggerModel = effectiveModel ? splitModelId(effectiveModel).shortName : '';
 
   return (
-    <div ref={wrapRef} className="relative inline-block shrink-0">
+    <div ref={wrapRef} className="relative flex min-w-0 max-w-[162px] shrink items-center sm:max-w-[208px]">
       <button
         type="button"
         disabled={switching}
@@ -2718,22 +2899,25 @@ const AgentModelPicker = React.memo(function AgentModelPicker({
         title={
           isSessionOverride
             ? isEn
-              ? `Session override model: ${effectiveModel} (this session only; click to change)`
-              : `当前会话独立指定模型：${effectiveModel}（不影响其他会话；点击切换）`
+              ? `Session override model: ${effectiveModel} (${profile.name}; click to change)`
+              : `当前会话独立指定模型：${effectiveModel}（渠道：${profile.name}；点击切换）`
             : isEn
-              ? `${effectiveModel} (${allModels.length} models available; click to pick for this session)`
-              : `${effectiveModel}（共 ${allModels.length} 个可选模型，点击为本会话单独选模型）`
+              ? `${effectiveModel} (${profile.name} · ${allModels.length} models; click to switch)`
+              : `${effectiveModel}（渠道：${profile.name} · 共 ${allModels.length} 个模型，点击切换）`
         }
         onClick={() => setOpen((v) => !v)}
-        className="flex h-6 max-w-[208px] items-center justify-between gap-1 rounded-md border border-transparent bg-transparent px-1.5 font-sans text-[11px] font-medium text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/70 disabled:opacity-50 dark:text-zinc-300 dark:hover:bg-zinc-800/80 dark:hover:text-zinc-100 cursor-pointer"
+        className="flex h-6 w-full min-w-0 max-w-full items-center justify-between gap-1 rounded-md border border-transparent bg-transparent px-1.5 font-sans text-[11px] font-medium text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/70 disabled:opacity-50 dark:text-zinc-300 dark:hover:bg-zinc-800/80 dark:hover:text-zinc-100 cursor-pointer"
       >
-        {isSessionOverride && (
+        {isSessionOverride ? (
           <span
             className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent-solid)]"
             title={t('当前会话独立模型', 'Session-specific model')}
           />
+        ) : (
+          <Cpu className="h-3 w-3 shrink-0 text-[var(--text-muted)] sm:hidden" />
         )}
-        <span className="min-w-0 truncate">{effectiveModel || t('选择模型', 'Select model')}</span>
+        <span className="hidden min-w-0 flex-1 truncate text-left sm:inline">{effectiveModel || t('选择模型', 'Select model')}</span>
+        <span className="min-w-0 flex-1 truncate text-left sm:hidden">{shortTriggerModel || t('选择模型', 'Model')}</span>
         {switching ? (
           <Loader2 className="h-3 w-3 shrink-0 animate-spin text-zinc-400" />
         ) : (
@@ -2763,6 +2947,40 @@ const AgentModelPicker = React.memo(function AgentModelPicker({
               'fixed z-[75] flex max-w-[calc(100vw-16px)] flex-col overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-2xl'
             )}
           >
+            {/* 手机端合并式渠道切换行（把原底栏左侧渠道下拉收进弹窗顶部，省出底栏全部空间） */}
+            {profileOptions && profileOptions.length > 1 && onSelectProfile && (
+              <div className="flex shrink-0 items-center gap-1.5 border-b border-[var(--border-hairline)] bg-[var(--bg-mantle)] px-2.5 py-1.5 sm:hidden">
+                <span className="shrink-0 text-[10.5px] font-medium text-[var(--text-muted)]">
+                  {t('渠道', 'Channel')}
+                </span>
+                <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto no-scrollbar">
+                  {profileOptions.map((opt) => {
+                    const isCur = (selectedProfileId || FOLLOW_GLOBAL_VALUE) === opt.value;
+                    const compactLabel =
+                      opt.value === FOLLOW_GLOBAL_VALUE
+                        ? t('★ 全局默认', '★ Global')
+                        : opt.label;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => onSelectProfile(opt.value)}
+                        title={opt.label}
+                        className={cn(
+                          'inline-flex h-6 shrink-0 items-center rounded-md border px-2 text-[11px] font-medium whitespace-nowrap transition-colors cursor-pointer',
+                          isCur
+                            ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                            : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)]'
+                        )}
+                      >
+                        {compactLabel}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             {/* 顶部无框命令面板式搜索栏（Raycast / Linear 风格，无嵌套双边框） */}
             <div className="flex h-10 shrink-0 items-center gap-2 border-b border-[var(--border-hairline)] px-3">
               <Search className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
@@ -2805,10 +3023,72 @@ const AgentModelPicker = React.memo(function AgentModelPicker({
               </button>
             </div>
 
-            {/* 主体：左侧渠道垂直分栏 + 右侧纯净模型列表 */}
-            <div className="flex h-[320px] min-h-0 overflow-hidden">
+            {/* 手机端横向模型分组胶囊（取代 144px 左侧栏，让 331px 窄屏完整展示模型全名） */}
+            {hasSidebar && (
+              <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-[var(--border-hairline)] bg-[var(--bg-mantle)]/70 px-2 py-1.5 no-scrollbar sm:hidden">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPrefix('all');
+                    if (query) setQuery('');
+                  }}
+                  className={cn(
+                    'inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-2 text-[11px] whitespace-nowrap transition-colors cursor-pointer',
+                    !isSearching && prefix === 'all'
+                      ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent-text)]'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-muted)]'
+                  )}
+                >
+                  <span>{t('全部', 'All')}</span>
+                  <span className="font-mono text-[10px] opacity-65">{allModels.length}</span>
+                </button>
+                {pinnedSet.size > 0 && pinnedSet.size < allModels.length && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPrefix('__pinned__');
+                      if (query) setQuery('');
+                    }}
+                    className={cn(
+                      'inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-2 text-[11px] whitespace-nowrap transition-colors cursor-pointer',
+                      !isSearching && prefix === '__pinned__'
+                        ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent-text)]'
+                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-muted)]'
+                    )}
+                  >
+                    <Star className="h-2.5 w-2.5 shrink-0 opacity-75" />
+                    <span>{t('置顶', 'Pinned')}</span>
+                  </button>
+                )}
+                {prefixGroups.map(([pfx, cnt]) => {
+                  const active = !isSearching && prefix === pfx;
+                  return (
+                    <button
+                      key={pfx}
+                      type="button"
+                      onClick={() => {
+                        setPrefix(pfx);
+                        if (query) setQuery('');
+                      }}
+                      className={cn(
+                        'inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-2 font-mono text-[10.5px] whitespace-nowrap transition-colors cursor-pointer',
+                        active
+                          ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent-text)]'
+                          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-muted)]'
+                      )}
+                    >
+                      <span>{pfx}</span>
+                      <span className="text-[9.5px] opacity-60">{cnt}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* 主体：桌面端左侧渠道垂直分栏 + 右侧纯净模型列表（手机端全宽模型列表） */}
+            <div className="flex h-[280px] min-h-0 overflow-hidden sm:h-[320px]">
               {hasSidebar && (
-                <div className="stream-scroller flex w-[144px] shrink-0 flex-col gap-0.5 overflow-y-auto border-r border-[var(--border-hairline)] bg-[var(--bg-mantle)] p-1.5">
+                <div className="stream-scroller hidden w-[144px] shrink-0 flex-col gap-0.5 overflow-y-auto border-r border-[var(--border-hairline)] bg-[var(--bg-mantle)] p-1.5 sm:flex">
                   <button
                     type="button"
                     onClick={() => {
@@ -3169,12 +3449,33 @@ const ContextWindowPopover = React.memo(function ContextWindowPopover({
         )}
       >
         {compacting && <Loader2 className="h-2.5 w-2.5 animate-spin text-[var(--accent-text)]" />}
-        <span>
+        <span className="hidden sm:inline">
           {compacting
             ? t('压缩中…', 'Compacting...')
             : isEn
               ? `Context ${usagePct}%`
               : `上下文 ${usagePct}%`}
+        </span>
+        <span className="inline-flex items-center gap-1 font-mono text-[10.5px] tabular-nums sm:hidden">
+          {compacting ? (
+            t('压缩中…', 'Compacting...')
+          ) : cacheHitPct !== null ? (
+            <>
+              <span className={cn('font-medium', cacheHitToneClass(cacheHitPct))}>
+                {isEn ? `C${cacheHitPct}%` : `缓${cacheHitPct}%`}
+              </span>
+              <span className="opacity-40">·</span>
+              <span>{usagePct}%</span>
+            </>
+          ) : stepsCount > 0 ? (
+            <>
+              <span>{isEn ? `${stepsCount}s` : `${stepsCount}步`}</span>
+              <span className="opacity-40">·</span>
+              <span>{usagePct}%</span>
+            </>
+          ) : (
+            <span>{isEn ? `Ctx ${usagePct}%` : `窗${usagePct}%`}</span>
+          )}
         </span>
       </button>
 
@@ -3392,9 +3693,12 @@ const PlanTodoPopover = React.memo(function PlanTodoPopover({ steps }: { steps: 
         ) : (
           <ListTodo className="h-3 w-3 shrink-0" />
         )}
-        <span>{t('进度', 'Plan')}</span>
-        <span className="tabular-nums opacity-85">
+        <span className="hidden sm:inline">{t('进度', 'Plan')}</span>
+        <span className="hidden tabular-nums opacity-85 sm:inline">
           ({doneCount}/{steps.length})
+        </span>
+        <span className="font-mono text-[10.5px] tabular-nums opacity-85 sm:hidden">
+          {doneCount}/{steps.length}
         </span>
       </button>
 
@@ -3523,12 +3827,13 @@ function buildEditedUserDraft(raw: string, isEn = false): string {
 }
 
 type RenderBlockItem =
-  | { kind: 'message'; msg: AgentMessage; idx: number; key: string }
+  | { kind: 'message'; msg: AgentMessage; idx: number; key: string; userTurnIndex?: number }
   | { kind: 'tool_group'; items: AgentMessage[]; firstIdx: number; key: string; trailingThinking?: string };
 
 const HistoryMessageBlock = React.memo(function HistoryMessageBlock({
   msg,
   idx,
+  userTurnIndex,
   sessionId,
   approvalBusyId,
   canApprove,
@@ -3544,11 +3849,12 @@ const HistoryMessageBlock = React.memo(function HistoryMessageBlock({
 }: {
   msg: AgentMessage;
   idx: number;
+  userTurnIndex?: number;
   sessionId?: string;
   approvalBusyId: string | null;
   canApprove: boolean;
   onPreviewShot?: (url: string, title: string) => void;
-  onApprovalDecision: (approvalId: string, approved: boolean) => void;
+  onApprovalDecision: (approvalId: string, decision: ApprovalDecisionAction) => void;
   onEditUserMessage?: (content: string) => void;
   onForkFromMessage?: (messageId: string) => void;
   onRewindFromMessage?: (messageId: string) => void;
@@ -3587,7 +3893,11 @@ const HistoryMessageBlock = React.memo(function HistoryMessageBlock({
     const msgId = String(msg.id || '').trim();
     const isRewindArmed = Boolean(msgId && rewindArmedId === msgId);
     return (
-      <div data-msg-id={msgId || undefined} className="group flex justify-end">
+      <div
+        data-msg-id={msgId || undefined}
+        data-user-turn-index={userTurnIndex}
+        className="group flex justify-end"
+      >
         <div className="flex max-w-[82%] flex-col items-end gap-1">
           {(msg.steered || msg.goal) && (
             <div className="flex items-center gap-1">
@@ -3752,6 +4062,7 @@ const HistoryMessageBlock = React.memo(function HistoryMessageBlock({
           toolName: msg.tool_name || msg.tool || msg.name || 'tool',
           ruleName: msg.rule_name || msg.rule || '',
           reason: msg.reason || msg.content,
+          note: msg.note,
           args: msg.tool_args ?? msg.args ?? msg.arguments,
           status: msg.status || 'unknown',
           ts: msg.ts || msg.created_at,
@@ -3790,13 +4101,19 @@ const HistoryMessageBlock = React.memo(function HistoryMessageBlock({
   const hasVisibleBody = Boolean(displayContent.trim() || hasGoalDoneTag || goalBlockedMatch);
   const thinkingOnly = Boolean(effectiveThinking && !hasVisibleBody);
   const assistantMsgId = String(msg.id || '').trim();
+  const [mobileStatsOpen, setMobileStatsOpen] = useState(false);
+  const mobileTokS =
+    msg.metrics && typeof msg.metrics.tok_s === 'number' && Number.isFinite(msg.metrics.tok_s) && msg.metrics.tok_s > 0
+      ? msg.metrics.tok_s
+      : null;
+  const hasDetailMeta = Boolean(msgModel || msg.metrics);
 
   return (
     <div data-msg-id={assistantMsgId || undefined} className="group min-w-0">
       <div
         className={cn(
           'min-w-0 overflow-hidden bg-[var(--assistant-bubble-bg)]',
-          thinkingOnly ? 'rounded-lg px-1.5 py-1' : 'rounded-xl px-4 py-3'
+          thinkingOnly ? 'rounded-lg px-1.5 py-1' : 'rounded-xl px-3 py-2.5 sm:px-4 sm:py-3'
         )}
       >
         {effectiveThinking && (
@@ -3819,45 +4136,71 @@ const HistoryMessageBlock = React.memo(function HistoryMessageBlock({
           </div>
         )}
       </div>
-      <div className="mt-1 flex flex-wrap items-center justify-between gap-2 px-1 text-[10.5px] text-[var(--text-muted)]">
+      <div className="mt-1 flex flex-wrap items-center justify-between gap-1.5 px-1 text-[10.5px] text-[var(--text-muted)] sm:gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           {(msg.ts || msg.created_at) && (
             <span className="font-mono tabular-nums">
               {formatCompactTime(msg.ts || msg.created_at)}
             </span>
           )}
+          {/* 移动端极简单行速度/详情折叠芯片（点开看完整模型与 Token 消耗） */}
+          {hasDetailMeta && (
+            <button
+              type="button"
+              onClick={() => setMobileStatsOpen((v) => !v)}
+              aria-expanded={mobileStatsOpen}
+              className="inline-flex items-center gap-1 rounded bg-[var(--bg-muted)]/75 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-muted)] sm:hidden cursor-pointer"
+            >
+              <span>{mobileTokS !== null ? `${mobileTokS.toFixed(0)} tok/s` : t('详情', 'Stats')}</span>
+              <ChevronDown className={cn('h-2.5 w-2.5 transition-transform', mobileStatsOpen && 'rotate-180')} />
+            </button>
+          )}
           {msgModel && (
             <span
               title={msgModel}
-              className="max-w-[180px] truncate rounded bg-[var(--bg-muted)]/75 px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]"
+              className="hidden max-w-[180px] truncate rounded bg-[var(--bg-muted)]/75 px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] sm:inline-block"
             >
               {shortenModelName(msgModel)}
             </span>
           )}
-          {msg.metrics && <MessageTelemetryStrip metrics={msg.metrics} />}
+          {msg.metrics && (
+            <span className="hidden sm:inline-flex">
+              <MessageTelemetryStrip metrics={msg.metrics} />
+            </span>
+          )}
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1">
           {assistantMsgId && onForkFromMessage && (
             <button
               type="button"
               onClick={() => onForkFromMessage(assistantMsgId)}
               title={t('从这条回复分叉出新会话', 'Fork new session from this reply')}
               aria-label={t('从这条回复分叉', 'Fork from this reply')}
-              className="inline-flex h-5 items-center gap-1 rounded px-1.5 text-[10.5px] font-medium text-[var(--text-muted)] opacity-50 transition-[opacity,color,background-color] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus-visible:opacity-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/70 cursor-pointer"
+              className="inline-flex h-5 items-center gap-1 rounded px-1.5 text-[10.5px] font-medium text-[var(--text-muted)] opacity-70 transition-[opacity,color,background-color] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] sm:opacity-50 group-hover:opacity-100 focus-visible:opacity-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/70 cursor-pointer"
             >
               <GitBranch className="h-2.5 w-2.5 shrink-0" />
-              <span>{t('分叉', 'Fork')}</span>
+              <span className="hidden sm:inline">{t('分叉', 'Fork')}</span>
             </button>
           )}
           {displayContent.trim() && (
             <CopyButton
               text={displayContent}
               variant="ghost"
-              className="h-5 px-1.5 opacity-50 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
+              className="h-5 px-1.5 opacity-70 transition-opacity sm:opacity-50 group-hover:opacity-100 focus-visible:opacity-100"
             />
           )}
         </div>
       </div>
+      {mobileStatsOpen && hasDetailMeta && (
+        <div className="mt-1 flex flex-wrap items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-mantle)]/70 px-2 py-1 text-[10px] text-[var(--text-secondary)] sm:hidden">
+          {msgModel && (
+            <span title={msgModel} className="max-w-full truncate font-mono text-[10px]">
+              {shortenModelName(msgModel)}
+            </span>
+          )}
+          {msg.metrics && <MessageTelemetryStrip metrics={msg.metrics} />}
+        </div>
+      )}
     </div>
   );
 });
@@ -3884,7 +4227,7 @@ const SessionHistoryList = React.memo(function SessionHistoryList({
   approvalBusyId: string | null;
   pendingApprovalId: string;
   onPreviewShot: (url: string, title: string) => void;
-  onApprovalDecision: (approvalId: string, approved: boolean) => void;
+  onApprovalDecision: (approvalId: string, decision: ApprovalDecisionAction) => void;
   onEditUserMessage?: (content: string) => void;
   onForkFromMessage?: (messageId: string) => void;
   onRewindFromMessage?: (messageId: string) => void;
@@ -3930,6 +4273,7 @@ const SessionHistoryList = React.memo(function SessionHistoryList({
             key={block.key}
             msg={block.msg}
             idx={block.idx}
+            userTurnIndex={block.userTurnIndex}
             sessionId={sessionId}
             approvalBusyId={block.msg.role === 'approval' ? approvalBusyId : null}
             canApprove={Boolean(pendingApprovalId) && block.msg.role === 'approval' &&
@@ -4389,6 +4733,7 @@ function canReuseMessageRef(pm: AgentMessage, im: AgentMessage): boolean {
   if (pm.status !== im.status || pm.ok !== im.ok || pm.error !== im.error) return false;
   if (pm.duration_ms !== im.duration_ms || pm.steered !== im.steered) return false;
   if (pm.screenshot_url !== im.screenshot_url || pm.checkpoint_id !== im.checkpoint_id) return false;
+  if (Boolean(pm.auto_approved) !== Boolean(im.auto_approved)) return false;
   if ((pm.content ?? '') !== (im.content ?? '')) return false;
   if (imageListSignature(pm.images) !== imageListSignature(im.images)) return false;
   if ((pm.thinking ?? '') !== (im.thinking ?? '')) return false;
@@ -4514,6 +4859,43 @@ function mergeSessionDetailSnapshot(
   };
 }
 
+const APPROVAL_ALLOWED_SLASH_COMMANDS = new Set(['stop', 'btw', 'new', 'export']);
+
+function resolveActivePendingApprovalId(
+  detail: AgentSessionDetail | null | undefined,
+  activeStatus: string
+): string {
+  if (activeStatus !== 'waiting_approval' || !detail) return '';
+  const direct = currentApprovalId(detail);
+  if (direct) return direct;
+  if (detail.status !== 'waiting_approval') {
+    return currentApprovalId({ ...detail, status: 'waiting_approval' });
+  }
+  return '';
+}
+
+const LiveElapsedLabel = React.memo(function LiveElapsedLabel({
+  startedAt,
+  fallbackSec,
+  prefix,
+}: {
+  startedAt?: number;
+  fallbackSec?: number;
+  prefix?: string;
+}) {
+  const hasStart = typeof startedAt === 'number' && Number.isFinite(startedAt) && startedAt > 0;
+  const [nowSec, setNowSec] = useState(() => Date.now() / 1000);
+  useEffect(() => {
+    if (!hasStart) return;
+    setNowSec(Date.now() / 1000);
+    const timer = window.setInterval(() => setNowSec(Date.now() / 1000), 1000);
+    return () => window.clearInterval(timer);
+  }, [hasStart, startedAt]);
+  const label = formatLiveElapsed(hasStart ? startedAt : undefined, nowSec, fallbackSec);
+  if (!label) return null;
+  return <>{prefix ? `${prefix}${label}` : label}</>;
+});
+
 export const AgentChatPage = React.memo(function AgentChatPage({
   meta,
   onNavigate,
@@ -4622,14 +5004,25 @@ export const AgentChatPage = React.memo(function AgentChatPage({
   const [is2xl, setIs2xl] = useState(() =>
     typeof window !== 'undefined' && window.matchMedia ? window.matchMedia('(min-width: 1536px)').matches : false
   );
+  const [isCompactMobile, setIsCompactMobile] = useState(() =>
+    typeof window !== 'undefined' && window.matchMedia ? window.matchMedia('(max-width: 639px)').matches : false
+  );
 
   useEffect(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return;
     const mq = window.matchMedia('(min-width: 1536px)');
-    const onMq = () => setIs2xl(mq.matches);
+    const mqSm = window.matchMedia('(max-width: 639px)');
+    const onMq = () => {
+      setIs2xl(mq.matches);
+      setIsCompactMobile(mqSm.matches);
+    };
     onMq();
     mq.addEventListener('change', onMq);
-    return () => mq.removeEventListener('change', onMq);
+    mqSm.addEventListener('change', onMq);
+    return () => {
+      mq.removeEventListener('change', onMq);
+      mqSm.removeEventListener('change', onMq);
+    };
   }, []);
 
   // LLM profiles for dropdown (SWR 0ms 秒显)
@@ -4658,7 +5051,12 @@ export const AgentChatPage = React.memo(function AgentChatPage({
   const [detailLoading, setDetailLoading] = useState(() => Boolean(initialSessionId && !initialSessionDetail));
   const [visibleBlockLimit, setVisibleBlockLimit] = useState(INITIAL_VISIBLE_BLOCKS);
   const [hasLiveStream, setHasLiveStream] = useState(false);
-  const [showJumpBottom, setShowJumpBottom] = useState(false);
+  const [userScrolledUp, setUserScrolledUp] = useState(false);
+  const [chatViewFilter, setChatViewFilter] = useState<ChatViewFilter>('all');
+  const [mobileFilterOpen, setMobileFilterOpen] = useState(false);
+  const [dismissedResumeKeys, setDismissedResumeKeys] = useState<Record<string, true>>({});
+  const [pastedLocalPath, setPastedLocalPath] = useState<LocalFilePathHint | null>(null);
+  const [dismissedPathHint, setDismissedPathHint] = useState<string>('');
   const [sseState, setSseState] = useState<'idle' | 'connected' | 'reconnecting'>('idle');
   const [previewShot, setPreviewShot] = useState<{ url: string; title: string; historySid?: string } | null>(null);
   const isMother = meta?.edition === 'mother';
@@ -4761,6 +5159,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     width: 560,
   });
   const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
   const [stoppingIds, setStoppingIds] = useState<Set<string>>(() => new Set());
   const [stoppingAll, setStoppingAll] = useState(false);
   const stopping = stoppingAll || stoppingIds.has(activeSessionId);
@@ -4873,19 +5272,26 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       return rest;
     });
   }, []);
-  const [btwSending, setBtwSending] = useState(false);
   const [btwPendingImagesBySession, setBtwPendingImagesBySession] = useState<Record<string, AgentSessionUpload[]>>(
     () => initBoot.btwPendingImages
   );
   const btwPendingImagesBySessionRef = useRef(btwPendingImagesBySession);
   btwPendingImagesBySessionRef.current = btwPendingImagesBySession;
   const [btwUploadingImage, setBtwUploadingImage] = useState(false);
+  const [btwCreatingWelcome, setBtwCreatingWelcome] = useState(false);
+  const [btwBusyMode, setBtwBusyMode] = useState<'queue' | 'steer'>('queue');
+  const [btwQueueActionId, setBtwQueueActionId] = useState<string | null>(null);
+  const [btwQueueing, setBtwQueueing] = useState(false);
+  const [btwBridgingId, setBtwBridgingId] = useState<string | null>(null);
+  const [btwClearing, setBtwClearing] = useState(false);
+  const [btwDragOver, setBtwDragOver] = useState(false);
   const btwFileInputRef = useRef<HTMLInputElement>(null);
   type BtwStreamingDraft = {
     reqToken: number;
     id: string;
     question: string;
     images?: AgentMessageImage[];
+    files?: string[];
     committedThinking: string;
     committedAnswer: string;
     thinking: string;
@@ -4898,21 +5304,69 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     lastUpdateAt: number;
     estTokens: number;
   };
-  const [btwStreaming, setBtwStreaming] = useState<BtwStreamingDraft | null>(null);
-  const btwStreamingRef = useRef<BtwStreamingDraft | null>(null);
-  const btwAbortRef = useRef<AbortController | null>(null);
+  type BtwSessionStreamSlot = {
+    reqToken: number;
+    draft: BtwStreamingDraft;
+    abort: AbortController;
+    flushTimer: number | null;
+    manualStop: boolean;
+    clearing?: boolean;
+  };
+  const [btwStreamingBySession, setBtwStreamingBySession] = useState<Record<string, BtwStreamingDraft>>({});
+  const btwStreamingBySessionRef = useRef(btwStreamingBySession);
+  btwStreamingBySessionRef.current = btwStreamingBySession;
+  const btwStreamsRef = useRef<Map<string, BtwSessionStreamSlot>>(new Map());
   const btwReqTokenRef = useRef(0);
-  const btwManualStopTokenRef = useRef(0);
-  const btwSwitchedAbortTokenRef = useRef(0);
-  const btwSwitchedControllersRef = useRef<WeakSet<AbortController>>(new WeakSet());
-  const btwSessionIdRef = useRef('');
-  const btwFlushTimerRef = useRef<number | null>(null);
+  const btwStreaming = activeSessionId ? btwStreamingBySession[activeSessionId] || null : null;
+  const btwSending = Boolean(btwStreaming || (!activeSessionId && btwCreatingWelcome));
   const btwScrollRef = useRef<HTMLDivElement>(null);
   const btwTextareaRef = useRef<HTMLTextAreaElement>(null);
   const btwStickBottomRef = useRef(true);
   const btwProgrammaticScrollRef = useRef(false);
   const btwSmoothTimerRef = useRef<number | null>(null);
   const [btwShowJumpBottom, setBtwShowJumpBottom] = useState(false);
+  // Phase 1: per-session permission mode, live tool tail & pending-approval jump
+  const [draftPermissionMode, setDraftPermissionMode] = useState<AgentPermissionMode>('standard');
+  const draftPermissionModeRef = useRef<AgentPermissionMode>('standard');
+  draftPermissionModeRef.current = draftPermissionMode;
+  const defaultPermissionModeRef = useRef<AgentPermissionMode>('standard');
+  const draftPermissionTouchedRef = useRef(false);
+  const isAwaitingApprovalRef = useRef(false);
+  const [togglingPermissionMode, setTogglingPermissionMode] = useState(false);
+  const [approvingAll, setApprovingAll] = useState(false);
+  const approvalCycleIdxRef = useRef(0);
+  const [toolTailBySession, setToolTailBySession] = useState<Record<string, AgentToolTailState>>({});
+  const [toolTailCollapsedBySession, setToolTailCollapsedBySession] = useState<Record<string, boolean>>({});
+  const updateToolTail = useCallback(
+    (sid: string, toolName: string, lines: string[], elapsedS?: number, append = false) => {
+      if (!sid) return;
+      setToolTailBySession((prev) => {
+        const cur = prev[sid];
+        const mergedLines = append && cur && cur.tool_name === toolName
+          ? [...cur.lines, ...lines].slice(-80)
+          : lines.slice(-80);
+        return {
+          ...prev,
+          [sid]: {
+            tool_name: toolName || cur?.tool_name || 'tool',
+            lines: mergedLines,
+            elapsed_s: elapsedS ?? cur?.elapsed_s,
+            updated_at: Date.now(),
+          },
+        };
+      });
+    },
+    []
+  );
+  const clearToolTail = useCallback((sid: string) => {
+    if (!sid) return;
+    setToolTailBySession((prev) => {
+      if (!(sid in prev)) return prev;
+      const next = { ...prev };
+      delete next[sid];
+      return next;
+    });
+  }, []);
   const [exportingMd, setExportingMd] = useState(false);
   const [copyingMd, setCopyingMd] = useState(false);
   const [copiedMd, setCopiedMd] = useState(false);
@@ -4955,8 +5409,16 @@ export const AgentChatPage = React.memo(function AgentChatPage({
         setNotifyEnabled(loadAgentNotifyPref());
       }
     };
+    const onNotifyPrefChanged = (e: Event) => {
+      const detail = (e as CustomEvent<boolean>).detail;
+      setNotifyEnabled(typeof detail === 'boolean' ? detail : loadAgentNotifyPref());
+    };
     window.addEventListener('storage', onStorage);
-    return () => window.removeEventListener('storage', onStorage);
+    window.addEventListener(NOTIFY_PREF_EVENT, onNotifyPrefChanged);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener(NOTIFY_PREF_EVENT, onNotifyPrefChanged);
+    };
   }, []);
 
   useOverlayEscape(headerMoreOpen, () => setHeaderMoreOpen(false));
@@ -5051,28 +5513,125 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     setHeaderMorePos({ top, left, ready: true });
   }, [headerMoreOpen]);
 
-  const clearBtwFlushTimer = useCallback(() => {
-    if (btwFlushTimerRef.current !== null) {
-      window.clearTimeout(btwFlushTimerRef.current);
-      btwFlushTimerRef.current = null;
+  const clearBtwFlushTimerForSession = useCallback((sid: string) => {
+    const slot = btwStreamsRef.current.get(sid);
+    if (slot && slot.flushTimer !== null) {
+      window.clearTimeout(slot.flushTimer);
+      slot.flushTimer = null;
     }
   }, []);
 
-  const scheduleBtwStreamFlush = useCallback(() => {
-    if (btwFlushTimerRef.current !== null) return;
-    btwFlushTimerRef.current = window.setTimeout(() => {
-      btwFlushTimerRef.current = null;
-      if (btwStreamingRef.current) {
-        setBtwStreaming({ ...btwStreamingRef.current });
+  const setBtwStreamingSlot = useCallback((sid: string, draft: BtwStreamingDraft | null) => {
+    setBtwStreamingBySession((prev) => {
+      if (!draft) {
+        if (!(sid in prev)) return prev;
+        const next = { ...prev };
+        delete next[sid];
+        return next;
       }
-    }, 65);
+      return { ...prev, [sid]: { ...draft } };
+    });
   }, []);
+
+  const scheduleBtwStreamFlushForSession = useCallback(
+    (sid: string, reqToken: number) => {
+      const slot = btwStreamsRef.current.get(sid);
+      if (!slot || slot.reqToken !== reqToken || slot.flushTimer !== null) return;
+      slot.flushTimer = window.setTimeout(() => {
+        const cur = btwStreamsRef.current.get(sid);
+        if (!cur || cur.reqToken !== reqToken) return;
+        cur.flushTimer = null;
+        setBtwStreamingSlot(sid, cur.draft);
+      }, 65);
+    },
+    [setBtwStreamingSlot]
+  );
+
+  const reconcileBtwStreamOnServerItem = useCallback(
+    (sid: string, sqId: string, sqQuestion: string, sqImgSig: string) => {
+      const slot = btwStreamsRef.current.get(sid);
+      if (!slot) {
+        const curDraft = btwStreamingBySessionRef.current[sid];
+        if (curDraft && curDraft.reqToken === -1) {
+          setBtwStreamingSlot(sid, null);
+        }
+        return;
+      }
+      const curStream = slot.draft;
+      const curStreamQ = curStream.question.trim();
+      const curStreamImgSig = imageListSignature(curStream.images);
+      const matched =
+        (sqId && curStream.id === sqId) ||
+        (!curStream.id &&
+          (sqQuestion || sqImgSig) &&
+          curStreamImgSig === sqImgSig &&
+          (curStreamQ === sqQuestion || (!curStreamQ && Boolean(sqImgSig))) &&
+          slot.manualStop);
+      if (matched) {
+        clearBtwFlushTimerForSession(sid);
+        btwStreamsRef.current.delete(sid);
+        setBtwStreamingSlot(sid, null);
+      }
+    },
+    [clearBtwFlushTimerForSession, setBtwStreamingSlot]
+  );
+
+  const handleBtwStatusEvent = useCallback(
+    (sid: string, running: boolean, ev?: Record<string, unknown>) => {
+      if (!sid) return;
+      if (running) {
+        if (btwStreamsRef.current.has(sid)) return;
+        const now = performance.now();
+        const evFiles = normalizeBtwFileNames(ev?.files);
+        const evImages = normalizeMessageImages(ev?.images, sid);
+        setBtwStreamingSlot(sid, {
+          reqToken: -1,
+          id: String(ev?.item_id || ev?.id || ''),
+          question: String(ev?.question || '').trim(),
+          ...(evImages && evImages.length > 0 ? { images: evImages } : {}),
+          ...(evFiles.length > 0 ? { files: evFiles } : {}),
+          committedThinking: '',
+          committedAnswer: '',
+          thinking: '',
+          thinkingConsumedLen: 0,
+          needsThinkingSep: false,
+          answer: '',
+          tools: [],
+          startedAt: now,
+          firstDeltaAt: null,
+          lastUpdateAt: now,
+          estTokens: 0,
+        });
+      } else if (!btwStreamsRef.current.has(sid)) {
+        setBtwStreamingSlot(sid, null);
+      }
+    },
+    [setBtwStreamingSlot]
+  );
+
+  const handleBtwClearedEvent = useCallback(
+    (sid: string) => {
+      if (!sid) return;
+      const slot = btwStreamsRef.current.get(sid);
+      if (slot) {
+        slot.clearing = true;
+        slot.manualStop = true;
+        slot.abort.abort();
+        clearBtwFlushTimerForSession(sid);
+        btwStreamsRef.current.delete(sid);
+      }
+      setBtwStreamingSlot(sid, null);
+    },
+    [clearBtwFlushTimerForSession, setBtwStreamingSlot]
+  );
 
   useEffect(() => {
     return () => {
-      clearBtwFlushTimer();
-      btwAbortRef.current?.abort();
-      btwAbortRef.current = null;
+      for (const slot of btwStreamsRef.current.values()) {
+        if (slot.flushTimer !== null) window.clearTimeout(slot.flushTimer);
+        slot.abort.abort();
+      }
+      btwStreamsRef.current.clear();
       if (btwSmoothTimerRef.current !== null) {
         window.clearTimeout(btwSmoothTimerRef.current);
         btwSmoothTimerRef.current = null;
@@ -5081,7 +5640,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
         window.clearTimeout(copiedMdTimerRef.current);
       }
     };
-  }, [clearBtwFlushTimer]);
+  }, []);
 
   useEffect(() => {
     setCopiedMd(false);
@@ -5089,22 +5648,10 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       window.clearTimeout(copiedMdTimerRef.current);
       copiedMdTimerRef.current = null;
     }
-    if (btwSessionIdRef.current && btwSessionIdRef.current !== activeSessionId) {
-      clearBtwFlushTimer();
-      btwSwitchedAbortTokenRef.current = btwReqTokenRef.current;
-      if (btwAbortRef.current) {
-        btwSwitchedControllersRef.current.add(btwAbortRef.current);
-        btwAbortRef.current.abort();
-        btwAbortRef.current = null;
-      }
-      btwStreamingRef.current = null;
-      btwSessionIdRef.current = '';
-      setBtwStreaming(null);
-      setBtwSending(false);
-    }
+    // 切换会话时绝不中断在途 /btw 流，保持后台无缝续流并在切回时恢复
     btwStickBottomRef.current = true;
     setBtwShowJumpBottom(false);
-  }, [activeSessionId, clearBtwFlushTimer]);
+  }, [activeSessionId]);
 
   // 旁路输入框自适应增高（最大约 120px）
   useEffect(() => {
@@ -5168,6 +5715,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const touchStartYRef = useRef<number | null>(null);
   const stickBottomRef = useRef(true);
   const renameInputRef = useRef<HTMLInputElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
@@ -5329,7 +5877,15 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     }
     // 切换会话时收起斜杠命令浮层，避免切回以 / 开头的草稿时意外弹窗遮挡
     setSlashDismissed(true);
+    setPastedLocalPath(null);
+    setDismissedPathHint('');
   }, [activeSessionId]);
+
+  useEffect(() => {
+    if (pastedLocalPath && !composerText.includes(pastedLocalPath.path)) {
+      setPastedLocalPath(null);
+    }
+  }, [composerText, pastedLocalPath]);
 
   // Auto-grow unified composer textarea smoothly up to 136px (单行短文本跳过强制回流)
   useEffect(() => {
@@ -5518,7 +6074,21 @@ export const AgentChatPage = React.memo(function AgentChatPage({
         if (rawDetail.status !== 'stopped') stoppedGuardRef.current = null;
       }
       rewindFloorRef.current.delete(sid);
-      const detail = rawDetail;
+      const detail: AgentSessionDetail =
+        Array.isArray(rawDetail.side_questions) && typeof normalizeBtwFileNames === 'function'
+          ? {
+              ...rawDetail,
+              side_questions: rawDetail.side_questions.map((sq) => {
+                const sqFiles = normalizeBtwFileNames(sq?.files);
+                if (sqFiles.length > 0) return { ...sq, files: sqFiles };
+                if (sq && 'files' in sq) {
+                  const { files: _drop, ...rest } = sq;
+                  return rest;
+                }
+                return sq;
+              }),
+            }
+          : rawDetail;
       const hasNewerSseEvents =
         silent &&
         sseStateRef.current === 'connected' &&
@@ -5575,6 +6145,11 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                 last_tok_s: detail.last_tok_s ?? detail.usage?.last_tok_s ?? s.last_tok_s,
                 last_ttft_ms: detail.last_ttft_ms ?? detail.usage?.last_ttft_ms ?? s.last_ttft_ms,
                 queued_count: Array.isArray(detail.queued_messages) ? detail.queued_messages.length : s.queued_count,
+                permission_mode: detail.permission_mode ?? s.permission_mode,
+                live_activity: detail.live_activity ?? s.live_activity,
+                live_tool_started_at: detail.live_tool_started_at ?? s.live_tool_started_at,
+                pending_approval_tool: detail.pending_approval_tool ?? s.pending_approval_tool,
+                side_question_queue: detail.side_question_queue ?? s.side_question_queue,
                 updated_at: detail.updated_at || s.updated_at,
               }
             : s
@@ -5599,7 +6174,117 @@ export const AgentChatPage = React.memo(function AgentChatPage({
   useEffect(() => {
     void loadProfiles();
     void loadSessions(!suppressAutoSelectRef.current);
+    // 读取新建会话默认权限模式（仅用于未手动切换过的欢迎页草稿）
+    void apiFetch<AgentConfigResponse>('/api/agent/config', { skipAuthRedirect: true })
+      .then((res) => {
+        const src = res?.agent || res?.config || res;
+        const defMode: AgentPermissionMode =
+          src?.default_permission_mode === 'full_access' ? 'full_access' : 'standard';
+        defaultPermissionModeRef.current = defMode;
+        if (draftPermissionTouchedRef.current) return;
+        setDraftPermissionMode(defMode);
+      })
+      .catch(() => {});
   }, [loadProfiles, loadSessions]);
+
+  // 订阅全局 /api/agent/sessions/events SSE 实时状态更新并同步到侧栏与当前详情元数据
+  useEffect(() => {
+    return onGlobalSessionEvent((ev) => {
+      const now = Date.now();
+      if (ev.type === 'session_deleted') {
+        const sid = ev.session_id;
+        setSessions((prev) => {
+          const next = prev.filter((s) => s.id !== sid);
+          return next.length === prev.length ? prev : next;
+        });
+        return;
+      }
+      if (ev.type === 'session_update') {
+        const incoming = ev.session;
+        if (!incoming?.id || deletedSessionIdsRef.current.has(incoming.id)) return;
+        const stopTs = stoppedIdsGuardRef.current.get(incoming.id) ?? 0;
+        const guardTs = Math.max(stopTs, lastUserSendTsRef.current.get(incoming.id) ?? 0);
+        setSessions((prev) => {
+          const idx = prev.findIndex((s) => s.id === incoming.id);
+          if (idx < 0) return [mergePartialSessionUpdate(undefined, incoming), ...prev];
+          if (guardTs > 0 && now - guardTs < 2500 && incoming.status === 'running' && prev[idx].status === 'stopped') {
+            return prev;
+          }
+          const merged = mergePartialSessionUpdate(prev[idx], incoming);
+          if (merged === prev[idx]) return prev;
+          const next = [...prev];
+          next[idx] = merged;
+          return next;
+        });
+        if (incoming.id === activeSessionIdRef.current) {
+          const curDetail = sessionDetailRef.current?.id === incoming.id ? sessionDetailRef.current : null;
+          const prevStatus = curDetail?.status || activeStatusRef.current;
+          const leavingWaitingApproval =
+            prevStatus === 'waiting_approval' &&
+            typeof incoming.status === 'string' &&
+            incoming.status.length > 0 &&
+            incoming.status !== 'waiting_approval';
+          const enteringOrLeadingWaitingApproval =
+            incoming.status === 'waiting_approval' &&
+            (!curDetail ||
+              !resolveActivePendingApprovalId(curDetail, 'waiting_approval') ||
+              (typeof incoming.last_seq === 'number' && incoming.last_seq > (curDetail.last_seq ?? -1)));
+
+          setSessionDetail((prev) => {
+            if (!prev || prev.id !== incoming.id) return prev;
+            const changed =
+              (incoming.permission_mode && incoming.permission_mode !== prev.permission_mode) ||
+              (incoming.live_activity !== undefined && incoming.live_activity !== prev.live_activity) ||
+              (incoming.live_tool_started_at !== undefined && incoming.live_tool_started_at !== prev.live_tool_started_at) ||
+              (incoming.pending_approval_tool !== undefined && incoming.pending_approval_tool !== prev.pending_approval_tool) ||
+              (incoming.side_question_queue !== undefined && incoming.side_question_queue !== prev.side_question_queue);
+            if (!changed) return prev;
+            const updated: AgentSessionDetail = {
+              ...prev,
+              ...(incoming.permission_mode ? { permission_mode: incoming.permission_mode } : {}),
+              ...(incoming.live_activity !== undefined ? { live_activity: incoming.live_activity } : {}),
+              ...(incoming.live_tool_started_at !== undefined ? { live_tool_started_at: incoming.live_tool_started_at } : {}),
+              ...(incoming.pending_approval_tool !== undefined ? { pending_approval_tool: incoming.pending_approval_tool } : {}),
+              ...(incoming.side_question_queue !== undefined ? { side_question_queue: incoming.side_question_queue } : {}),
+            };
+            cacheDetail(updated);
+            return updated;
+          });
+
+          if (leavingWaitingApproval) {
+            void loadSessionDetail(incoming.id, true);
+          } else if (enteringOrLeadingWaitingApproval) {
+            flushOnDetailRef.current?.();
+            const afterFlush = sessionDetailRef.current?.id === incoming.id ? sessionDetailRef.current : null;
+            if (
+              !afterFlush ||
+              !resolveActivePendingApprovalId(afterFlush, 'waiting_approval') ||
+              (typeof incoming.last_seq === 'number' && incoming.last_seq > (afterFlush.last_seq ?? -1))
+            ) {
+              void loadSessionDetail(incoming.id, true);
+            }
+          }
+        }
+        return;
+      }
+      if (ev.type === 'sessions_replaced') {
+        setSessions((prev) => {
+          const existing = new Map(prev.map((s) => [s.id, s]));
+          return ev.sessions.map((row) => {
+            const prior = existing.get(row.id);
+            const stopTs = stoppedIdsGuardRef.current.get(row.id) ?? 0;
+            if (prior && stopTs && now - stopTs < 4000) return prior;
+            return mergeSessionListItem(prior, row);
+          });
+        });
+      }
+    });
+  }, [cacheDetail, loadSessionDetail]);
+
+  // 本地会话列表改动即时回流到全局状态存储（驱动 AppShell 角标与浏览器标题同步）
+  useEffect(() => {
+    syncGlobalSessionsFromPage(sessions);
+  }, [sessions]);
 
   // 接收来自「黑匣子 ➔ 交给 AI 自动修复」的上下文闭环移交
   useEffect(() => {
@@ -5639,6 +6324,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       .join('\n');
 
     activeSessionIdRef.current = '';
+    setShowSessionList(false);
     setActiveSessionId('');
     setSessionDetail(null);
     setDraftMetaBySession((prev) => ({
@@ -5689,7 +6375,9 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       stickBottomRef.current = true;
       instantScrollPendingRef.current = true;
       prependAnchorRef.current = null;
-      setShowJumpBottom(false);
+      setUserScrolledUp(false);
+      setChatViewFilter('all');
+      setMobileFilterOpen(false);
       cancelReclaimTimer();
       setVisibleBlockLimit(INITIAL_VISIBLE_BLOCKS);
       const cached = getCachedDetail(sid);
@@ -5721,7 +6409,9 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     stickBottomRef.current = true;
     instantScrollPendingRef.current = true;
     prependAnchorRef.current = null;
-    setShowJumpBottom(false);
+    setUserScrolledUp(false);
+    setChatViewFilter('all');
+    setMobileFilterOpen(false);
     cancelReclaimTimer();
     setVisibleBlockLimit(INITIAL_VISIBLE_BLOCKS);
     resetLiveStreamTracking();
@@ -5759,7 +6449,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       smoothScrollTimerRef.current = null;
     }
     programmaticScrollRef.current = true;
-    setShowJumpBottom(false);
+    setUserScrolledUp(false);
     if (instant) {
       el.scrollTop = el.scrollHeight;
       window.requestAnimationFrame(() => {
@@ -5893,6 +6583,8 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       let approvalFallbackReload = false;
       let latestQueueCount: number | null = null;
       let latestGoalActive: boolean | null = null;
+      let latestPermissionMode: AgentPermissionMode | null = null;
+      let latestSideQuestionQueue: AgentSideQuestionQueueItem[] | null = null;
       const outcomePatch: Pick<AgentSessionSummary, 'goal_status' | 'stop_code'> = {};
       let latestRenamedTitle: string | null = null;
       let latestStatus: string | null = null;
@@ -5924,6 +6616,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
           shouldResetLive = true;
           shouldMarkTurn = false;
         } else if (evType === 'tool_start' || evType === 'tool_call') {
+          if (typeof clearToolTail === 'function') clearToolTail(streamSid);
           shouldResetLive = true;
           shouldMarkTurn = false;
           const guardedNow =
@@ -5934,6 +6627,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
             cancelTerminalReload();
           }
         } else if (evType === 'tool_result' || evType === 'tool_end' || evType === 'tool') {
+          if (typeof clearToolTail === 'function') clearToolTail(streamSid);
           const guardedNow =
             !batchUnlockedRunning &&
             (activeStatusRef.current === 'stopped' || isStopGuarded(streamSid));
@@ -5949,11 +6643,35 @@ export const AgentChatPage = React.memo(function AgentChatPage({
           evType === 'approval_resolved'
         ) {
           const update = approvalUpdate(evType, ev);
+          if (update?.status === 'pending' && typeof clearToolTail === 'function') {
+            clearToolTail(streamSid);
+          }
           if (!update || update.status === 'unknown' ||
               (update.status === 'pending' && sessionDetailRef.current?.pending_approval &&
                 approvalIdOf(sessionDetailRef.current.pending_approval) !== update.approval_id) ||
               (update.status !== 'pending' && sseStateRef.current !== 'connected')) {
             approvalFallbackReload = true;
+          }
+        } else if (evType === 'permission_mode') {
+          const pm = ev.permission_mode === 'full_access' ? 'full_access' : ev.permission_mode === 'standard' ? 'standard' : null;
+          if (pm) latestPermissionMode = pm;
+        } else if (evType === 'side_question_queue') {
+          const rawQ = Array.isArray(ev.queue)
+            ? ev.queue
+            : Array.isArray(ev.items)
+              ? ev.items
+              : Array.isArray(ev.side_question_queue)
+                ? ev.side_question_queue
+                : [];
+          latestSideQuestionQueue = typeof normalizeBtwQueue === 'function' ? normalizeBtwQueue(rawQ) : [];
+        } else if (evType === 'side_questions_cleared') {
+          latestSideQuestionQueue = [];
+          if (typeof handleBtwClearedEvent === 'function') {
+            handleBtwClearedEvent(streamSid);
+          }
+        } else if (evType === 'side_question_status') {
+          if (typeof handleBtwStatusEvent === 'function') {
+            handleBtwStatusEvent(streamSid, Boolean(ev.running), ev);
           }
         } else if (evType === 'side_question' || evType === 'btw') {
           const sq = (ev.item && typeof ev.item === 'object'
@@ -5964,21 +6682,8 @@ export const AgentChatPage = React.memo(function AgentChatPage({
           const sqId = String(sq.id || sq.item_id || '');
           const sqQuestion = String(sq.question || '').trim();
           const sqImgSig = imageListSignature(normalizeMessageImages(sq.images, streamSid));
-          const curStream = btwStreamingRef.current;
-          const curStreamQ = curStream ? curStream.question.trim() : '';
-          const curStreamImgSig = curStream ? imageListSignature(curStream.images) : '';
-          if (
-            curStream &&
-            ((sqId && curStream.id === sqId) ||
-              (!curStream.id &&
-                (sqQuestion || sqImgSig) &&
-                curStreamImgSig === sqImgSig &&
-                (curStreamQ === sqQuestion || (!curStreamQ && Boolean(sqImgSig))) &&
-                btwManualStopTokenRef.current === curStream.reqToken))
-          ) {
-            clearBtwFlushTimer();
-            btwStreamingRef.current = null;
-            setBtwStreaming(null);
+          if (typeof reconcileBtwStreamOnServerItem === 'function') {
+            reconcileBtwStreamOnServerItem(streamSid, sqId, sqQuestion, sqImgSig);
           }
         } else if (evType === 'queue_updated') {
           const qList = Array.isArray(ev.queued_messages) ? (ev.queued_messages as AgentQueuedMessage[]) : [];
@@ -6020,6 +6725,8 @@ export const AgentChatPage = React.memo(function AgentChatPage({
             isBusyRef.current = true;
             terminalReload = false;
             cancelTerminalReload();
+          } else if (nextStatus === 'waiting_approval') {
+            if (typeof clearToolTail === 'function') clearToolTail(streamSid);
           } else if (
             nextStatus === 'done' ||
             nextStatus === 'error' ||
@@ -6035,6 +6742,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
             shouldResetLive = true;
             shouldMarkTurn = false;
             terminalReload = true;
+            if (typeof clearToolTail === 'function') clearToolTail(streamSid);
           }
         }
       }
@@ -6240,6 +6948,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
               tool_name: String(ev.tool_name || ev.tool || ev.name || 'tool'),
               tool_args: (ev.tool_args ?? ev.args ?? ev.arguments) as Record<string, unknown> | string | undefined,
               ...(boundThinking ? { thinking: boundThinking } : {}),
+              ...(ev.auto_approved === true ? { auto_approved: true } : {}),
               status: 'running',
               ts: String(ev.ts || new Date().toISOString()),
             };
@@ -6249,6 +6958,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
               setAtIndex(arr, idx, {
                 ...arr[idx],
                 ...toolMsg,
+                auto_approved: toolMsg.auto_approved ?? arr[idx].auto_approved,
                 thinking: boundThinking || arr[idx].thinking,
               });
             } else {
@@ -6296,6 +7006,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
               error: typeof ev.error === 'string' ? ev.error : undefined,
               screenshot_url: typeof ev.screenshot_url === 'string' ? ev.screenshot_url : undefined,
               checkpoint_id: typeof ev.checkpoint_id === 'string' ? ev.checkpoint_id : undefined,
+              ...(ev.auto_approved === true ? { auto_approved: true } : {}),
               duration_ms: typeof ev.duration_ms === 'number' ? ev.duration_ms : undefined,
               status: typeof ev.status === 'string' ? ev.status : failed ? 'failed' : 'done',
               ok: typeof ev.ok === 'boolean' ? ev.ok : !failed,
@@ -6307,6 +7018,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
               setAtIndex(arr, idx, {
                 ...arr[idx],
                 ...toolMsg,
+                auto_approved: toolMsg.auto_approved ?? arr[idx].auto_approved,
                 thinking: evThinking || arr[idx].thinking,
                 metrics: toolMsg.metrics ?? arr[idx].metrics,
                 tool_args: toolMsg.tool_args ?? arr[idx].tool_args,
@@ -6374,13 +7086,17 @@ export const AgentChatPage = React.memo(function AgentChatPage({
             const sqThinking = typeof sq.thinking === 'string' && sq.thinking.trim() ? sq.thinking.trim() : undefined;
             const sqQuestion = String(sq.question || '').trim();
             const sqImages = normalizeMessageImages(sq.images, streamSid);
+            const sqFiles =
+              typeof normalizeBtwFileNames === 'function' ? normalizeBtwFileNames(sq.files) : [];
             const sqImgSig = imageListSignature(sqImages);
-            if ((sqQuestion || sqImages?.length) && (sq.answer || toolsList || sqThinking)) {
+            const sqFileSig = sqFiles.join('\0');
+            if ((sqQuestion || sqImages?.length || sqFiles.length > 0) && (sq.answer || toolsList || sqThinking)) {
               const sqId = String(sq.id || sq.item_id || `sq_${Date.now()}`);
               const normalized: AgentSideQuestion = {
                 id: sqId,
                 question: sqQuestion,
                 ...(sqImages ? { images: sqImages } : {}),
+                ...(sqFiles.length > 0 ? { files: sqFiles } : {}),
                 answer: String(sq.answer || ''),
                 thinking: sqThinking,
                 tools: toolsList,
@@ -6404,10 +7120,15 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                 for (let k = existing.length - 1; k >= 0; k -= 1) {
                   const candQ = existing[k].question.trim();
                   const candImgSig = imageListSignature(existing[k].images);
+                  const candFileSig =
+                    typeof normalizeBtwFileNames === 'function'
+                      ? normalizeBtwFileNames(existing[k].files).join('\0')
+                      : '';
                   if (
                     existing[k].id.startsWith('btw_local_') &&
                     candImgSig === sqImgSig &&
-                    (candQ === sqQuestion || (!candQ && Boolean(sqImgSig)))
+                    candFileSig === sqFileSig &&
+                    (candQ === sqQuestion || (!candQ && (Boolean(sqImgSig) || sqFiles.length > 0)))
                   ) {
                     idx = k;
                     break;
@@ -6418,10 +7139,28 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                 ...next,
                 side_questions:
                   idx >= 0
-                    ? existing.map((x, i) => (i === idx ? { ...x, ...normalized, images: normalized.images ?? x.images } : x))
+                    ? existing.map((x, i) =>
+                        i === idx
+                          ? {
+                              ...x,
+                              ...normalized,
+                              images: normalized.images ?? x.images,
+                              files: normalized.files ?? x.files,
+                            }
+                          : x
+                      )
                     : [...existing, normalized],
               };
             }
+            continue;
+          }
+
+          if (evType === 'side_questions_cleared') {
+            next = {
+              ...next,
+              side_questions: [],
+              side_question_queue: [],
+            };
             continue;
           }
 
@@ -6610,6 +7349,34 @@ export const AgentChatPage = React.memo(function AgentChatPage({
             continue;
           }
 
+          if (evType === 'permission_mode') {
+            const pm =
+              ev.permission_mode === 'full_access'
+                ? 'full_access'
+                : ev.permission_mode === 'standard'
+                  ? 'standard'
+                  : null;
+            if (pm) {
+              next = { ...next, permission_mode: pm };
+            }
+            continue;
+          }
+
+          if (evType === 'side_question_queue') {
+            const rawQ = Array.isArray(ev.queue)
+              ? ev.queue
+              : Array.isArray(ev.items)
+                ? ev.items
+                : Array.isArray(ev.side_question_queue)
+                  ? ev.side_question_queue
+                  : [];
+            next = {
+              ...next,
+              side_question_queue: typeof normalizeBtwQueue === 'function' ? normalizeBtwQueue(rawQ) : [],
+            };
+            continue;
+          }
+
           if (evType === 'goal_state') {
             const gs =
               ev.goal_state && typeof ev.goal_state === 'object' ? (ev.goal_state as AgentGoalState) : null;
@@ -6671,9 +7438,18 @@ export const AgentChatPage = React.memo(function AgentChatPage({
         return committed;
       });
 
-      if (latestQueueCount !== null || latestGoalActive !== null || latestRenamedTitle !== null || latestStatus !== null) {
+      if (
+        latestQueueCount !== null ||
+        latestGoalActive !== null ||
+        latestPermissionMode !== null ||
+        latestSideQuestionQueue !== null ||
+        latestRenamedTitle !== null ||
+        latestStatus !== null
+      ) {
         const nextCount = latestQueueCount;
         const nextGoalAct = latestGoalActive;
+        const nextPerm = latestPermissionMode;
+        const nextBtwQ = latestSideQuestionQueue;
         const nextTitle = latestRenamedTitle;
         const nextSt = latestStatus;
         if (nextTitle && detailCacheRef.current[streamSid]) {
@@ -6690,6 +7466,8 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                   ...outcomePatch,
                   ...(nextCount !== null ? { queued_count: nextCount } : {}),
                   ...(nextGoalAct !== null ? { goal_active: nextGoalAct } : {}),
+                  ...(nextPerm !== null ? { permission_mode: nextPerm } : {}),
+                  ...(nextBtwQ !== null ? { side_question_queue: nextBtwQ } : {}),
                   ...(nextTitle !== null ? { title: nextTitle } : {}),
                   ...(nextSt !== null ? { status: nextSt } : {}),
                 }
@@ -6765,6 +7543,23 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       if (evType === 'stream_reset') {
         cancelTerminalReload();
         resetLiveStreamTracking();
+        if (typeof clearToolTail === 'function') clearToolTail(streamSid);
+        return;
+      }
+
+      if (evType === 'tool_tail') {
+        if (activeStatusRef.current === 'stopped' || isStopGuarded(streamSid)) return;
+        const tName = String(ev.tool_name || ev.tool || ev.name || 'tool');
+        const lines = Array.isArray(ev.lines)
+          ? ev.lines.map((l) => String(l ?? ''))
+          : typeof ev.line === 'string'
+            ? [ev.line]
+            : [];
+        const elapsedS =
+          typeof ev.elapsed_s === 'number' && Number.isFinite(ev.elapsed_s) ? ev.elapsed_s : undefined;
+        if (typeof updateToolTail === 'function' && lines.length > 0) {
+          updateToolTail(streamSid, tName, lines, elapsedS, Boolean(ev.append));
+        }
         return;
       }
 
@@ -6780,6 +7575,8 @@ export const AgentChatPage = React.memo(function AgentChatPage({
           setSessionDetail((prev) =>
             prev && prev.id === streamSid && prev.status !== 'running' ? { ...prev, status: 'running' } : prev
           );
+        } else if (stLower === 'waiting_approval') {
+          if (typeof clearToolTail === 'function') clearToolTail(streamSid);
         } else if (stLower === 'stopped') {
           stoppedGuardRef.current = { sessionId: streamSid, ts: Date.now() };
           activeStatusRef.current = 'stopped';
@@ -7012,6 +7809,11 @@ export const AgentChatPage = React.memo(function AgentChatPage({
         'steering',
         'queue_updated',
         'goal_state',
+        'permission_mode',
+        'tool_tail',
+        'side_question_queue',
+        'side_questions_cleared',
+        'side_question_status',
         'session_renamed',
         'session_rewound',
         'title_updated',
@@ -7161,7 +7963,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       pendingBatch = [];
       es?.close();
     };
-  }, [activeSessionId, clearBtwFlushTimer, closeHistoryPreview, isStopGuarded, liveStreamStore, loadSessionDetail, loadSessions, push, resetLiveStreamTracking]);
+  }, [activeSessionId, clearToolTail, closeHistoryPreview, handleBtwClearedEvent, handleBtwStatusEvent, isStopGuarded, liveStreamStore, loadSessionDetail, loadSessions, push, reconcileBtwStreamOnServerItem, resetLiveStreamTracking, updateToolTail]);
 
   useEffect(() => {
     if (sessionDetail?.id === activeSessionId) flushOnDetailRef.current?.();
@@ -7385,7 +8187,8 @@ export const AgentChatPage = React.memo(function AgentChatPage({
         stickBottomRef.current = true;
         instantScrollPendingRef.current = false;
         prependAnchorRef.current = null;
-        setShowJumpBottom(false);
+        setUserScrolledUp(false);
+        setChatViewFilter('all');
         cancelReclaimTimer();
         setVisibleBlockLimit(INITIAL_VISIBLE_BLOCKS);
         resetLiveStreamTracking();
@@ -7394,6 +8197,8 @@ export const AgentChatPage = React.memo(function AgentChatPage({
         setSelectedProfileId(FOLLOW_GLOBAL_VALUE);
         setSelectedModelOverride('');
         setSelectedReasoningEffort('');
+        draftPermissionTouchedRef.current = false;
+        setDraftPermissionMode(defaultPermissionModeRef.current);
         setRenamingSessionId(null);
         setBtwOpen(false);
         setActiveSessionId('');
@@ -7413,6 +8218,8 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       e?.stopPropagation();
       if (creatingFromWelcome) return;
       clearNewDraftStorage();
+      draftPermissionTouchedRef.current = false;
+      setDraftPermissionMode(defaultPermissionModeRef.current);
       if (!activeSessionIdRef.current) {
         const fallback =
           sessions.find((s) => s.id === lastRealSessionIdRef.current)?.id ||
@@ -7454,6 +8261,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
         llm_profile_id: profToSave,
         llm_model: modelToSave || '',
         llm_reasoning_effort: effortToSave || '',
+        permission_mode: draftPermissionModeRef.current,
       }),
     });
     const created = ('session' in res && res.session ? res.session : res) as AgentSessionDetail;
@@ -7596,6 +8404,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
         suppressAutoSelectRef.current = false;
         skipNextDetailLoadRef.current = forked.id;
         activeSessionIdRef.current = forked.id;
+        setShowSessionList(false);
         setActiveSessionId(forked.id);
         setSessionDetail(forked);
         push(
@@ -7910,7 +8719,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
   };
 
   const handleUploadBtwImages = async (filesInput: File | File[] | FileList) => {
-    if (btwUploadingImage || btwSending || (!activeSessionIdRef.current && creatingFromWelcome)) return;
+    if (btwUploadingImage || (!activeSessionIdRef.current && creatingFromWelcome)) return;
     const fileList = Array.isArray(filesInput)
       ? filesInput
       : filesInput instanceof File
@@ -7919,30 +8728,29 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     if (fileList.length === 0) return;
 
     const validFiles: File[] = [];
-    let skippedNonImage = 0;
+    let skippedUnsupported = 0;
     for (const f of fileList) {
-      const isImg = f.type.startsWith('image/') || isImageFileName(f.name);
-      if (!isImg) {
-        skippedNonImage += 1;
+      if (!isBtwAllowedFile(f)) {
+        skippedUnsupported += 1;
         continue;
       }
       if (f.size > MAX_ATTACHMENT_BYTES) {
         const sizeMb = (f.size / (1024 * 1024)).toFixed(2);
         push(
           isEn
-            ? `Image "${f.name}" exceeds the 5 MB limit (${sizeMb} MB)`
-            : `图片「${f.name}」超过 5MB 上限（当前 ${sizeMb} MB）`,
+            ? `File "${f.name}" exceeds the 5 MB limit (${sizeMb} MB)`
+            : `文件「${f.name}」超过 5MB 上限（当前 ${sizeMb} MB）`,
           'error'
         );
       } else {
         validFiles.push(f);
       }
     }
-    if (skippedNonImage > 0) {
+    if (skippedUnsupported > 0) {
       push(
         t(
-          '旁路提问仅支持图片附件（PNG / JPG / WEBP / GIF）',
-          'Side Q&A only supports image attachments (PNG / JPG / WEBP / GIF)'
+          '旁路提问支持图片及代码/日志文本（PNG/JPG/WEBP/GIF/PY/TXT/MD/JSON/LOG/HAR/YAML/TS/JS/CSV）',
+          'Side Q&A supports images and text/code/log/HAR files'
         ),
         'info'
       );
@@ -7957,7 +8765,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
         const created = await handleCreateSession({
           title: isEn
             ? `Side Q&A · ${validFiles[0].name.slice(0, 20)}`
-            : `旁路识图 · ${validFiles[0].name.slice(0, 20)}`,
+            : `旁路提问 · ${validFiles[0].name.slice(0, 20)}`,
           target_url: welcomeUrl,
           llm_profile_id: resolvedSelectedProfileId,
         });
@@ -8003,25 +8811,31 @@ export const AgentChatPage = React.memo(function AgentChatPage({
         if (!resolvedPath && !raw?.subpath) {
           throw new Error(t('服务端未返回附件保存路径', 'Server did not return an attachment path'));
         }
+        const isImg =
+          typeof raw?.is_image === 'boolean'
+            ? raw.is_image
+            : isBtwImageFile(resolvedName, resolvedMime);
         const uploaded: AgentSessionUpload = {
           name: resolvedName,
           path: resolvedPath || resolvedSubpath,
           subpath: resolvedSubpath,
           url: resolvedUrl,
           mime: resolvedMime,
-          is_image: true,
+          is_image: isImg,
           size_bytes: typeof raw?.size_bytes === 'number' ? raw.size_bytes : file.size,
           uploaded_at: raw?.uploaded_at || new Date().toISOString(),
         };
-        const previewKey = `btw::${uploaded.path}`;
-        const previewUrl = URL.createObjectURL(file);
-        const oldUrl = uploadPreviewsRef.current[previewKey];
-        if (oldUrl && oldUrl !== previewUrl) {
-          URL.revokeObjectURL(oldUrl);
-          setPreviewShot((cur) => (cur && cur.url === oldUrl ? null : cur));
+        if (isImg) {
+          const previewKey = `btw::${uploaded.path}`;
+          const previewUrl = URL.createObjectURL(file);
+          const oldUrl = uploadPreviewsRef.current[previewKey];
+          if (oldUrl && oldUrl !== previewUrl) {
+            URL.revokeObjectURL(oldUrl);
+            setPreviewShot((cur) => (cur && cur.url === oldUrl ? null : cur));
+          }
+          uploadPreviewsRef.current = { ...uploadPreviewsRef.current, [previewKey]: previewUrl };
+          setUploadPreviews((prev) => ({ ...prev, [previewKey]: previewUrl }));
         }
-        uploadPreviewsRef.current = { ...uploadPreviewsRef.current, [previewKey]: previewUrl };
-        setUploadPreviews((prev) => ({ ...prev, [previewKey]: previewUrl }));
         uploadedBatch.push(uploaded);
         setBtwPendingImagesBySession((prev) => ({
           ...prev,
@@ -8042,15 +8856,15 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       push(
         uploadedBatch.length > 1
           ? isEn
-            ? `Added ${uploadedBatch.length} images to side Q&A`
-            : `已为旁路提问添加 ${uploadedBatch.length} 张图片`
+            ? `Added ${uploadedBatch.length} attachments to side Q&A`
+            : `已为旁路提问添加 ${uploadedBatch.length} 个附件`
           : isEn
-            ? `Image added to side Q&A: ${uploadedBatch[0].name}`
-            : `已为旁路提问添加图片：${uploadedBatch[0].name}`,
+            ? `Attachment added to side Q&A: ${uploadedBatch[0].name}`
+            : `已为旁路提问添加附件：${uploadedBatch[0].name}`,
         'success'
       );
     } catch (e) {
-      push(e instanceof Error ? e.message : t('上传图片失败', 'Failed to upload image'), 'error');
+      push(e instanceof Error ? e.message : t('上传附件失败', 'Failed to upload attachment'), 'error');
     } finally {
       setBtwUploadingImage(false);
     }
@@ -8104,6 +8918,22 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       await apiFetch(`/api/agent/sessions/${encodeURIComponent(sid)}`, { method: 'DELETE' });
       deletedSessionIdsRef.current.add(sid);
       rewindFloorRef.current.delete(sid);
+      const activeBtwSlot = btwStreamsRef.current.get(sid);
+      if (activeBtwSlot) {
+        activeBtwSlot.clearing = true;
+        activeBtwSlot.manualStop = true;
+        activeBtwSlot.abort.abort();
+        clearBtwFlushTimerForSession(sid);
+        btwStreamsRef.current.delete(sid);
+        setBtwStreamingSlot(sid, null);
+      }
+      clearToolTail(sid);
+      setToolTailCollapsedBySession((prev) => {
+        if (!(sid in prev)) return prev;
+        const next = { ...prev };
+        delete next[sid];
+        return next;
+      });
       setFailedDraftsBySession((prev) => {
         if (!(sid in prev)) return prev;
         const rest = { ...prev };
@@ -8450,16 +9280,19 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     (sid: string, raw: Partial<AgentSideQuestion> & { item_id?: string }, fallbackQ = '') => {
       const question = String(raw.question || fallbackQ || '').trim();
       const sqImages = normalizeMessageImages(raw.images, sid);
+      const sqFiles = normalizeBtwFileNames(raw.files);
       const sqImgSig = imageListSignature(sqImages);
+      const sqFileSig = sqFiles.join('\0');
       const answer = String(raw.answer || '').trim();
       const thinking = typeof raw.thinking === 'string' && raw.thinking.trim() ? raw.thinking.trim() : undefined;
       const toolsList = normalizeSideQuestionTools(raw.tools);
-      if ((!question && !sqImages?.length) || (!answer && !toolsList && !thinking)) return;
+      if ((!question && !sqImages?.length && !sqFiles.length) || (!answer && !toolsList && !thinking)) return;
       const resolvedId = String(raw.id || raw.item_id || `btw_${Date.now()}`);
       const normalized: AgentSideQuestion = {
         id: resolvedId,
         question,
         ...(sqImages ? { images: sqImages } : {}),
+        ...(sqFiles.length ? { files: sqFiles } : {}),
         answer,
         thinking,
         tools: toolsList,
@@ -8475,8 +9308,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
           typeof raw.cache_hit_pct === 'number' && Number.isFinite(raw.cache_hit_pct) ? raw.cache_hit_pct : undefined,
         ts: typeof raw.ts === 'string' && raw.ts ? raw.ts : new Date().toISOString(),
       };
-      setSessionDetail((prev) => {
-        if (!prev || prev.id !== sid) return prev;
+      const applyToDetail = (prev: AgentSessionDetail): AgentSessionDetail => {
         const existing = prev.side_questions || [];
         let idx = existing.findIndex((item) => item.id === normalized.id);
         const isLocalPlaceholder = normalized.id.startsWith('btw_local_');
@@ -8485,7 +9317,8 @@ export const AgentChatPage = React.memo(function AgentChatPage({
             if (
               existing[k].id.startsWith('btw_local_') &&
               existing[k].question.trim() === question &&
-              imageListSignature(existing[k].images) === sqImgSig
+              imageListSignature(existing[k].images) === sqImgSig &&
+              normalizeBtwFileNames(existing[k].files).join('\0') === sqFileSig
             ) {
               idx = k;
               break;
@@ -8497,7 +9330,8 @@ export const AgentChatPage = React.memo(function AgentChatPage({
           if (
             !lastItem.id.startsWith('btw_local_') &&
             lastItem.question.trim() === question &&
-            imageListSignature(lastItem.images) === sqImgSig
+            imageListSignature(lastItem.images) === sqImgSig &&
+            normalizeBtwFileNames(lastItem.files).join('\0') === sqFileSig
           ) {
             const lastTs = lastItem.ts ? Date.parse(lastItem.ts) : 0;
             if (!lastTs || Date.now() - lastTs < 15_000) {
@@ -8508,45 +9342,289 @@ export const AgentChatPage = React.memo(function AgentChatPage({
         const nextList =
           idx >= 0
             ? existing.map((item, i) =>
-                i === idx ? { ...item, ...normalized, images: normalized.images ?? item.images } : item
+                i === idx
+                  ? {
+                      ...item,
+                      ...normalized,
+                      images: normalized.images ?? item.images,
+                      files: normalized.files ?? item.files,
+                    }
+                  : item
               )
             : [...existing, normalized];
         return { ...prev, side_questions: nextList };
+      };
+      const cached = detailCacheRef.current[sid] || readCachedSessionDetail(sid);
+      if (cached && !deletedSessionIdsRef.current.has(sid)) {
+        cacheDetail(applyToDetail(cached));
+      }
+      setSessionDetail((prev) => {
+        if (!prev || prev.id !== sid) return prev;
+        const next = applyToDetail(prev);
+        if (next !== prev) cacheDetail(next);
+        return next;
       });
     },
-    []
+    [cacheDetail]
   );
 
   const handleStopSideQuestion = () => {
-    const sid = btwSessionIdRef.current || activeSessionIdRef.current;
-    const itemId = btwStreamingRef.current?.id || '';
-    btwManualStopTokenRef.current = btwReqTokenRef.current;
-    if (btwAbortRef.current) {
-      btwAbortRef.current.abort();
+    const sid = activeSessionIdRef.current;
+    if (!sid) return;
+    const slot = btwStreamsRef.current.get(sid);
+    const itemId = slot?.draft.id || '';
+    if (slot) {
+      slot.manualStop = true;
+      slot.abort.abort();
     }
-    if (sid) {
-      void apiFetch(`/api/agent/sessions/${encodeURIComponent(sid)}/side-question/stop`, {
+    void apiFetch(`/api/agent/sessions/${encodeURIComponent(sid)}/side-question/stop`, {
+      method: 'POST',
+      body: JSON.stringify(itemId ? { item_id: itemId, id: itemId } : {}),
+      skipAuthRedirect: true,
+    }).catch(() => {
+      // 静默忽略 404 等错误，兼容旧后端
+    });
+  };
+
+  const handleEnqueueSideQuestion = async (mode: 'queue' | 'steer' = 'queue', overrideQuestion?: string) => {
+    const sid = activeSessionIdRef.current;
+    if (!sid || btwQueueing || btwUploadingImage) return;
+    const q = (overrideQuestion ?? btwInput).trim();
+    const stagedUploads =
+      overrideQuestion === undefined ? btwPendingImagesBySessionRef.current[sid] || [] : [];
+    if (!q && stagedUploads.length === 0) return;
+
+    const { images: stagedImgs, files: stagedFiles } = splitBtwUploads(stagedUploads);
+    const imagesToSend: AgentMessageImage[] = stagedImgs.map((f) => uploadToMessageImage(sid, f));
+    const filesToSend: string[] = stagedFiles.map((f) => f.name);
+
+    setBtwQueueing(true);
+    if (overrideQuestion === undefined) {
+      setBtwInput('', sid);
+      if (stagedUploads.length > 0) {
+        setBtwPendingImagesBySession((prev) => {
+          if (!(sid in prev)) return prev;
+          const rest = { ...prev };
+          delete rest[sid];
+          return rest;
+        });
+      }
+    }
+
+    const curDetail = sessionDetailRef.current?.id === sid ? sessionDetailRef.current : detailCacheRef.current[sid];
+    const latestProfSel = selectedProfileIdRef.current;
+    const effProfileId =
+      latestProfSel === FOLLOW_GLOBAL_VALUE ? '' : latestProfSel || curDetail?.llm_profile_id || '';
+    const effModel = selectedModelOverrideRef.current || curDetail?.llm_model || '';
+
+    try {
+      const res = await apiFetch<{
+        ok?: boolean;
+        queue?: AgentSideQuestionQueueItem[];
+        items?: AgentSideQuestionQueueItem[];
+        side_question_queue?: AgentSideQuestionQueueItem[];
+        item?: AgentSideQuestionQueueItem;
+      }>(`/api/agent/sessions/${encodeURIComponent(sid)}/side-question/queue`, {
         method: 'POST',
-        body: JSON.stringify(itemId ? { item_id: itemId, id: itemId } : {}),
-        skipAuthRedirect: true,
-      }).catch(() => {
-        // 静默忽略 404 等错误，兼容旧后端
+        body: JSON.stringify({
+          question: q,
+          ...(imagesToSend.length > 0 ? { images: imagesToSend } : {}),
+          ...(filesToSend.length > 0 ? { files: filesToSend } : {}),
+          mode,
+          llm_profile_id: effProfileId,
+          llm_model: effModel,
+        }),
       });
+      const rawItems = Array.isArray(res?.queue)
+        ? res.queue
+        : Array.isArray(res?.items)
+          ? res.items
+          : Array.isArray(res?.side_question_queue)
+            ? res.side_question_queue
+            : null;
+      const updateQueue = (prevQ?: AgentSideQuestionQueueItem[]): AgentSideQuestionQueueItem[] => {
+        if (rawItems) return normalizeBtwQueue(rawItems);
+        const added = res?.item
+          ? normalizeBtwQueue([res.item])
+          : [{ id: `btw_q_${Date.now()}`, question: q, images: imagesToSend, files: filesToSend }];
+        return mode === 'steer' ? [...added, ...(prevQ || [])] : [...(prevQ || []), ...added];
+      };
+      setSessionDetail((prev) => {
+        if (!prev || prev.id !== sid) return prev;
+        const next = { ...prev, side_question_queue: updateQueue(prev.side_question_queue) };
+        cacheDetail(next);
+        return next;
+      });
+      setSessions((prev) =>
+        prev.map((s) => (s.id === sid ? { ...s, side_question_queue: updateQueue(s.side_question_queue) } : s))
+      );
+      if (stagedImgs.length > 0) {
+        revokePreviewPaths(stagedImgs.map((item) => `btw::${item.path}`));
+      }
+      push(
+        mode === 'steer'
+          ? t('旁路插队指令已发送', 'Side steer instruction sent')
+          : t('已加入旁路提问排队', 'Added to side Q&A queue'),
+        'success'
+      );
+    } catch (e) {
+      if (q) setBtwInput((curr) => (curr ? curr : q), sid);
+      if (stagedUploads.length > 0) {
+        setBtwPendingImagesBySession((prev) => ({
+          ...prev,
+          [sid]: [
+            ...stagedUploads,
+            ...(prev[sid] || []).filter((item) => !stagedUploads.some((s) => s.path === item.path)),
+          ],
+        }));
+      }
+      push(e instanceof Error ? e.message : t('加入旁路队列失败', 'Failed to queue side question'), 'error');
+    } finally {
+      setBtwQueueing(false);
+    }
+  };
+
+  const handleDeleteBtwQueueItem = async (itemId: string) => {
+    const sid = activeSessionIdRef.current;
+    if (!sid || !itemId || btwQueueActionId) return;
+    setBtwQueueActionId(itemId);
+    try {
+      const res = await apiFetch<{
+        ok?: boolean;
+        queue?: AgentSideQuestionQueueItem[];
+        items?: AgentSideQuestionQueueItem[];
+        side_question_queue?: AgentSideQuestionQueueItem[];
+      }>(`/api/agent/sessions/${encodeURIComponent(sid)}/side-question/queue/${encodeURIComponent(itemId)}`, {
+        method: 'DELETE',
+      });
+      const rawItems = Array.isArray(res?.queue)
+        ? res.queue
+        : Array.isArray(res?.items)
+          ? res.items
+          : Array.isArray(res?.side_question_queue)
+            ? res.side_question_queue
+            : null;
+      const nextFor = (prevQ?: AgentSideQuestionQueueItem[]) =>
+        rawItems ? normalizeBtwQueue(rawItems) : removeBtwQueueItem(prevQ, itemId);
+      setSessionDetail((prev) => {
+        if (!prev || prev.id !== sid) return prev;
+        const next = { ...prev, side_question_queue: nextFor(prev.side_question_queue) };
+        cacheDetail(next);
+        return next;
+      });
+      setSessions((prev) =>
+        prev.map((s) => (s.id === sid ? { ...s, side_question_queue: nextFor(s.side_question_queue) } : s))
+      );
+      push(t('已移除该条旁路排队', 'Removed queued side question'), 'info');
+    } catch (e) {
+      push(e instanceof Error ? e.message : t('移除旁路排队失败', 'Failed to remove queued side question'), 'error');
+    } finally {
+      setBtwQueueActionId(null);
+    }
+  };
+
+  const handleClearSideQuestions = async () => {
+    const sid = activeSessionIdRef.current;
+    if (!sid || btwClearing) return;
+    const ok = await confirm({
+      title: t('清空旁路提问记录？', 'Clear side Q&A history?'),
+      description: t(
+        '仅清空当前会话右侧的旁路问答记录，不影响主对话上下文。',
+        'Clears side Q&A history for this session without affecting the main conversation.'
+      ),
+      confirmText: t('确认清空', 'Clear'),
+      cancelText: t('取消', 'Cancel'),
+      danger: true,
+    });
+    if (!ok) return;
+    setBtwClearing(true);
+    const activeSlot = btwStreamsRef.current.get(sid);
+    const stopItemId = activeSlot?.draft.id || btwStreamingBySessionRef.current[sid]?.id || '';
+    if (activeSlot) {
+      activeSlot.clearing = true;
+      activeSlot.manualStop = true;
+      activeSlot.abort.abort();
+      clearBtwFlushTimerForSession(sid);
+      btwStreamsRef.current.delete(sid);
+    }
+    setBtwStreamingSlot(sid, null);
+    try {
+      await apiFetch(`/api/agent/sessions/${encodeURIComponent(sid)}/side-question/stop`, {
+        method: 'POST',
+        body: JSON.stringify(stopItemId ? { item_id: stopItemId, id: stopItemId } : {}),
+        skipAuthRedirect: true,
+      }).catch(() => {});
+      await apiFetch(`/api/agent/sessions/${encodeURIComponent(sid)}/side-questions`, {
+        method: 'DELETE',
+      });
+      setSessionDetail((prev) => {
+        if (!prev || prev.id !== sid) return prev;
+        const next = { ...prev, side_questions: [], side_question_queue: [] };
+        cacheDetail(next);
+        return next;
+      });
+      if (detailCacheRef.current[sid]) {
+        cacheDetail({ ...detailCacheRef.current[sid], side_questions: [], side_question_queue: [] });
+      }
+      setSessions((prev) => prev.map((s) => (s.id === sid ? { ...s, side_question_queue: [] } : s)));
+      push(t('已清空旁路提问历史', 'Cleared side Q&A history'), 'success');
+    } catch (e) {
+      push(e instanceof Error ? e.message : t('清空旁路记录失败', 'Failed to clear side Q&A history'), 'error');
+    } finally {
+      setBtwClearing(false);
+    }
+  };
+
+  const handleBridgeBtwToMain = async (sq: AgentSideQuestion, mode: 'queue' | 'steer') => {
+    const sid = activeSessionIdRef.current;
+    if (!sid || btwBridgingId) return;
+    const key = `${sq.id}:${mode}`;
+    setBtwBridgingId(key);
+    try {
+      const bridged = buildBtwBridgeMessage(sq, isEn);
+      const awaitingNow = isAwaitingApprovalRef.current || activeStatusRef.current === 'waiting_approval';
+      const res = await dispatchMessage(sid, bridged, {
+        llm_profile_id:
+          selectedProfileId === FOLLOW_GLOBAL_VALUE ? '__follow_global__' : resolvedSelectedProfileId || undefined,
+        llm_model: selectedModelOverride || '__follow_profile__',
+        llm_reasoning_effort: selectedReasoningEffort,
+        mode,
+      });
+      if (awaitingNow && mode === 'steer') {
+        push(
+          t(
+            '当前会话正等待审批，插队指令将在批准或拒绝后生效',
+            'Session is waiting for approval; steer will apply after approval/rejection'
+          ),
+          'info'
+        );
+      } else if (!res.queued && !res.steered) {
+        push(t('已将旁路结论发往主对话', 'Sent side Q&A conclusion to main chat'), 'success');
+      }
+    } catch (e) {
+      push(e instanceof Error ? e.message : t('发送到主对话失败', 'Failed to bridge to main chat'), 'error');
+    } finally {
+      setBtwBridgingId(null);
     }
   };
 
   const handleSendSideQuestion = async (overrideQuestion?: string) => {
     const q = (overrideQuestion ?? btwInput).trim();
-    const originDraftKey = activeSessionIdRef.current || NEW_SESSION_DRAFT_KEY;
-    const stagedBtwImages =
+    const originSid = activeSessionIdRef.current;
+    const originDraftKey = originSid || NEW_SESSION_DRAFT_KEY;
+    const stagedBtwUploads =
       overrideQuestion === undefined ? btwPendingImagesBySessionRef.current[originDraftKey] || [] : [];
-    if ((!q && stagedBtwImages.length === 0) || btwSending || btwUploadingImage) return;
+    if ((!q && stagedBtwUploads.length === 0) || btwUploadingImage) return;
+    if (originSid && (btwStreamsRef.current.has(originSid) || Boolean(btwStreamingBySessionRef.current[originSid]))) {
+      await handleEnqueueSideQuestion(btwBusyMode, overrideQuestion);
+      return;
+    }
     if (originDraftKey === NEW_SESSION_DRAFT_KEY && creatingFromWelcome) return;
     const reqToken = ++btwReqTokenRef.current;
-    setBtwSending(true);
+    if (!originSid) setBtwCreatingWelcome(true);
     if (overrideQuestion === undefined) {
       setBtwInput('', originDraftKey);
-      if (stagedBtwImages.length > 0) {
+      if (stagedBtwUploads.length > 0) {
         setBtwPendingImagesBySession((prev) => {
           if (!(originDraftKey in prev)) return prev;
           const rest = { ...prev };
@@ -8559,26 +9637,25 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     const restoreBtwDraft = (targetKey: string) => {
       if (deletedSessionIdsRef.current.has(targetKey)) return;
       if (q) setBtwInput((curr) => (curr ? curr : q), targetKey);
-      if (stagedBtwImages.length > 0) {
+      if (stagedBtwUploads.length > 0) {
         setBtwPendingImagesBySession((prev) => ({
           ...prev,
           [targetKey]: [
-            ...stagedBtwImages,
-            ...(prev[targetKey] || []).filter((item) => !stagedBtwImages.some((s) => s.path === item.path)),
+            ...stagedBtwUploads,
+            ...(prev[targetKey] || []).filter((item) => !stagedBtwUploads.some((s) => s.path === item.path)),
           ],
         }));
       }
     };
     const cleanupBtwPreviews = () => {
-      if (stagedBtwImages.length > 0) {
-        revokePreviewPaths(stagedBtwImages.map((item) => `btw::${item.path}`));
+      if (stagedBtwUploads.length > 0) {
+        revokePreviewPaths(stagedBtwUploads.map((item) => `btw::${item.path}`));
       }
     };
 
-    let sid = activeSessionIdRef.current;
+    let sid = originSid;
     let createdDetail: AgentSessionDetail | null = null;
-    let ctrl: AbortController | null = null;
-    let localDraft: BtwStreamingDraft | null = null;
+    let slot: BtwSessionStreamSlot | null = null;
     try {
       if (!sid) {
         const latestProfSel = selectedProfileIdRef.current;
@@ -8586,7 +9663,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
         const latestModel = selectedModelOverrideRef.current;
         const latestEffort = selectedReasoningEffortRef.current;
         const welcomeUrl = (draftMetaBySessionRef.current[NEW_SESSION_DRAFT_KEY]?.targetUrl || '').trim();
-        const titleTail = q ? q.slice(0, 20) : t('识图提问', 'Image Q&A');
+        const titleTail = q ? q.slice(0, 20) : t('附件提问', 'Attachment Q&A');
         const created = await handleCreateSession({
           title: isEn ? `Side Q&A · ${titleTail}` : `旁路提问 · ${titleTail}`,
           target_url: welcomeUrl,
@@ -8597,29 +9674,21 @@ export const AgentChatPage = React.memo(function AgentChatPage({
         createdDetail = created;
         sid = created.id;
         migrateNewDraftToSession(sid);
-        if (btwReqTokenRef.current !== reqToken || btwSwitchedAbortTokenRef.current === reqToken) {
-          cleanupBtwPreviews();
-          return;
-        }
-        if (btwManualStopTokenRef.current === reqToken) {
-          restoreBtwDraft(sid);
-          push(tr('已停止旁路输出', 'Side stream stopped'), 'info');
-          return;
-        }
       }
+      setBtwCreatingWelcome(false);
 
-      const imagesToSend: AgentMessageImage[] = stagedBtwImages.map((f) => uploadToMessageImage(sid, f));
+      const { images: stagedImgs, files: stagedFiles } = splitBtwUploads(stagedBtwUploads);
+      const imagesToSend: AgentMessageImage[] = stagedImgs.map((f) => uploadToMessageImage(sid, f));
+      const filesToSend: string[] = stagedFiles.map((f) => f.name);
 
-      ctrl = new AbortController();
-      btwAbortRef.current = ctrl;
-      btwSessionIdRef.current = sid;
-
+      const ctrl = new AbortController();
       const startedAt = performance.now();
       const draft: BtwStreamingDraft = {
         reqToken,
         id: '',
         question: q,
         ...(imagesToSend.length > 0 ? { images: imagesToSend } : {}),
+        ...(filesToSend.length > 0 ? { files: filesToSend } : {}),
         committedThinking: '',
         committedAnswer: '',
         thinking: '',
@@ -8632,17 +9701,27 @@ export const AgentChatPage = React.memo(function AgentChatPage({
         lastUpdateAt: startedAt,
         estTokens: 0,
       };
-      localDraft = draft;
-      btwStickBottomRef.current = true;
-      setBtwShowJumpBottom(false);
-      btwStreamingRef.current = draft;
-      setBtwStreaming(draft);
+      slot = {
+        reqToken,
+        draft,
+        abort: ctrl,
+        flushTimer: null,
+        manualStop: false,
+      };
+      btwStreamsRef.current.set(sid, slot);
+      if (activeSessionIdRef.current === sid) {
+        btwStickBottomRef.current = true;
+        setBtwShowJumpBottom(false);
+      }
+      setBtwStreamingSlot(sid, draft);
 
       let receivedDone = false;
       let abortedEmpty = false;
       let streamError = '';
 
-      const curDetail = createdDetail ?? (sessionDetailRef.current?.id === sid ? sessionDetailRef.current : null);
+      const curDetail =
+        createdDetail ??
+        (sessionDetailRef.current?.id === sid ? sessionDetailRef.current : detailCacheRef.current[sid] || null);
       const latestProfSel = selectedProfileIdRef.current;
       const effProfileId =
         latestProfSel === FOLLOW_GLOBAL_VALUE ? '' : latestProfSel || curDetail?.llm_profile_id || '';
@@ -8650,209 +9729,201 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       const effReasoningEffort =
         selectedReasoningEffortRef.current || normalizeSessionReasoningEffort(curDetail?.llm_reasoning_effort) || '';
 
+      const isCurrentSlot = () => {
+        const cur = btwStreamsRef.current.get(sid);
+        return Boolean(cur && cur.reqToken === reqToken);
+      };
+
       await streamPostSSE(
         `/api/agent/sessions/${encodeURIComponent(sid)}/side-question/stream`,
         {
           question: q,
           ...(imagesToSend.length > 0 ? { images: imagesToSend } : {}),
+          ...(filesToSend.length > 0 ? { files: filesToSend } : {}),
           llm_profile_id: effProfileId,
           llm_model: effModel,
           llm_reasoning_effort: effReasoningEffort,
           max_steps: 0,
         },
         (ev) => {
-          if (btwReqTokenRef.current !== reqToken) return;
+          if (!isCurrentSlot()) return;
+          const activeSlot = btwStreamsRef.current.get(sid)!;
           const evType = String(ev.type || '').toLowerCase();
-          if (evType === 'tool_call_delta') {
-            // 忽略工具参数流增量，防止拼入 answer 正文
-            return;
-          }
+          if (evType === 'tool_call_delta') return;
           if (evType === 'start') {
             const nextId = String(ev.item_id || ev.id || '');
             const nextQ = typeof ev.question === 'string' ? ev.question : '';
-            const cur = btwStreamingRef.current;
-            if (cur && cur.reqToken === reqToken) {
-              const updated = {
-                ...cur,
-                id: nextId || cur.id,
-                question: !cur.question.trim() && nextQ.trim() ? nextQ : cur.question,
-              };
-              localDraft = updated;
-              btwStreamingRef.current = updated;
-              setBtwStreaming(updated);
-            }
+            const cur = activeSlot.draft;
+            activeSlot.draft = {
+              ...cur,
+              id: nextId || cur.id,
+              question: !cur.question.trim() && nextQ.trim() ? nextQ : cur.question,
+            };
+            setBtwStreamingSlot(sid, activeSlot.draft);
             return;
           }
           if (evType === 'thinking_delta' || evType === 'reasoning_delta') {
             const chunk = String(ev.delta ?? ev.text ?? '');
             if (!chunk) return;
             const now = performance.now();
-            const cur = btwStreamingRef.current;
-            if (cur && cur.reqToken === reqToken) {
-              const sep =
-                cur.needsThinkingSep && cur.thinking && !cur.thinking.endsWith('\n') && !chunk.startsWith('\n')
-                  ? '\n\n'
-                  : '';
-              const updated: BtwStreamingDraft = {
-                ...cur,
-                thinking: cur.thinking + sep + chunk,
-                needsThinkingSep: false,
-                firstDeltaAt: cur.firstDeltaAt ?? now,
-                lastUpdateAt: now,
-                estTokens: cur.estTokens + estimateChunkTokens(chunk),
-              };
-              localDraft = updated;
-              btwStreamingRef.current = updated;
-              scheduleBtwStreamFlush();
-            }
+            const cur = activeSlot.draft;
+            const sep =
+              cur.needsThinkingSep && cur.thinking && !cur.thinking.endsWith('\n') && !chunk.startsWith('\n')
+                ? '\n\n'
+                : '';
+            activeSlot.draft = {
+              ...cur,
+              thinking: cur.thinking + sep + chunk,
+              needsThinkingSep: false,
+              firstDeltaAt: cur.firstDeltaAt ?? now,
+              lastUpdateAt: now,
+              estTokens: cur.estTokens + estimateChunkTokens(chunk),
+            };
+            scheduleBtwStreamFlushForSession(sid, reqToken);
             return;
           }
           if (evType === 'delta' || evType === 'token' || evType === 'text_delta') {
             const chunk = String(ev.delta ?? ev.text ?? '');
             if (!chunk) return;
             const now = performance.now();
-            const cur = btwStreamingRef.current;
-            if (cur && cur.reqToken === reqToken) {
-              const updated: BtwStreamingDraft = {
-                ...cur,
-                answer: cur.answer + chunk,
-                needsThinkingSep: Boolean(cur.thinking) || cur.needsThinkingSep,
-                firstDeltaAt: cur.firstDeltaAt ?? now,
-                lastUpdateAt: now,
-                estTokens: cur.estTokens + estimateChunkTokens(chunk),
-              };
-              localDraft = updated;
-              btwStreamingRef.current = updated;
-              scheduleBtwStreamFlush();
-            }
+            const cur = activeSlot.draft;
+            activeSlot.draft = {
+              ...cur,
+              answer: cur.answer + chunk,
+              needsThinkingSep: Boolean(cur.thinking) || cur.needsThinkingSep,
+              firstDeltaAt: cur.firstDeltaAt ?? now,
+              lastUpdateAt: now,
+              estTokens: cur.estTokens + estimateChunkTokens(chunk),
+            };
+            scheduleBtwStreamFlushForSession(sid, reqToken);
             return;
           }
           if (evType === 'tool_start') {
-            const cur = btwStreamingRef.current;
-            if (cur && cur.reqToken === reqToken) {
-              clearBtwFlushTimer();
-              const callId = String(ev.call_id || ev.id || `btw_tc_${cur.tools.length + 1}`);
-              const tName = String(ev.name || ev.tool_name || 'tool');
-              const tArgs =
-                ev.args && typeof ev.args === 'object' ? (ev.args as Record<string, unknown>) : undefined;
-              const evThinking = typeof ev.thinking === 'string' && ev.thinking.trim() ? ev.thinking.trim() : '';
-              const stepThinking = cur.thinking.slice(cur.thinkingConsumedLen).trim();
-              const boundThinking = evThinking || stepThinking || undefined;
-              const nextTool: SideQuestionToolExt = {
-                id: callId,
-                name: tName,
-                args: tArgs,
-                thinking: boundThinking,
-                status: 'running',
-                ts: typeof ev.ts === 'string' ? ev.ts : undefined,
-              };
-              const existsIdx = cur.tools.findIndex((t) => t.id === callId);
-              const nextTools =
-                existsIdx >= 0
-                  ? cur.tools.map((t, i) =>
-                      i === existsIdx ? { ...t, ...nextTool, thinking: boundThinking || t.thinking } : t
-                    )
-                  : [...cur.tools, nextTool];
-              const updated: BtwStreamingDraft = {
-                ...cur,
-                committedThinking: cur.thinking,
-                committedAnswer: cur.answer,
-                thinkingConsumedLen: cur.thinking.length,
-                needsThinkingSep: Boolean(cur.thinking) || cur.needsThinkingSep,
-                tools: nextTools,
-                lastUpdateAt: performance.now(),
-              };
-              localDraft = updated;
-              btwStreamingRef.current = updated;
-              setBtwStreaming(updated);
-            }
+            clearBtwFlushTimerForSession(sid);
+            const cur = activeSlot.draft;
+            const callId = String(ev.call_id || ev.id || `btw_tc_${cur.tools.length + 1}`);
+            const tName = String(ev.name || ev.tool_name || 'tool');
+            const tArgs =
+              ev.args && typeof ev.args === 'object' ? (ev.args as Record<string, unknown>) : undefined;
+            const evThinking = typeof ev.thinking === 'string' && ev.thinking.trim() ? ev.thinking.trim() : '';
+            const stepThinking = cur.thinking.slice(cur.thinkingConsumedLen).trim();
+            const boundThinking = evThinking || stepThinking || undefined;
+            const nextTool: SideQuestionToolExt = {
+              id: callId,
+              name: tName,
+              args: tArgs,
+              thinking: boundThinking,
+              status: 'running',
+              ts: typeof ev.ts === 'string' ? ev.ts : undefined,
+            };
+            const existsIdx = cur.tools.findIndex((tool) => tool.id === callId);
+            const nextTools =
+              existsIdx >= 0
+                ? cur.tools.map((tool, i) =>
+                    i === existsIdx ? { ...tool, ...nextTool, thinking: boundThinking || tool.thinking } : tool
+                  )
+                : [...cur.tools, nextTool];
+            activeSlot.draft = {
+              ...cur,
+              committedThinking: cur.thinking,
+              committedAnswer: cur.answer,
+              thinkingConsumedLen: cur.thinking.length,
+              needsThinkingSep: Boolean(cur.thinking) || cur.needsThinkingSep,
+              tools: nextTools,
+              lastUpdateAt: performance.now(),
+            };
+            setBtwStreamingSlot(sid, activeSlot.draft);
             return;
           }
           if (evType === 'tool_end' || evType === 'tool_result') {
-            const cur = btwStreamingRef.current;
-            if (cur && cur.reqToken === reqToken) {
-              clearBtwFlushTimer();
-              const callId = String(ev.call_id || ev.id || '');
-              const tName = String(ev.name || ev.tool_name || 'tool');
-              const ok = ev.ok !== false;
-              const output = pickToolOutput(ev.output) ?? pickToolOutput(ev.result);
-              const evThinking = typeof ev.thinking === 'string' && ev.thinking.trim() ? ev.thinking.trim() : undefined;
-              const evScreenshot =
-                typeof ev.screenshot_url === 'string' && ev.screenshot_url.trim() ? ev.screenshot_url.trim() : undefined;
-              const evCheckpoint =
-                typeof ev.checkpoint_id === 'string' && ev.checkpoint_id.trim() ? ev.checkpoint_id.trim() : undefined;
-              const evErr = typeof ev.error === 'string' && ev.error.trim() ? ev.error.trim() : undefined;
-              const durationMs =
-                typeof ev.duration_ms === 'number' && Number.isFinite(ev.duration_ms) ? ev.duration_ms : undefined;
-              const existsIdx = callId ? cur.tools.findIndex((t) => t.id === callId) : -1;
-              const nextTools: SideQuestionToolExt[] =
-                existsIdx >= 0
-                  ? cur.tools.map((t, i) =>
-                      i === existsIdx
-                        ? {
-                            ...t,
-                            ok,
-                            status: (ok ? 'done' : 'failed') as 'done' | 'failed',
-                            output,
-                            thinking: evThinking || t.thinking,
-                            screenshot_url: evScreenshot || t.screenshot_url,
-                            checkpoint_id: evCheckpoint || t.checkpoint_id,
-                            error: evErr || t.error,
-                            duration_ms: durationMs,
-                          }
-                        : t
-                    )
-                  : [
-                      ...cur.tools,
-                      {
-                        id: callId || `btw_tc_${cur.tools.length + 1}`,
-                        name: tName,
-                        ok,
-                        status: (ok ? 'done' : 'failed') as 'done' | 'failed',
-                        output,
-                        thinking: evThinking,
-                        screenshot_url: evScreenshot,
-                        checkpoint_id: evCheckpoint,
-                        error: evErr,
-                        duration_ms: durationMs,
-                      },
-                    ];
-              const updated: BtwStreamingDraft = {
-                ...cur,
-                needsThinkingSep: Boolean(cur.thinking) || cur.needsThinkingSep,
-                tools: nextTools,
-                lastUpdateAt: performance.now(),
-              };
-              localDraft = updated;
-              btwStreamingRef.current = updated;
-              setBtwStreaming(updated);
-            }
+            clearBtwFlushTimerForSession(sid);
+            const cur = activeSlot.draft;
+            const callId = String(ev.call_id || ev.id || '');
+            const tName = String(ev.name || ev.tool_name || 'tool');
+            const ok = ev.ok !== false;
+            const output = pickToolOutput(ev.output) ?? pickToolOutput(ev.result);
+            const evThinking = typeof ev.thinking === 'string' && ev.thinking.trim() ? ev.thinking.trim() : undefined;
+            const evScreenshot =
+              typeof ev.screenshot_url === 'string' && ev.screenshot_url.trim() ? ev.screenshot_url.trim() : undefined;
+            const evCheckpoint =
+              typeof ev.checkpoint_id === 'string' && ev.checkpoint_id.trim() ? ev.checkpoint_id.trim() : undefined;
+            const evErr = typeof ev.error === 'string' && ev.error.trim() ? ev.error.trim() : undefined;
+            const durationMs =
+              typeof ev.duration_ms === 'number' && Number.isFinite(ev.duration_ms) ? ev.duration_ms : undefined;
+            const existsIdx = callId ? cur.tools.findIndex((tool) => tool.id === callId) : -1;
+            const nextTools: SideQuestionToolExt[] =
+              existsIdx >= 0
+                ? cur.tools.map((tool, i) =>
+                    i === existsIdx
+                      ? {
+                          ...tool,
+                          ok,
+                          status: (ok ? 'done' : 'failed') as 'done' | 'failed',
+                          output,
+                          thinking: evThinking || tool.thinking,
+                          screenshot_url: evScreenshot || tool.screenshot_url,
+                          checkpoint_id: evCheckpoint || tool.checkpoint_id,
+                          error: evErr || tool.error,
+                          duration_ms: durationMs,
+                        }
+                      : tool
+                  )
+                : [
+                    ...cur.tools,
+                    {
+                      id: callId || `btw_tc_${cur.tools.length + 1}`,
+                      name: tName,
+                      ok,
+                      status: (ok ? 'done' : 'failed') as 'done' | 'failed',
+                      output,
+                      thinking: evThinking,
+                      screenshot_url: evScreenshot,
+                      checkpoint_id: evCheckpoint,
+                      error: evErr,
+                      duration_ms: durationMs,
+                    },
+                  ];
+            activeSlot.draft = {
+              ...cur,
+              needsThinkingSep: Boolean(cur.thinking) || cur.needsThinkingSep,
+              tools: nextTools,
+              lastUpdateAt: performance.now(),
+            };
+            setBtwStreamingSlot(sid, activeSlot.draft);
             return;
           }
           if (evType === 'stream_reset') {
-            const cur = btwStreamingRef.current;
-            if (cur && cur.reqToken === reqToken) {
-              clearBtwFlushTimer();
-              const updated: BtwStreamingDraft = {
-                ...cur,
-                thinking: cur.committedThinking,
-                answer: cur.committedAnswer,
-                thinkingConsumedLen: Math.min(cur.thinkingConsumedLen, cur.committedThinking.length),
-                lastUpdateAt: performance.now(),
-              };
-              localDraft = updated;
-              btwStreamingRef.current = updated;
-              setBtwStreaming(updated);
-            }
+            clearBtwFlushTimerForSession(sid);
+            const cur = activeSlot.draft;
+            activeSlot.draft = {
+              ...cur,
+              thinking: cur.committedThinking,
+              answer: cur.committedAnswer,
+              thinkingConsumedLen: Math.min(cur.thinkingConsumedLen, cur.committedThinking.length),
+              lastUpdateAt: performance.now(),
+            };
+            setBtwStreamingSlot(sid, activeSlot.draft);
+            return;
+          }
+          if (evType === 'side_question_queue') {
+            const rawQ = Array.isArray(ev.queue)
+              ? ev.queue
+              : Array.isArray(ev.items)
+                ? ev.items
+                : Array.isArray(ev.side_question_queue)
+                  ? ev.side_question_queue
+                  : [];
+            const nextQ = normalizeBtwQueue(rawQ);
+            setSessionDetail((prev) => (prev && prev.id === sid ? { ...prev, side_question_queue: nextQ } : prev));
             return;
           }
           if (evType === 'done') {
-            clearBtwFlushTimer();
+            clearBtwFlushTimerForSession(sid);
             receivedDone = true;
             const itemObj = (ev.item && typeof ev.item === 'object' ? ev.item : null) as
               | (Partial<AgentSideQuestion> & { item_id?: string })
               | null;
-            const cur = btwStreamingRef.current;
+            const cur = activeSlot.draft;
             if (itemObj) {
               const serverId = String(itemObj.id || itemObj.item_id || ev.item_id || ev.id || '');
               upsertSideQuestionLocal(
@@ -8860,13 +9931,13 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                 {
                   ...itemObj,
                   images: itemObj.images ?? (imagesToSend.length > 0 ? imagesToSend : undefined),
+                  files: itemObj.files ?? (filesToSend.length > 0 ? filesToSend : undefined),
                   ...(serverId ? { id: serverId } : {}),
                 },
                 q
               );
             } else if (
               ev.aborted &&
-              cur &&
               (cur.answer.trim() || cur.thinking.trim() || cur.tools.length > 0)
             ) {
               upsertSideQuestionLocal(
@@ -8875,6 +9946,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                   id: cur.id || String(ev.item_id || ev.id || '') || `btw_local_${reqToken}`,
                   question: cur.question,
                   images: cur.images,
+                  files: cur.files,
                   answer: cur.answer,
                   thinking: cur.thinking || undefined,
                   tools: cur.tools.length > 0 ? cur.tools : undefined,
@@ -8883,48 +9955,43 @@ export const AgentChatPage = React.memo(function AgentChatPage({
               );
             } else if (ev.ok === false && ev.aborted) {
               abortedEmpty = true;
-              if (activeSessionIdRef.current === sid) {
-                restoreBtwDraft(sid);
-              }
+              restoreBtwDraft(sid);
             }
-            btwStreamingRef.current = null;
-            setBtwStreaming(null);
+            btwStreamsRef.current.delete(sid);
+            setBtwStreamingSlot(sid, null);
             return;
           }
           if (evType === 'error') {
-            clearBtwFlushTimer();
+            clearBtwFlushTimerForSession(sid);
             streamError = String(ev.error || tr('旁路提问失败', 'Side question failed'));
-            btwStreamingRef.current = null;
-            setBtwStreaming(null);
+            btwStreamsRef.current.delete(sid);
+            setBtwStreamingSlot(sid, null);
           }
         },
         ctrl.signal
       );
 
-      if (btwReqTokenRef.current !== reqToken) {
-        cleanupBtwPreviews();
-        return;
-      }
-
       if (streamError) {
         restoreBtwDraft(sid || originDraftKey);
-        push(streamError, 'error');
+        if (activeSessionIdRef.current === sid) push(streamError, 'error');
       } else {
+        const curSlot = btwStreamsRef.current.get(sid);
         if (
           !receivedDone &&
-          btwStreamingRef.current &&
-          btwStreamingRef.current.reqToken === reqToken &&
-          (btwStreamingRef.current.answer.trim() ||
-            btwStreamingRef.current.thinking.trim() ||
-            btwStreamingRef.current.tools.length > 0)
+          curSlot &&
+          curSlot.reqToken === reqToken &&
+          (curSlot.draft.answer.trim() ||
+            curSlot.draft.thinking.trim() ||
+            curSlot.draft.tools.length > 0)
         ) {
-          const cur = btwStreamingRef.current;
+          const cur = curSlot.draft;
           upsertSideQuestionLocal(
             sid,
             {
               id: cur.id || `btw_local_${reqToken}`,
               question: cur.question,
               images: cur.images,
+              files: cur.files,
               answer: cur.answer,
               thinking: cur.thinking || undefined,
               tools: cur.tools.length > 0 ? cur.tools : undefined,
@@ -8937,32 +10004,23 @@ export const AgentChatPage = React.memo(function AgentChatPage({
         }
       }
 
-      if (btwStickBottomRef.current) {
+      if (activeSessionIdRef.current === sid && btwStickBottomRef.current) {
         window.setTimeout(() => {
           scrollBtwToBottom(false);
         }, 60);
       }
     } catch (e) {
-      const isSwitchedAbort =
-        Boolean(ctrl && btwSwitchedControllersRef.current.has(ctrl)) ||
-        btwSwitchedAbortTokenRef.current === reqToken ||
-        (Boolean(sid) && activeSessionIdRef.current !== sid);
       const isAbort =
-        Boolean(ctrl?.signal.aborted) ||
+        Boolean(slot?.abort.signal.aborted) ||
         (e instanceof DOMException && e.name === 'AbortError') ||
         (e instanceof Error && e.name === 'AbortError');
 
-      if (isSwitchedAbort) {
-        // 切换会话触发的中断：静默丢弃前端流，绝不把会话 A 问题倒灌进会话 B 输入框，也不误弹停止提示
-        cleanupBtwPreviews();
-        return;
-      }
-
       if (isAbort) {
-        const cur =
-          (btwStreamingRef.current && btwStreamingRef.current.reqToken === reqToken
-            ? btwStreamingRef.current
-            : localDraft) || null;
+        if (slot?.clearing) {
+          cleanupBtwPreviews();
+          return;
+        }
+        const cur = slot?.draft || null;
         if (sid && cur && (cur.answer.trim() || cur.thinking.trim() || cur.tools.length > 0)) {
           upsertSideQuestionLocal(
             sid,
@@ -8970,6 +10028,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
               id: cur.id || `btw_local_${reqToken}`,
               question: cur.question,
               images: cur.images,
+              files: cur.files,
               answer: cur.answer,
               thinking: cur.thinking || undefined,
               tools: cur.tools.length > 0 ? cur.tools : undefined,
@@ -8980,19 +10039,24 @@ export const AgentChatPage = React.memo(function AgentChatPage({
         } else {
           restoreBtwDraft(sid || originDraftKey);
         }
-        push(tr('已停止旁路输出', 'Side stream stopped'), 'info');
+        if (activeSessionIdRef.current === sid) {
+          push(tr('已停止旁路输出', 'Side stream stopped'), 'info');
+        }
       } else {
         restoreBtwDraft(sid || originDraftKey);
-        push(e instanceof Error ? e.message : tr('旁路提问失败', 'Side question failed'), 'error');
+        if (activeSessionIdRef.current === sid || !sid) {
+          push(e instanceof Error ? e.message : tr('旁路提问失败', 'Side question failed'), 'error');
+        }
       }
     } finally {
-      if (btwReqTokenRef.current === reqToken) {
-        clearBtwFlushTimer();
-        btwAbortRef.current = null;
-        btwStreamingRef.current = null;
-        btwSessionIdRef.current = '';
-        setBtwStreaming(null);
-        setBtwSending(false);
+      setBtwCreatingWelcome(false);
+      if (sid) {
+        const curSlot = btwStreamsRef.current.get(sid);
+        if (curSlot && curSlot.reqToken === reqToken) {
+          clearBtwFlushTimerForSession(sid);
+          btwStreamsRef.current.delete(sid);
+          setBtwStreamingSlot(sid, null);
+        }
       }
     }
   };
@@ -9010,6 +10074,11 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       void handleUploadAttachment(imgFiles);
       return;
     }
+    const detectedLocalPath = detectLocalFilePathPaste(pastedText);
+    if (detectedLocalPath) {
+      setPastedLocalPath(detectedLocalPath);
+      setDismissedPathHint('');
+    }
     // 与 DSH 对齐：大段纯文本粘贴自动存成 txt 附件（Shift+粘贴为单次原文放行）
     const shiftHeld = (e.nativeEvent as unknown as { shiftKey?: boolean }).shiftKey === true;
     if (!shiftHeld && pastedText.length >= LARGE_PASTE_MIN_CHARS) {
@@ -9020,9 +10089,16 @@ export const AgentChatPage = React.memo(function AgentChatPage({
 
   const handleBtwPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
     const imgFiles = extractClipboardImageFiles(e);
-    if (imgFiles.length === 0) return;
-    e.preventDefault();
-    void handleUploadBtwImages(imgFiles);
+    if (imgFiles.length > 0) {
+      e.preventDefault();
+      void handleUploadBtwImages(imgFiles);
+      return;
+    }
+    const pastedFiles = Array.from(e.clipboardData?.files || []).filter((f) => isBtwAllowedFile(f));
+    if (pastedFiles.length > 0) {
+      e.preventDefault();
+      void handleUploadBtwImages(pastedFiles);
+    }
   };
 
   const handlePromoteProfileActive = async (pid: string) => {
@@ -9537,224 +10613,231 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     return { open: items.length > 0, query: q, items };
   }, [composerText, slashDismissed, availableSlashCommands]);
 
-  useOverlayEscape(slashMatchState.open, () => setSlashDismissed(true));
-
-  useLayoutEffect(() => {
-    if (!slashMatchState.open) return;
-    const updateSlashPos = () => {
-      const el = composerAnchorRef.current;
-      if (!el) return;
-      const rect = el.getBoundingClientRect();
-      const width = Math.min(640, Math.max(280, rect.width));
-      const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
-      const bottom = Math.max(8, window.innerHeight - rect.top + 8);
-      setSlashPos({ left, bottom, width });
-    };
-    updateSlashPos();
-    window.addEventListener('resize', updateSlashPos);
-    return () => window.removeEventListener('resize', updateSlashPos);
-  }, [slashMatchState.open, slashMatchState.items.length]);
-
-  useEffect(() => {
-    setSlashActiveIdx(0);
-  }, [slashMatchState.query, slashMatchState.open]);
-
-  const handleSendComposer = async (overrideRawText?: string, modeOverride?: 'queue' | 'steer') => {
+  const handleSendComposer = async (
+    overrideRawText?: string,
+    modeOverride?: 'queue' | 'steer',
+    opts?: { alreadyLocked?: boolean }
+  ) => {
+    const sendLock = typeof sendingRef !== 'undefined' ? sendingRef : null;
+    const acquiredLock = !opts?.alreadyLocked && sendLock !== null;
     const sourceSid = activeSessionIdRef.current;
     const sourceKey = sourceSid || NEW_SESSION_DRAFT_KEY;
     const rawInput =
       overrideRawText !== undefined ? overrideRawText : composerBySessionRef.current[sourceKey] || '';
     const text = rawInput.trim();
     const stagedUploads = sourceSid ? pendingUploadsBySession[sourceSid] || [] : [];
-    if ((!text && stagedUploads.length === 0) || sending) return;
-    if (historyEdit?.sid === sourceSid && !/^\/stop\s*$/i.test(text)) {
-      push(t('会话历史正在更新，输入已保留', 'History is being updated. Draft retained.'), 'info');
-      return;
-    }
-    if ((uploadOwnerRef.current === sourceKey || (!sourceSid && creatingFromWelcome)) && !/^\/stop\s*$/i.test(text)) {
-      push(t('正在准备会话或附件，请稍后发送', 'Session or attachment is not ready yet'), 'info');
-      return;
-    }
-
-    setSlashDismissed(false);
-
-    // 拦截斜杠快捷命令（会话控制 + 母港专属工作流）
-    const slashExec = /^\/([a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/.exec(text);
-    let effectivePrompt = text;
-    let effectiveGoalMode = goalModeArmed;
-    if (slashExec) {
-      const cmd = slashExec[1].toLowerCase();
-      const arg = (slashExec[2] || '').trim();
-
-      if (cmd === 'goal') {
-        if (!arg && stagedUploads.length === 0) {
-          setGoalModeArmed((prev) => {
-            const next = !prev;
-            push(
-              next
-                ? t('已开启「目标直通」模式', 'Goal mode enabled')
-                : t('已关闭「目标直通」模式', 'Goal mode disabled'),
-              'info'
-            );
-            return next;
-          });
-          setComposerText('', sourceKey);
-          return;
-        }
-        effectiveGoalMode = true;
-        effectivePrompt = arg;
-      } else if (cmd === 'btw') {
-        setBtwOpen(true);
-        if (arg && (btwUploadingImage || btwSending)) return;
-        setComposerText('', sourceKey);
-        if (arg) {
-          await handleSendSideQuestion(arg);
-        }
-        return;
-      } else if (cmd === 'compact') {
-        setComposerText('', sourceKey);
-        await handleCompactSession(arg);
-        return;
-      } else if (cmd === 'new') {
-        setComposerText('', sourceKey);
-        enterNewSessionDraft({ focusComposer: true });
-        return;
-      } else if (cmd === 'export') {
-        setComposerText('', sourceKey);
-        if (!sourceSid) {
-          push(t('当前无活跃会话可导出', 'No active session to export'), 'info');
-          return;
-        }
-        await handleExportMarkdown();
-        return;
-      } else if (cmd === 'stop') {
-        setComposerText('', sourceKey);
-        if (!isBusy) {
-          push(t('当前无正在执行的 Agent 任务', 'No running Agent task'), 'info');
-          return;
-        }
-        await handleStopSession();
-        return;
-      } else {
-        if (!availableSlashCommands.some((c) => c.name === cmd)) {
-          push(
-            isEn
-              ? `Unknown or unsupported slash command in this edition: /${cmd}`
-              : `未知或当前版本不支持的斜杠命令：/${cmd}`,
-            'error'
-          );
-          return;
-        }
-
-        const expanded = expandMotherSlashCommand(cmd, arg, isEn);
-        if (expanded.error) {
-          push(expanded.error, 'info');
-          setComposerText(`/${cmd} `, sourceKey);
-          window.setTimeout(() => composerRef.current?.focus(), 10);
-          return;
-        }
-        if (expanded.prompt) {
-          effectivePrompt = expanded.prompt;
-        }
-      }
-    }
-
-    const stagedImageUploads = stagedUploads.filter((f) => isImageUpload(f));
-    const stagedNonImageUploads = stagedUploads.filter((f) => !isImageUpload(f));
-    const attachmentPrefix = stagedNonImageUploads
-      .map((file) => {
-        const ref = file.subpath || normalizeSessionSubpath(file.path);
-        return isEn ? `[Uploaded attachment: ${ref}]\n` : `[已上传附件: ${ref}]\n`;
-      })
-      .join('');
-    const finalText = effectivePrompt
-      ? `${attachmentPrefix}${effectivePrompt}`
-      : stagedNonImageUploads.length > 0
-        ? `${attachmentPrefix}${t('请读取并分析以上已上传的附件内容。', 'Please read and analyze the uploaded attachment(s) above.')}`
-        : '';
-
-    const sourceMeta = draftMetaBySessionRef.current[sourceKey] || {};
-    const activeAutofix = sourceMeta.autofix || null;
-    const activeTargetUrl = (activeAutofix?.targetUrl || sourceMeta.targetUrl || '').trim();
-    let targetSid = sourceSid;
-
-    setSending(true);
-    setComposerText('', sourceKey);
-    if (sourceSid && stagedUploads.length > 0) {
-      setPendingUploadsBySession((prev) => {
-        if (!(sourceSid in prev)) return prev;
-        const rest = { ...prev };
-        delete rest[sourceSid];
-        return rest;
-      });
-    }
+    if ((!text && stagedUploads.length === 0) || sending || (acquiredLock && sendLock.current)) return;
+    if (acquiredLock) sendLock.current = true;
     try {
-      if (!targetSid) {
-        const titlePrefix = activeAutofix
-          ? isEn
-            ? `Fix · ${activeAutofix.project}`
-            : `修站 · ${activeAutofix.project}`
-          : activeTargetUrl
-            ? isEn
-              ? `Run · ${extractHostTitle(activeTargetUrl)}`
-              : `直跑 · ${extractHostTitle(activeTargetUrl)}`
-            : t('新 AI 直跑会话', 'New AI Session');
-        const created = await handleCreateSession({
-          title: titlePrefix,
-          target_url: activeTargetUrl,
-          llm_profile_id: resolvedSelectedProfileId,
-        });
-        targetSid = created.id;
-        migrateNewDraftToSession(created.id, { clearMeta: true });
-        if (activeAutofix || activeTargetUrl) {
-          setDraftMetaBySession((prev) => ({
-            ...prev,
-            [created.id]: {
-              targetUrl: activeTargetUrl,
-              autofix: activeAutofix,
-            },
-          }));
+      if (historyEdit?.sid === sourceSid && !/^\/stop\s*$/i.test(text)) {
+        push(t('会话历史正在更新，输入已保留', 'History is being updated. Draft retained.'), 'info');
+        return;
+      }
+      if ((uploadOwnerRef.current === sourceKey || (!sourceSid && creatingFromWelcome)) && !/^\/stop\s*$/i.test(text)) {
+        push(t('正在准备会话或附件，请稍后发送', 'Session or attachment is not ready yet'), 'info');
+        return;
+      }
+
+      setSlashDismissed(false);
+
+      // 拦截斜杠快捷命令（会话控制 + 母港专属工作流）
+      const slashExec = /^\/([a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/.exec(text);
+      let effectivePrompt = text;
+      let effectiveGoalMode = goalModeArmed;
+      if (slashExec) {
+        const cmd = slashExec[1].toLowerCase();
+        const arg = (slashExec[2] || '').trim();
+
+        if (cmd === 'goal') {
+          if (!arg && stagedUploads.length === 0) {
+            setGoalModeArmed((prev) => {
+              const next = !prev;
+              push(
+                next
+                  ? t('已开启「目标直通」模式', 'Goal mode enabled')
+                  : t('已关闭「目标直通」模式', 'Goal mode disabled'),
+                'info'
+              );
+              return next;
+            });
+            setComposerText('', sourceKey);
+            if (typeof setPastedLocalPath === 'function') setPastedLocalPath(null);
+            return;
+          }
+          effectiveGoalMode = true;
+          effectivePrompt = arg;
+        } else if (cmd === 'btw') {
+          setBtwOpen(true);
+          if (arg && btwUploadingImage) return;
+          setComposerText('', sourceKey);
+          if (typeof setPastedLocalPath === 'function') setPastedLocalPath(null);
+          if (arg) {
+            await handleSendSideQuestion(arg);
+          }
+          return;
+        } else if (cmd === 'compact') {
+          setComposerText('', sourceKey);
+          if (typeof setPastedLocalPath === 'function') setPastedLocalPath(null);
+          await handleCompactSession(arg);
+          return;
+        } else if (cmd === 'new') {
+          setComposerText('', sourceKey);
+          if (typeof setPastedLocalPath === 'function') setPastedLocalPath(null);
+          enterNewSessionDraft({ focusComposer: true });
+          return;
+        } else if (cmd === 'export') {
+          setComposerText('', sourceKey);
+          if (typeof setPastedLocalPath === 'function') setPastedLocalPath(null);
+          if (!sourceSid) {
+            push(t('当前无活跃会话可导出', 'No active session to export'), 'info');
+            return;
+          }
+          await handleExportMarkdown();
+          return;
+        } else if (cmd === 'stop') {
+          setComposerText('', sourceKey);
+          if (typeof setPastedLocalPath === 'function') setPastedLocalPath(null);
+          if (!isBusy) {
+            push(t('当前无正在执行的 Agent 任务', 'No running Agent task'), 'info');
+            return;
+          }
+          await handleStopSession();
+          return;
+        } else {
+          if (!availableSlashCommands.some((c) => c.name === cmd)) {
+            push(
+              isEn
+                ? `Unknown or unsupported slash command in this edition: /${cmd}`
+                : `未知或当前版本不支持的斜杠命令：/${cmd}`,
+              'error'
+            );
+            return;
+          }
+
+          const expanded = expandMotherSlashCommand(cmd, arg, isEn);
+          if (expanded.error) {
+            push(expanded.error, 'info');
+            setComposerText(`/${cmd} `, sourceKey);
+            window.setTimeout(() => composerRef.current?.focus(), 10);
+            return;
+          }
+          if (expanded.prompt) {
+            effectivePrompt = expanded.prompt;
+          }
         }
       }
-      const imagesToSend: AgentMessageImage[] = stagedImageUploads.map((f) =>
-        uploadToMessageImage(targetSid, f)
-      );
-      await dispatchMessage(targetSid, finalText, {
-        target_url: activeTargetUrl || undefined,
-        llm_profile_id:
-          selectedProfileId === FOLLOW_GLOBAL_VALUE ? '__follow_global__' : resolvedSelectedProfileId || undefined,
-        llm_model: selectedModelOverride || '__follow_profile__',
-        llm_reasoning_effort: selectedReasoningEffort,
-        images: imagesToSend.length > 0 ? imagesToSend : undefined,
-        mode: isBusy ? (modeOverride ?? busySendMode) : 'steer',
-        goal_mode: effectiveGoalMode,
-      });
-      setDraftMetaBySession((prev) => {
-        const dropTarget = targetSid in prev;
-        const dropNew = sourceKey === NEW_SESSION_DRAFT_KEY && NEW_SESSION_DRAFT_KEY in prev;
-        if (!dropTarget && !dropNew) return prev;
-        const rest = { ...prev };
-        if (dropTarget) delete rest[targetSid];
-        if (dropNew) delete rest[NEW_SESSION_DRAFT_KEY];
-        return rest;
-      });
-      if (stagedUploads.length > 0) {
-        revokePreviewPaths(stagedUploads.map((item) => item.path));
+
+      const stagedImageUploads = stagedUploads.filter((f) => isImageUpload(f));
+      const stagedNonImageUploads = stagedUploads.filter((f) => !isImageUpload(f));
+      const attachmentPrefix = stagedNonImageUploads
+        .map((file) => {
+          const ref = file.subpath || normalizeSessionSubpath(file.path);
+          return isEn ? `[Uploaded attachment: ${ref}]\n` : `[已上传附件: ${ref}]\n`;
+        })
+        .join('');
+      const finalText = effectivePrompt
+        ? `${attachmentPrefix}${effectivePrompt}`
+        : stagedNonImageUploads.length > 0
+          ? `${attachmentPrefix}${t('请读取并分析以上已上传的附件内容。', 'Please read and analyze the uploaded attachment(s) above.')}`
+          : '';
+
+      const sourceMeta = draftMetaBySessionRef.current[sourceKey] || {};
+      const activeAutofix = sourceMeta.autofix || null;
+      const activeTargetUrl = (activeAutofix?.targetUrl || sourceMeta.targetUrl || '').trim();
+      let targetSid = sourceSid;
+
+      setSending(true);
+      setComposerText('', sourceKey);
+      if (typeof setPastedLocalPath === 'function') setPastedLocalPath(null);
+      if (sourceSid && stagedUploads.length > 0) {
+        setPendingUploadsBySession((prev) => {
+          if (!(sourceSid in prev)) return prev;
+          const rest = { ...prev };
+          delete rest[sourceSid];
+          return rest;
+        });
       }
-    } catch (e) {
-      const restoreKey = targetSid || sourceKey;
-      const restoreSid = targetSid || sourceSid;
-      if (deletedSessionIdsRef.current.has(restoreSid)) return;
-      recoverDraft(restoreKey, { text: rawInput, uploads: stagedUploads });
-      if (activeSessionIdRef.current === restoreSid) {
-        push(e instanceof Error ? e.message : t('发送消息失败', 'Failed to send message'), 'error');
+      try {
+        if (!targetSid) {
+          const titlePrefix = activeAutofix
+            ? isEn
+              ? `Fix · ${activeAutofix.project}`
+              : `修站 · ${activeAutofix.project}`
+            : activeTargetUrl
+              ? isEn
+                ? `Run · ${extractHostTitle(activeTargetUrl)}`
+                : `直跑 · ${extractHostTitle(activeTargetUrl)}`
+              : t('新 AI 直跑会话', 'New AI Session');
+          const created = await handleCreateSession({
+            title: titlePrefix,
+            target_url: activeTargetUrl,
+            llm_profile_id: resolvedSelectedProfileId,
+          });
+          targetSid = created.id;
+          migrateNewDraftToSession(created.id, { clearMeta: true });
+          if (activeAutofix || activeTargetUrl) {
+            setDraftMetaBySession((prev) => ({
+              ...prev,
+              [created.id]: {
+                targetUrl: activeTargetUrl,
+                autofix: activeAutofix,
+              },
+            }));
+          }
+        }
+        const imagesToSend: AgentMessageImage[] = stagedImageUploads.map((f) =>
+          uploadToMessageImage(targetSid, f)
+        );
+        await dispatchMessage(targetSid, finalText, {
+          target_url: activeTargetUrl || undefined,
+          llm_profile_id:
+            selectedProfileId === FOLLOW_GLOBAL_VALUE ? '__follow_global__' : resolvedSelectedProfileId || undefined,
+          llm_model: selectedModelOverride || '__follow_profile__',
+          llm_reasoning_effort: selectedReasoningEffort,
+          images: imagesToSend.length > 0 ? imagesToSend : undefined,
+          mode: isBusy ? (modeOverride ?? busySendMode) : 'steer',
+          goal_mode: effectiveGoalMode,
+        });
+        setDraftMetaBySession((prev) => {
+          const dropTarget = targetSid in prev;
+          const dropNew = sourceKey === NEW_SESSION_DRAFT_KEY && NEW_SESSION_DRAFT_KEY in prev;
+          if (!dropTarget && !dropNew) return prev;
+          const rest = { ...prev };
+          if (dropTarget) delete rest[targetSid];
+          if (dropNew) delete rest[NEW_SESSION_DRAFT_KEY];
+          return rest;
+        });
+        if (stagedUploads.length > 0) {
+          revokePreviewPaths(stagedUploads.map((item) => item.path));
+        }
+      } catch (e) {
+        const restoreKey = targetSid || sourceKey;
+        const restoreSid = targetSid || sourceSid;
+        if (deletedSessionIdsRef.current.has(restoreSid)) return;
+        recoverDraft(restoreKey, { text: rawInput, uploads: stagedUploads });
+        if (activeSessionIdRef.current === restoreSid) {
+          push(e instanceof Error ? e.message : t('发送消息失败', 'Failed to send message'), 'error');
+        }
+      } finally {
+        setSending(false);
       }
     } finally {
-      setSending(false);
+      if (acquiredLock) sendLock.current = false;
     }
   };
 
   const handlePickSlashCommand = (cmd: SlashCommandDef, forceInsertOnly = false) => {
+    if (isAwaitingApprovalRef.current && !APPROVAL_ALLOWED_SLASH_COMMANDS.has(cmd.name)) {
+      push(
+        t(
+          '当前等待审批，仅支持 /stop、/btw、/new、/export，或直接输入拒绝改向意见',
+          'Awaiting approval: only /stop, /btw, /new, /export are allowed, or type a reject-and-redirect note'
+        ),
+        'info'
+      );
+      setSlashDismissed(true);
+      return;
+    }
     if (!forceInsertOnly && cmd.mode === 'immediate') {
       setSlashDismissed(false);
       void handleSendComposer(`/${cmd.name}`);
@@ -9778,6 +10861,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     const confirmedAt = Date.now();
     for (const id of eligible) {
       stoppedIdsGuardRef.current.set(id, confirmedAt);
+      if (typeof clearToolTail === 'function') clearToolTail(id);
       const cached = detailCacheRef.current[id] || readCachedSessionDetail(id);
       if (cached && cached.status !== 'stopped') cacheDetail({ ...cached, status: 'stopped' });
     }
@@ -9862,21 +10946,21 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     }
   };
 
-  const handleCompactSession = async (customInstructions = '') => {
+  const handleCompactSession = async (customInstructions = ''): Promise<boolean> => {
     if (!activeSessionId) {
       push(t('当前无活跃会话可压缩', 'No active session to compact'), 'info');
-      return;
+      return false;
     }
     if (isBusy) {
       push(
         t('当前会话正在执行中，请待本轮结束或先停止后再执行上下文压缩', 'Session is running; wait or stop before compacting'),
         'info'
       );
-      return;
+      return false;
     }
     if (historyEdit) {
       push(t('另一项历史操作仍在进行', 'A history operation is still pending'), 'info');
-      return;
+      return false;
     }
     const sid = activeSessionId;
     setHistoryEdit({ sid, kind: 'compact' });
@@ -9902,7 +10986,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
           force: true,
         }),
       });
-      if (deletedSessionIdsRef.current.has(sid)) return;
+      if (deletedSessionIdsRef.current.has(sid)) return false;
       if (res?.session?.id === sid) {
         detailCacheRef.current[sid] = res.session;
         if (activeSessionIdRef.current === sid) {
@@ -9936,34 +11020,62 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       } else {
         push(res?.reason || t('当前上下文已经很精简，无需压缩', 'Context is already compact'), 'info');
       }
+      return true;
     } catch (e) {
       push(e instanceof Error ? e.message : t('上下文压缩失败', 'Context compaction failed'), 'error');
+      return false;
     } finally {
       setHistoryEdit(null);
     }
   };
 
-  const handleApprovalDecision = async (approvalId: string, approved: boolean) => {
+  const handleApprovalDecision = async (
+    approvalId: string,
+    decision: ApprovalDecisionAction,
+    note?: string
+  ): Promise<boolean> => {
     const sid = activeSessionIdRef.current;
-    if (!sid || !approvalId || approvalBusyId || pendingApprovalId !== approvalId || sessionDetailRef.current?.id !== sid ||
-        currentApprovalId(sessionDetailRef.current) !== approvalId) return;
+    if (
+      !sid ||
+      !approvalId ||
+      approvalBusyId ||
+      pendingApprovalId !== approvalId ||
+      sessionDetailRef.current?.id !== sid ||
+      resolveActivePendingApprovalId(sessionDetailRef.current, activeStatusRef.current) !== approvalId
+    ) {
+      return false;
+    }
+    const cleanNote = note?.trim() || '';
     setApprovalBusyId(approvalId);
     try {
       const result = await apiFetch(`/api/agent/approvals/${encodeURIComponent(approvalId)}`, {
         method: 'POST',
         body: JSON.stringify({
-          decision: approved ? 'approve' : 'reject',
+          decision,
+          ...(cleanNote ? { note: cleanNote } : {}),
         }),
       });
-      if (activeSessionIdRef.current !== sid) return;
-      const status = approvalDecisionStatus(approvalId, result);
-      const view = approvalView(status, approvalId, t);
-      push(view.label, status === 'approved' ? 'success' : 'info');
+      if (activeSessionIdRef.current !== sid) return true;
+      const resolved = resolveApprovalActionResult(approvalId, decision, result);
+      const status = resolved.status;
+      const grantedFullAccess = resolved.permissionMode === 'full_access';
+      if (grantedFullAccess) {
+        push(
+          t('已完全批准并开启本会话完全权限', 'Approved and enabled Full Access for this session'),
+          'success'
+        );
+      } else if (decision === 'reject' && cleanNote) {
+        push(t('已拒绝本次调用并按新意见继续', 'Rejected call and redirected with feedback'), 'info');
+      } else {
+        const view = approvalView(status, approvalId, t);
+        push(view.label, status === 'approved' ? 'success' : 'info');
+      }
       // 决定只属于这一张审批单。任务可能已被停止，运行状态由独立的服务端事件确认。
       setSessionDetail((prev) => {
         if (!prev || prev.id !== sid) return prev;
-        return {
+        const next: AgentSessionDetail = {
           ...prev,
+          ...(grantedFullAccess ? { permission_mode: 'full_access' as const } : {}),
           pending_approval:
             prev.pending_approval?.status === 'pending' &&
             (prev.pending_approval.approval_id || prev.pending_approval.id) === approvalId
@@ -9971,22 +11083,216 @@ export const AgentChatPage = React.memo(function AgentChatPage({
               : prev.pending_approval,
           messages: (prev.messages || []).map((m) =>
             m.role === 'approval' && m.status === 'pending' && (m.approval_id || m.id) === approvalId
-              ? { ...m, status }
+              ? { ...m, status, ...(cleanNote ? { note: cleanNote } : {}) }
               : m
           ),
         };
+        cacheDetail(next);
+        return next;
       });
+      if (grantedFullAccess) {
+        setSessions((prev) => {
+          const next = prev.map((s) => (s.id === sid ? { ...s, permission_mode: 'full_access' as const } : s));
+          setViewCache('agent:sessions', next);
+          return next;
+        });
+        patchGlobalSession(sid, { permission_mode: 'full_access' });
+      }
       if (status === 'unknown' || sseStateRef.current !== 'connected') {
         void loadSessionDetail(sid, true);
       }
+      return true;
     } catch (e) {
       if (activeSessionIdRef.current === sid) {
         push(e instanceof Error ? e.message : t('审批操作失败', 'Approval action failed'), 'error');
         void loadSessionDetail(sid, true);
       }
+      return false;
     } finally {
       setApprovalBusyId(null);
     }
+  };
+
+  const handleTogglePermissionMode = async () => {
+    if (togglingPermissionMode) return;
+    const sid = activeSessionIdRef.current;
+    const curMode: AgentPermissionMode = sid
+      ? (sessionDetailRef.current?.id === sid
+          ? sessionDetailRef.current.permission_mode
+          : sessions.find((s) => s.id === sid)?.permission_mode) || 'standard'
+      : draftPermissionModeRef.current;
+    const nextMode: AgentPermissionMode = curMode === 'full_access' ? 'standard' : 'full_access';
+
+    if (!sid) {
+      draftPermissionTouchedRef.current = true;
+      setDraftPermissionMode(nextMode);
+      push(
+        nextMode === 'full_access'
+          ? t('新会话将启用完全权限模式', 'New session will start in Full Access mode')
+          : t('新会话将使用默认确认模式', 'New session will use Standard approval mode'),
+        'info'
+      );
+      return;
+    }
+
+    setTogglingPermissionMode(true);
+    const applyMode = (mode: AgentPermissionMode) => {
+      setSessionDetail((prev) => {
+        if (!prev || prev.id !== sid) return prev;
+        const next = { ...prev, permission_mode: mode };
+        cacheDetail(next);
+        return next;
+      });
+      setSessions((prev) => {
+        const next = prev.map((s) => (s.id === sid ? { ...s, permission_mode: mode } : s));
+        setViewCache('agent:sessions', next);
+        return next;
+      });
+      patchGlobalSession(sid, { permission_mode: mode });
+    };
+
+    applyMode(nextMode);
+    try {
+      const res = await apiFetch<{ ok?: boolean; permission_mode?: AgentPermissionMode }>(
+        `/api/agent/sessions/${encodeURIComponent(sid)}/permission-mode`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ permission_mode: nextMode }),
+        }
+      );
+      const confirmedMode: AgentPermissionMode =
+        res?.permission_mode === 'full_access'
+          ? 'full_access'
+          : res?.permission_mode === 'standard'
+            ? 'standard'
+            : nextMode;
+      applyMode(confirmedMode);
+      push(
+        confirmedMode === 'full_access'
+          ? t('已开启本会话完全权限（自动放行需审批工具）', 'Full Access enabled for this session')
+          : t('已切回默认确认模式', 'Switched back to Standard approval mode'),
+        confirmedMode === 'full_access' ? 'success' : 'info'
+      );
+    } catch (e) {
+      applyMode(curMode);
+      push(e instanceof Error ? e.message : t('切换权限模式失败', 'Failed to toggle permission mode'), 'error');
+    } finally {
+      setTogglingPermissionMode(false);
+    }
+  };
+
+  const handleApproveAllPending = async () => {
+    if (approvingAll) return;
+    const targets = sessions
+      .filter((s) => classifySession(s).state === 'waiting_approval')
+      .map((s) => s.id);
+    if (targets.length === 0) return;
+    setApprovingAll(true);
+    try {
+      const res = await apiFetch<{
+        ok?: boolean;
+        approved_ids?: string[];
+        count?: number;
+        failed?: Array<{ id?: string; error?: string }>;
+      }>('/api/agent/approvals/approve-all', {
+        method: 'POST',
+        body: JSON.stringify({ session_ids: targets }),
+      });
+      const approvedIds = Array.isArray(res?.approved_ids)
+        ? res.approved_ids.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+        : [];
+      const failedList = Array.isArray(res?.failed) ? res.failed : [];
+      const approvedSet = new Set(approvedIds);
+      const count =
+        approvedIds.length > 0
+          ? approvedIds.length
+          : typeof res?.count === 'number'
+            ? res.count
+            : 0;
+
+      if (res?.ok === false) {
+        push(t('批量批准未确认成功，请核对审批状态', 'Approve all did not confirm success'), 'error');
+      } else if (failedList.length > 0) {
+        push(
+          count > 0
+            ? isEn
+              ? `Approved ${count} pending approval(s); ${failedList.length} failed`
+              : `已批准 ${count} 项，另有 ${failedList.length} 项审批失败`
+            : isEn
+              ? `Failed to approve ${failedList.length} pending approval(s)`
+              : `批量批准失败（${failedList.length} 项未通过）`,
+          'error'
+        );
+      } else if (count < targets.length) {
+        push(
+          isEn
+            ? `Approved ${count} of ${targets.length} pending approval(s) (some may already be resolved)`
+            : `已批量批准 ${count} / ${targets.length} 项待审批（部分可能已处理）`,
+          'info'
+        );
+      } else {
+        push(
+          isEn ? `Approved ${count} pending approval(s)` : `已批量批准 ${count} 项待审批操作`,
+          'success'
+        );
+      }
+
+      const curSid = activeSessionIdRef.current;
+      const curDetail = curSid && sessionDetailRef.current?.id === curSid ? sessionDetailRef.current : null;
+      const curPendingId = resolveActivePendingApprovalId(curDetail, activeStatusRef.current);
+      if (curSid && curPendingId && approvedSet.has(curPendingId)) {
+        setSessionDetail((prev) => {
+          if (!prev || prev.id !== curSid) return prev;
+          const next: AgentSessionDetail = {
+            ...prev,
+            status: prev.status === 'waiting_approval' ? 'running' : prev.status,
+            pending_approval_tool: '',
+            pending_approval:
+              prev.pending_approval?.status === 'pending' &&
+              (prev.pending_approval.approval_id || prev.pending_approval.id) === curPendingId
+                ? null
+                : prev.pending_approval,
+            messages: (prev.messages || []).map((m) =>
+              m.role === 'approval' && m.status === 'pending' && (m.approval_id || m.id) === curPendingId
+                ? { ...m, status: 'approved' }
+                : m
+            ),
+          };
+          cacheDetail(next);
+          return next;
+        });
+        setSessions((prev) => {
+          const next = prev.map((s) =>
+            s.id === curSid && s.status === 'waiting_approval'
+              ? { ...s, status: 'running', pending_approval_tool: '' }
+              : s
+          );
+          setViewCache('agent:sessions', next);
+          return next;
+        });
+        patchGlobalSession(curSid, { status: 'running', pending_approval_tool: '' });
+      }
+      if (curSid && targets.includes(curSid)) {
+        void loadSessionDetail(curSid, true);
+      }
+      void loadSessions(false);
+    } catch (e) {
+      push(e instanceof Error ? e.message : t('批量批准失败', 'Failed to approve all'), 'error');
+    } finally {
+      setApprovingAll(false);
+    }
+  };
+
+  const handleJumpNextPendingApproval = () => {
+    const list = sessions.filter((s) => classifySession(s).state === 'waiting_approval');
+    if (list.length === 0) return;
+    const curSid = activeSessionIdRef.current;
+    let nextIdx = approvalCycleIdxRef.current % list.length;
+    if (list.length > 1 && list[nextIdx].id === curSid) {
+      nextIdx = (nextIdx + 1) % list.length;
+    }
+    approvalCycleIdxRef.current = (nextIdx + 1) % list.length;
+    selectSession(list[nextIdx].id);
   };
 
   // Profile dropdown options
@@ -10136,8 +11442,8 @@ export const AgentChatPage = React.memo(function AgentChatPage({
   const handleApprovalDecisionRef = useRef(handleApprovalDecision);
   handleApprovalDecisionRef.current = handleApprovalDecision;
 
-  const handleApprovalDecisionStable = useCallback((id: string, ok: boolean) => {
-    void handleApprovalDecisionRef.current(id, ok);
+  const handleApprovalDecisionStable = useCallback((id: string, decision: ApprovalDecisionAction) => {
+    void handleApprovalDecisionRef.current(id, decision);
   }, []);
 
   const handleRestoreCheckpoint = useCallback(
@@ -10317,9 +11623,20 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     [activeDetail?.messages]
   );
 
+  const filteredMessages = useMemo(
+    () => filterChatMessages(visibleMessages, chatViewFilter),
+    [visibleMessages, chatViewFilter]
+  );
+
+  const errorMessageCount = useMemo(
+    () => filterChatMessages(visibleMessages, 'errors').length,
+    [visibleMessages]
+  );
+
   // 相邻工具调用自动合并成组，并将纯思考 / 伴随工具调用的思考收归工具包，避免连续工具被撕裂或思考块裸露溢出
   const renderBlocks = useMemo(() => {
     const blocks: RenderBlockItem[] = [];
+    let userTurnSeq = 0;
 
     const inspectAssistant = (m: AgentMessage) => {
       const parsed = extractInlineThinking(m.content || '', m.thinking || '', false);
@@ -10335,8 +11652,8 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     };
 
     const hasUpcomingTool = (fromIdx: number): boolean => {
-      for (let j = fromIdx; j < visibleMessages.length; j += 1) {
-        const nextMsg = visibleMessages[j];
+      for (let j = fromIdx; j < filteredMessages.length; j += 1) {
+        const nextMsg = filteredMessages[j];
         if (nextMsg.role === 'tool') return true;
         if (nextMsg.role === 'assistant') {
           const info = inspectAssistant(nextMsg);
@@ -10350,8 +11667,8 @@ export const AgentChatPage = React.memo(function AgentChatPage({
 
     let pendingPreThinking: string[] = [];
 
-    for (let idx = 0; idx < visibleMessages.length; idx += 1) {
-      const msg = visibleMessages[idx];
+    for (let idx = 0; idx < filteredMessages.length; idx += 1) {
+      const msg = filteredMessages[idx];
       if (msg.role === 'tool') {
         const mergedThinking =
           pendingPreThinking.length > 0
@@ -10448,10 +11765,22 @@ export const AgentChatPage = React.memo(function AgentChatPage({
         msg,
         idx,
         key: msg.id || `${msg.role}-${idx}`,
+        ...(msg.role === 'user' ? { userTurnIndex: userTurnSeq++ } : {}),
       });
     }
     return blocks;
-  }, [visibleMessages]);
+  }, [filteredMessages]);
+
+  const userTurnBlockIndices = useMemo(() => {
+    const indices: number[] = [];
+    for (let i = 0; i < renderBlocks.length; i += 1) {
+      const b = renderBlocks[i];
+      if (b.kind === 'message' && b.msg.role === 'user' && typeof b.userTurnIndex === 'number') {
+        indices.push(i);
+      }
+    }
+    return indices;
+  }, [renderBlocks]);
 
   const hiddenBlocksCount = Math.max(0, renderBlocks.length - visibleBlockLimit);
   const displayedBlocks = useMemo(
@@ -10495,21 +11824,126 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     }
   }, [displayedBlocks.length]);
 
-  const pendingApprovalId = activeRow === activeDetail ? currentApprovalId(activeDetail) : '';
+  const pendingApprovalId = useMemo(
+    () =>
+      resolveActivePendingApprovalId(
+        activeDetail?.id === activeSessionId ? activeDetail : null,
+        activeStatus
+      ),
+    [activeDetail, activeSessionId, activeStatus]
+  );
+
+  // 若概览 SSE 先把状态推到 waiting_approval 且序号领先 activeDetail，及时刷新详情补齐待审批卡
+  useEffect(() => {
+    if (
+      activeStatus !== 'waiting_approval' ||
+      !activeSessionId ||
+      !activeDetail ||
+      activeDetail.id !== activeSessionId ||
+      pendingApprovalId
+    ) {
+      return;
+    }
+    const overviewSeq = activeSummary?.last_seq ?? -1;
+    const detailSeq = activeDetail.last_seq ?? -1;
+    if (overviewSeq > detailSeq) {
+      flushOnDetailRef.current?.();
+      void loadSessionDetail(activeSessionId, true);
+    }
+  }, [activeStatus, activeSessionId, activeDetail, activeSummary?.last_seq, pendingApprovalId, loadSessionDetail]);
+
   // Pending approval fallback if backend only sets session.pending_approval instead of pushing a message
   const orphanPendingApproval: AgentApproval | null = useMemo(() => {
     const pa = activeDetail?.pending_approval;
     if (!pa || pa.status !== 'pending') return null;
     const pid = pa.approval_id || pa.id;
-    const alreadyInMessages = (activeDetail?.messages || []).some(
-      (m) => m.role === 'approval' && (m.approval_id === pid || m.id === pid || m.id === `approval-${pid}`)
+    const alreadyInMessages = displayedBlocks.some(
+      (b) =>
+        b.kind === 'message' &&
+        b.msg.role === 'approval' &&
+        (b.msg.approval_id === pid || b.msg.id === pid || b.msg.id === `approval-${pid}`)
     );
     return alreadyInMessages ? null : pa;
-  }, [activeDetail]);
+  }, [activeDetail?.pending_approval, displayedBlocks]);
 
   const planSteps = activeDetail?.plan_steps || [];
   const sideQuestions = activeDetail?.side_questions || [];
+  const btwQueue = activeDetail?.side_question_queue || activeSummary?.side_question_queue || [];
   const queuedMessages = activeDetail?.queued_messages || [];
+  const activePermissionMode: AgentPermissionMode = activeSessionId
+    ? activeDetail?.permission_mode ?? activeSummary?.permission_mode ?? 'standard'
+    : draftPermissionMode;
+  const isAwaitingApproval = activeStatus === 'waiting_approval' && Boolean(pendingApprovalId);
+  const isWaitingApprovalStatus = activeStatus === 'waiting_approval' || isAwaitingApproval;
+  isAwaitingApprovalRef.current = isAwaitingApproval;
+  const visibleSlashItems = useMemo(
+    () =>
+      isAwaitingApproval
+        ? slashMatchState.items.filter((c) => APPROVAL_ALLOWED_SLASH_COMMANDS.has(c.name))
+        : slashMatchState.items,
+    [isAwaitingApproval, slashMatchState.items]
+  );
+  const visibleSlashOpen = slashMatchState.open && visibleSlashItems.length > 0;
+  useOverlayEscape(visibleSlashOpen, () => setSlashDismissed(true));
+  useLayoutEffect(() => {
+    if (!visibleSlashOpen) return;
+    const updateSlashPos = () => {
+      const el = composerAnchorRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const width = Math.min(640, Math.max(280, rect.width));
+      const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
+      const bottom = Math.max(8, window.innerHeight - rect.top + 8);
+      setSlashPos({ left, bottom, width });
+    };
+    updateSlashPos();
+    window.addEventListener('resize', updateSlashPos);
+    return () => window.removeEventListener('resize', updateSlashPos);
+  }, [visibleSlashOpen, visibleSlashItems.length]);
+  useEffect(() => {
+    setSlashActiveIdx(0);
+  }, [slashMatchState.query, visibleSlashOpen, visibleSlashItems.length]);
+  const activeToolTail = activeSessionId ? toolTailBySession[activeSessionId] || null : null;
+
+  const handleComposerSubmit = async (modeOverride?: 'queue' | 'steer') => {
+    if (isAwaitingApproval && pendingApprovalId) {
+      const key = activeSessionIdRef.current || NEW_SESSION_DRAFT_KEY;
+      const raw = composerBySessionRef.current[key] || '';
+      const trimmed = raw.trim();
+      const stagedCount = activeSessionId ? (pendingUploadsBySession[activeSessionId] || []).length : 0;
+      if (!trimmed) {
+        if (stagedCount > 0) {
+          push(
+            t(
+              '当前等待审批，不能仅发送附件；请输入文字拒绝意见或先处理审批卡',
+              'Cannot send attachments alone while awaiting approval; type a text redirect note or resolve the approval card first'
+            ),
+            'info'
+          );
+        }
+        return;
+      }
+      if (/^\/(?:stop|btw|new|export)\b/i.test(trimmed)) {
+        await handleSendComposer(undefined, modeOverride);
+        return;
+      }
+      setComposerText('', key);
+      const ok = await handleApprovalDecision(pendingApprovalId, 'reject', trimmed);
+      if (!ok) {
+        setComposerText((cur) => cur || raw, key);
+      } else if (stagedCount > 0) {
+        push(
+          t(
+            '已暂存的附件保留在输入框中，审批结束后可继续发送',
+            'Staged attachments were kept in the composer for your next message'
+          ),
+          'info'
+        );
+      }
+      return;
+    }
+    await handleSendComposer(undefined, modeOverride);
+  };
   const pendingUploads = activeSessionId ? pendingUploadsBySession[activeSessionId] || [] : [];
   const savedDrafts = failedDraftsBySession[draftSessionKey] || [];
   const canSwapDraft = Boolean(composerText || pendingUploads.length);
@@ -10582,6 +12016,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     lastSessionCreateTsRef.current = Date.now();
     suppressAutoSelectRef.current = false;
     activeSessionIdRef.current = newSid;
+    setShowSessionList(false);
     setActiveSessionId(newSid);
     if (!res.started && res.initial_prompt) {
       setComposerText(res.initial_prompt, newSid);
@@ -10626,6 +12061,11 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     }
     return count;
   }, [sessions, classifySession]);
+
+  const waitingApprovalSessions = useMemo(
+    () => sessions.filter((s) => classifySession(s).state === 'waiting_approval'),
+    [sessions, classifySession]
+  );
 
   const filteredSessions = useMemo(() => {
     const q = sessionSearch.trim().toLowerCase();
@@ -10712,13 +12152,18 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       if (!messageId) return;
       setOutlineOpen(false);
       stickBottomRef.current = false;
-      const targetIdx = renderBlocks.findIndex(
-        (b) => b.kind === 'message' && b.msg.id === messageId
-      );
-      if (targetIdx >= 0) {
-        const neededVisible = renderBlocks.length - targetIdx + 6;
-        if (neededVisible > visibleBlockLimit) {
-          setVisibleBlockLimit(neededVisible);
+      if (chatViewFilter !== 'all') {
+        setChatViewFilter('all');
+        setVisibleBlockLimit((prev) => Math.max(prev, visibleMessages.length + 100));
+      } else {
+        const targetIdx = renderBlocks.findIndex(
+          (b) => b.kind === 'message' && b.msg.id === messageId
+        );
+        if (targetIdx >= 0) {
+          const neededVisible = renderBlocks.length - targetIdx + 6;
+          if (neededVisible > visibleBlockLimit) {
+            setVisibleBlockLimit(neededVisible);
+          }
         }
       }
       window.requestAnimationFrame(() => {
@@ -10731,8 +12176,215 @@ export const AgentChatPage = React.memo(function AgentChatPage({
         });
       });
     },
-    [renderBlocks, visibleBlockLimit]
+    [chatViewFilter, renderBlocks, visibleBlockLimit, visibleMessages.length]
   );
+
+  useEffect(() => {
+    const raf = window.requestAnimationFrame(() => {
+      const el = scrollContainerRef.current;
+      if (!el) return;
+      const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+      const scrolledUp = dist > 120;
+      stickBottomRef.current = !scrolledUp;
+      setUserScrolledUp(scrolledUp);
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [chatViewFilter]);
+
+  const jumpUserTurn = useCallback(
+    (direction: 'prev' | 'next') => {
+      const container = scrollContainerRef.current;
+      const totalTurns = userTurnBlockIndices.length;
+      if (!container || totalTurns < 2) return;
+
+      const containerRect = container.getBoundingClientRect();
+      const renderedNodes = Array.from(
+        container.querySelectorAll<HTMLElement>('[data-user-turn-index]')
+      )
+        .map((el) => ({
+          el,
+          turnIdx: Number(el.dataset.userTurnIndex),
+          relTop: el.getBoundingClientRect().top - containerRect.top,
+        }))
+        .filter((item) => Number.isFinite(item.turnIdx))
+        .sort((a, b) => a.turnIdx - b.turnIdx);
+
+      let targetTurnIdx: number | null = null;
+      if (direction === 'prev') {
+        const above = renderedNodes.filter((n) => n.relTop < -12);
+        if (above.length > 0) {
+          targetTurnIdx = above[above.length - 1].turnIdx;
+        } else if (renderedNodes.length === 0) {
+          targetTurnIdx = totalTurns - 1;
+        } else if (renderedNodes[0].turnIdx > 0) {
+          targetTurnIdx = renderedNodes[0].turnIdx - 1;
+        } else {
+          targetTurnIdx = 0;
+        }
+      } else {
+        const below = renderedNodes.filter((n) => n.relTop > 28);
+        if (below.length > 0) {
+          targetTurnIdx = below[0].turnIdx;
+        } else {
+          targetTurnIdx = totalTurns - 1;
+        }
+      }
+
+      if (targetTurnIdx === null || targetTurnIdx < 0 || targetTurnIdx >= totalTurns) return;
+      stickBottomRef.current = false;
+      instantScrollPendingRef.current = false;
+
+      const targetBlockIdx = userTurnBlockIndices[targetTurnIdx];
+      const neededVisible = renderBlocks.length - targetBlockIdx + 6;
+      if (neededVisible > visibleBlockLimit) {
+        setVisibleBlockLimit(neededVisible);
+      }
+
+      const scrollToTurnNode = () => {
+        const el = scrollContainerRef.current;
+        if (!el) return;
+        const node = el.querySelector<HTMLElement>(`[data-user-turn-index="${targetTurnIdx}"]`);
+        if (!node) return;
+        const cRect = el.getBoundingClientRect();
+        const nRect = node.getBoundingClientRect();
+        const nextTop = Math.max(0, el.scrollTop + (nRect.top - cRect.top) - 16);
+        el.scrollTo({ top: nextTop, behavior: 'smooth' });
+      };
+
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(scrollToTurnNode);
+      });
+    },
+    [renderBlocks.length, userTurnBlockIndices, visibleBlockLimit]
+  );
+
+  const resumeBanner = useMemo(
+    () => detectInterruptedResumeBanner(activeDetail),
+    [activeDetail]
+  );
+  const resumeBannerKey =
+    resumeBanner && activeDetail
+      ? `${activeDetail.id}:${resumeBanner.kind}:${activeDetail.messages?.length ?? 0}:${activeDetail.stop_code || ''}`
+      : '';
+  const showResumeBanner = Boolean(
+    resumeBanner && resumeBannerKey && !dismissedResumeKeys[resumeBannerKey] && !isWaitingApprovalStatus
+  );
+
+  const localPathHint = useMemo(() => {
+    const whole = detectLocalFilePathPaste(composerText);
+    if (whole) return whole;
+    if (pastedLocalPath && composerText.includes(pastedLocalPath.path)) {
+      return pastedLocalPath;
+    }
+    return null;
+  }, [composerText, pastedLocalPath]);
+  const showLocalPathHint = Boolean(
+    localPathHint && dismissedPathHint !== localPathHint.path && !isWaitingApprovalStatus
+  );
+
+  const stripLocalPathFromText = (text: string, path: string): string => {
+    const trimmed = text.trim();
+    const unquoted =
+      (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'"))
+        ? trimmed.slice(1, -1).trim()
+        : trimmed;
+    if (unquoted === path) return '';
+    let next = text;
+    for (const variant of [`"${path}"`, `'${path}'`, path]) {
+      const idx = next.indexOf(variant);
+      if (idx >= 0) {
+        const before = next.slice(0, idx);
+        const after = next.slice(idx + variant.length);
+        next = before.endsWith(' ') && after.startsWith(' ') ? `${before}${after.slice(1)}` : `${before}${after}`;
+        break;
+      }
+    }
+    return next.trim();
+  };
+
+  const handleQuickCommand = (preset: QuickCommandPreset) => {
+    if (isWaitingApprovalStatus || activeStatusRef.current === 'waiting_approval' || isAwaitingApprovalRef.current) {
+      return;
+    }
+    if (preset.action === 'compact') {
+      void handleCompactSession();
+      return;
+    }
+    if (sendingRef.current || sending || uploadingHere) return;
+    const shouldInsertOnly =
+      Boolean(composerText.trim()) || isBusy || isBusyRef.current || pendingUploads.length > 0;
+    if (!shouldInsertOnly) {
+      void handleSendComposer(preset.text);
+    } else {
+      setComposerText((cur) => (cur.trim() ? `${cur.trimEnd()}\n${preset.text}` : preset.text));
+      window.setTimeout(() => composerRef.current?.focus(), 10);
+    }
+  };
+
+  const handleResumeAction = async (act: InterruptedResumeAction) => {
+    if (
+      sendingRef.current ||
+      sending ||
+      uploadingHere ||
+      compacting ||
+      isWaitingApprovalStatus ||
+      activeStatusRef.current === 'waiting_approval' ||
+      isAwaitingApprovalRef.current
+    ) {
+      return;
+    }
+    sendingRef.current = true;
+    try {
+      const sid = activeSessionIdRef.current;
+      if (resumeBannerKey) {
+        setDismissedResumeKeys((prev) => ({ ...prev, [resumeBannerKey]: true }));
+      }
+      if (act.compact) {
+        const ok = await handleCompactSession();
+        if (
+          ok &&
+          act.prompt &&
+          activeSessionIdRef.current === sid &&
+          activeStatusRef.current !== 'waiting_approval' &&
+          !isAwaitingApprovalRef.current
+        ) {
+          await handleSendComposer(act.prompt, undefined, { alreadyLocked: true });
+        }
+        return;
+      }
+      if (act.prompt) {
+        await handleSendComposer(act.prompt, undefined, { alreadyLocked: true });
+      }
+    } finally {
+      sendingRef.current = false;
+    }
+  };
+
+  const handleConvertLocalPathToAttachment = () => {
+    if (!localPathHint || uploadingAttachment || sending) return;
+    const stripped = stripLocalPathFromText(composerText, localPathHint.path);
+    setComposerText(stripped);
+    setPastedLocalPath(null);
+    setDismissedPathHint(localPathHint.path);
+    fileInputRef.current?.click();
+  };
+
+  const handleApplyLocalPathHint = () => {
+    if (!localPathHint) return;
+    const stripped = stripLocalPathFromText(composerText, localPathHint.path);
+    const formatted = stripped
+      ? isEn
+        ? `${stripped}\nPlease read and analyze the local file: \`${localPathHint.path}\``
+        : `${stripped}\n请读取并分析本机文件：\`${localPathHint.path}\``
+      : isEn
+        ? `Please read and analyze the local file: \`${localPathHint.path}\``
+        : `请读取并分析本机文件：\`${localPathHint.path}\``;
+    setComposerText(formatted);
+    setPastedLocalPath(null);
+    setDismissedPathHint(localPathHint.path);
+    window.setTimeout(() => composerRef.current?.focus(), 10);
+  };
 
   const runningToolInfo = useMemo(() => {
     const msgs = activeDetail?.messages || [];
@@ -10855,12 +12507,14 @@ export const AgentChatPage = React.memo(function AgentChatPage({
         tag
       );
     } else if (st === 'waiting_approval') {
-      notifyAgentEvent(
-        tr('RegisterHub 等待人工审批', 'RegisterHub Approval Needed'),
-        tr(`${title} 触发安全护栏，需要你批准或拒绝。`, `${title} triggered a safety guardrail and awaits your approval.`),
-        'attention',
-        tag
-      );
+      if (shouldNotifyApprovalNow(sid)) {
+        notifyAgentEvent(
+          tr('RegisterHub 等待人工审批', 'RegisterHub Approval Needed'),
+          tr(`${title} 触发安全护栏，需要你批准或拒绝。`, `${title} triggered a safety guardrail and awaits your approval.`),
+          'attention',
+          tag
+        );
+      }
     } else if (st === 'error' || st === 'failed') {
       notifyAgentEvent(
         tr('RegisterHub 任务异常暂停', 'RegisterHub Task Paused on Error'),
@@ -10893,14 +12547,14 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     <div className="flex h-full min-h-0 flex-1 gap-2.5 overflow-hidden">
       {/* 左侧边栏 (248px): 新建对话 + 搜索 + 全高历史会话列表 */}
       <Card className={cn(
-        'h-full min-h-0 w-full shrink-0 flex-col overflow-hidden lg:flex lg:w-[248px]',
+        'h-full min-h-0 w-full max-w-full shrink-0 flex-col overflow-hidden lg:flex lg:w-[248px]',
         showSessionList ? 'flex' : 'hidden'
       )}>
         <div className="shrink-0 space-y-1.5 border-b border-zinc-200/80 p-2 dark:border-zinc-800/80">
           <div className="flex items-center gap-1.5">
             <button
               type="button"
-              className="inline-flex h-8 w-8 items-center justify-center lg:hidden"
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] lg:hidden cursor-pointer"
               aria-label={t('返回对话', 'Back to chat')}
               onClick={() => setShowSessionList(false)}
             >
@@ -11015,31 +12669,66 @@ export const AgentChatPage = React.memo(function AgentChatPage({
               ))}
             </div>
           )}
-          {isMother && runningCount >= 2 && (
-            <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-mantle)] px-2 py-1">
-              <span className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
-                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-500 animate-pulse" />
-                <span className="truncate tabular-nums">
-                  {isEn ? `${runningCount} running` : `${runningCount} 个运行中`}
-                </span>
-              </span>
-              <button
-                type="button"
-                disabled={stoppingAll || stoppingIds.size > 0}
-                onClick={() => void handleStopAllSessions()}
-                title={t('停止全部运行中会话', 'Stop all running sessions')}
-                aria-label={t('停止全部运行中会话', 'Stop all running sessions')}
-                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-rose-500/35 bg-rose-500/10 px-2 text-[11px] font-medium text-rose-600 transition-colors hover:bg-rose-500/20 focus:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/70 disabled:pointer-events-none disabled:opacity-50 dark:text-rose-400 cursor-pointer whitespace-nowrap"
-              >
-                {stoppingAll && <Loader2 className="h-3 w-3 animate-spin" />}
-                <span>{stoppingAll ? t('停止中…', 'Stopping...') : t('全部停止', 'Stop all')}</span>
-              </button>
+          {(waitingApprovalSessions.length > 0 || (isMother && runningCount >= 2)) && (
+            <div className="space-y-1">
+              {waitingApprovalSessions.length > 0 && (
+                <div className="flex items-center justify-between gap-1.5 rounded-lg border border-amber-300/80 bg-amber-50/85 px-2 py-1 dark:border-amber-800/70 dark:bg-amber-950/35">
+                  <button
+                    type="button"
+                    onClick={handleJumpNextPendingApproval}
+                    title={t('点击依次跳转到等待审批的会话', 'Click to cycle through sessions awaiting approval')}
+                    className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[11px] font-semibold text-amber-800 transition-opacity hover:opacity-80 dark:text-amber-200 cursor-pointer"
+                  >
+                    <span className="relative flex h-2 w-2 shrink-0">
+                      <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-400 opacity-75" />
+                      <span className="relative inline-flex h-2 w-2 rounded-full bg-amber-500" />
+                    </span>
+                    <span className="truncate tabular-nums">
+                      {isEn
+                        ? `${waitingApprovalSessions.length} pending`
+                        : `${waitingApprovalSessions.length} 个待审批`}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={approvingAll}
+                    onClick={() => void handleApproveAllPending()}
+                    title={t('批量批准全部待审批工具调用', 'Approve all pending tool approvals')}
+                    aria-label={t('全部批准待审批操作', 'Approve all pending approvals')}
+                    className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-amber-500/45 bg-amber-500/18 px-2 text-[11px] font-medium text-amber-800 transition-colors hover:bg-amber-500/28 focus:outline-none disabled:pointer-events-none disabled:opacity-50 dark:text-amber-200 cursor-pointer whitespace-nowrap"
+                  >
+                    {approvingAll && <Loader2 className="h-3 w-3 animate-spin" />}
+                    <span>{approvingAll ? t('批准中…', 'Approving...') : t('全部批准', 'Approve all')}</span>
+                  </button>
+                </div>
+              )}
+              {isMother && runningCount >= 2 && (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-mantle)] px-2 py-1">
+                  <span className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                    <Loader2 className="h-3 w-3 shrink-0 animate-spin text-sky-500" />
+                    <span className="truncate tabular-nums">
+                      {isEn ? `${runningCount} running` : `${runningCount} 个运行中`}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    disabled={stoppingAll || stoppingIds.size > 0}
+                    onClick={() => void handleStopAllSessions()}
+                    title={t('停止全部运行中会话', 'Stop all running sessions')}
+                    aria-label={t('停止全部运行中会话', 'Stop all running sessions')}
+                    className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-rose-500/35 bg-rose-500/10 px-2 text-[11px] font-medium text-rose-600 transition-colors hover:bg-rose-500/20 focus:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/70 disabled:pointer-events-none disabled:opacity-50 dark:text-rose-400 cursor-pointer whitespace-nowrap"
+                  >
+                    {stoppingAll && <Loader2 className="h-3 w-3 animate-spin" />}
+                    <span>{stoppingAll ? t('停止中…', 'Stopping...') : t('全部停止', 'Stop all')}</span>
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>
 
           {/* 历史会话滚动区 */}
-          <div className="stream-scroller min-h-0 flex-1 overflow-y-auto p-1.5">
+          <div className="stream-scroller min-h-0 flex-1 overflow-y-auto p-1.5 pb-safe">
             {(() => {
               const showNewDraftItem =
                 !sessionsLoading &&
@@ -11205,8 +12894,29 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                               : 'text-[var(--text-secondary)] hover:bg-[var(--bg-muted)]/55 hover:text-[var(--text-primary)]'
                           )}
                         >
-                          <span title={sMeta.label} aria-label={sMeta.label} role="img"
-                            className={cn('mt-1.5 h-2 w-2 shrink-0 rounded-full', sMeta.dotClass)} />
+                          {sMeta.indicator === 'spinner' ? (
+                            <Loader2
+                              aria-label={sMeta.label}
+                              className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-sky-500"
+                            />
+                          ) : sMeta.indicator === 'approval' ? (
+                            <span
+                              title={sMeta.label}
+                              aria-label={sMeta.label}
+                              role="img"
+                              className="relative mt-1.5 flex h-2.5 w-2.5 shrink-0"
+                            >
+                              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-400 opacity-75" />
+                              <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-amber-500" />
+                            </span>
+                          ) : (
+                            <span
+                              title={sMeta.label}
+                              aria-label={sMeta.label}
+                              role="img"
+                              className={cn('mt-1.5 h-2 w-2 shrink-0 rounded-full', sMeta.dotClass)}
+                            />
+                          )}
                           <div className="min-w-0 flex-1">
                             {isRenaming ? (
                               <div className="-my-1 flex h-6 items-center gap-1" onClick={(e) => e.stopPropagation()}>
@@ -11273,14 +12983,72 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                                 <span className="truncate">
                                   {sMeta.title || t('未命名会话', 'Untitled session')}
                                 </span>
+                                {sMeta.state === 'waiting_approval' && (
+                                  <span className="shrink-0 whitespace-nowrap rounded bg-amber-500/18 px-1.5 py-0.5 font-sans text-[9.5px] leading-none font-semibold text-amber-700 dark:text-amber-300">
+                                    {t('待审批', 'Approval')}
+                                  </span>
+                                )}
                               </div>
                             )}
+                            {(() => {
+                              const liveAct = String(
+                                matchedDetail?.live_activity ||
+                                  matchedDetail?.active_tool ||
+                                  s.live_activity ||
+                                  s.active_tool ||
+                                  ''
+                              ).trim();
+                              const liveStartedAt =
+                                matchedDetail?.live_tool_started_at && matchedDetail.live_tool_started_at > 0
+                                  ? matchedDetail.live_tool_started_at
+                                  : s.live_tool_started_at;
+                              const liveFallbackSec =
+                                matchedDetail?.active_tool_elapsed_s ?? s.active_tool_elapsed_s;
+                              const pendingTool = String(
+                                matchedDetail?.pending_approval_tool ||
+                                  matchedDetail?.pending_approval?.tool_name ||
+                                  matchedDetail?.pending_approval?.tool ||
+                                  s.pending_approval_tool ||
+                                  ''
+                              ).trim();
+                              const isRunningLive = sMeta.state === 'running' && Boolean(liveAct);
+                              const subtitleText =
+                                sMeta.state === 'waiting_approval'
+                                  ? pendingTool
+                                    ? isEn
+                                      ? `Approve: ${pendingTool}`
+                                      : `待审批：${pendingTool}`
+                                    : t('等待人工审批', 'Awaiting approval')
+                                  : isRunningLive
+                                    ? liveAct
+                                    : sMeta.attention && !sMeta.isActive
+                                      ? sMeta.label
+                                      : isEn
+                                        ? `${stepCnt} ${stepCnt === 1 ? 'step' : 'steps'}`
+                                        : `${stepCnt} 步`;
+                              return (
                             <div className="mt-1 flex items-center justify-between gap-1.5 font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
                               <div className="flex min-w-0 items-center gap-1.5">
-                                <span className="min-w-0 truncate" title={sMeta.label}>
-                                  {sMeta.attention && !sMeta.isActive
-                                    ? sMeta.label
-                                    : isEn ? `${stepCnt} ${stepCnt === 1 ? 'step' : 'steps'}` : `${stepCnt} 步`}
+                                <span
+                                  className={cn(
+                                    'min-w-0 truncate',
+                                    sMeta.state === 'waiting_approval' && 'font-medium text-amber-700 dark:text-amber-300',
+                                    isRunningLive && 'text-sky-600 dark:text-sky-400'
+                                  )}
+                                  title={subtitleText}
+                                >
+                                  {isRunningLive ? (
+                                    <>
+                                      {liveAct}
+                                      <LiveElapsedLabel
+                                        startedAt={liveStartedAt}
+                                        fallbackSec={liveFallbackSec}
+                                        prefix=" · "
+                                      />
+                                    </>
+                                  ) : (
+                                    subtitleText
+                                  )}
                                 </span>
                                 {hasSessionDraft && (
                                   <span
@@ -11315,6 +13083,8 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                                 </span>
                               )}
                             </div>
+                              );
+                            })()}
                           </div>
                           {!isRenaming && (
                             <div className="pointer-events-none absolute top-1.5 right-1.5 flex items-center gap-0.5 rounded-md bg-[var(--bg-surface)]/92 p-0.5 opacity-0 shadow-xs backdrop-blur-xs transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100">
@@ -11397,12 +13167,12 @@ export const AgentChatPage = React.memo(function AgentChatPage({
             if (files.length > 0) void handleUploadAttachment(files);
           }}
           className={cn(
-            'h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden transition-shadow lg:flex',
+            'h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-none border-0 shadow-none transition-shadow sm:rounded-xl sm:border sm:shadow-xs lg:flex',
             showSessionList ? 'hidden' : 'flex',
             composerDragOver && 'ring-2 ring-[var(--accent-border)]'
           )}
         >
-          {/* 44px 极简会话顶栏（左区保标题完整可读，右区保留完整遥测与一键操作；2xl 停靠 /btw 时自动腾挪避免挤压碰撞） */}
+          {/* 40px 移动 / 44px 桌面极简会话顶栏（左区保标题完整可读，右区保留完整遥测与一键操作；2xl 停靠 /btw 时自动腾挪避免挤压碰撞） */}
           {(() => {
             const hideDenseHeaderMeta = btwOpen && is2xl;
             const desktopNotifyDenied =
@@ -11411,10 +13181,10 @@ export const AgentChatPage = React.memo(function AgentChatPage({
               'Notification' in window &&
               Notification.permission !== 'granted';
             return (
-          <div className="flex h-11 shrink-0 items-center justify-between gap-2.5 border-b border-[var(--border-hairline)] px-2 sm:px-4">
+          <div className="flex min-h-10 min-w-0 shrink-0 items-center justify-between gap-1.5 border-b border-[var(--border-hairline)] px-2 sm:min-h-11 sm:gap-2.5 sm:px-4">
             <button
               type="button"
-              className="inline-flex h-8 w-8 shrink-0 items-center justify-center lg:hidden"
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] lg:hidden cursor-pointer"
               aria-label={t('打开会话列表', 'Open chats')}
               title={t('会话列表', 'Chats')}
               onClick={() => setShowSessionList(true)}
@@ -11436,7 +13206,16 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                     : t('自主注册 Agent 工作台', 'Autonomous Registration Agent'))}
               </span>
               <Badge tone={statusInfo.tone} className="shrink-0">
-                <span className={cn('h-1.5 w-1.5 rounded-full', statusInfo.dotClass)} />
+                {statusInfo.indicator === 'spinner' ? (
+                  <Loader2 className="h-3 w-3 shrink-0 animate-spin text-sky-500" />
+                ) : statusInfo.indicator === 'approval' ? (
+                  <span className="relative flex h-2 w-2 shrink-0">
+                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-400 opacity-75" />
+                    <span className="relative inline-flex h-2 w-2 rounded-full bg-amber-500" />
+                  </span>
+                ) : (
+                  <span className={cn('h-1.5 w-1.5 rounded-full', statusInfo.dotClass)} />
+                )}
                 <span title={statusInfo.state === 'blocked' ? activeDetail?.goal_state?.blocked_reason : undefined}>
                   {statusInfo.label}
                 </span>
@@ -11449,14 +13228,14 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                     `External terminal is still running: ${activeDetail.external_project || 'registration project'}. The Agent session was not faked back to running.`
                   )}
                 >
-                  <Badge tone="amber" className="shrink-0">
+                  <Badge tone="amber" className="hidden shrink-0 sm:inline-flex">
                     <Terminal className="h-3 w-3 shrink-0" />
                     <span>{t('外部运行', 'External run')}</span>
                   </Badge>
                 </InstantTooltip>
               )}
               {statusInfo.isActive && activeDetail?.goal_state?.active && (
-                <Badge tone="violet" className="shrink-0">
+                <Badge tone="violet" className="hidden shrink-0 sm:inline-flex">
                   <Target className="h-3 w-3 shrink-0 animate-pulse" />
                   <span
                     title={activeDetail.goal_state.objective}
@@ -11512,7 +13291,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
               )}
             </div>
 
-            <div className="flex shrink-0 items-center gap-1">
+            <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
               {activeSessionId && hasSessionTelemetry && !hideDenseHeaderMeta && (
                 <div
                   title={
@@ -11585,17 +13364,46 @@ export const AgentChatPage = React.memo(function AgentChatPage({
 
               {activeSessionId && (
                 <>
+                  {!isWelcomeEmpty && visibleMessages.length > 0 && (
+                    <Button
+                      variant={chatViewFilter !== 'all' || mobileFilterOpen ? 'secondary' : 'ghost'}
+                      size="sm"
+                      className={cn(
+                        'relative h-7 w-7 px-0! text-xs sm:hidden',
+                        (chatViewFilter !== 'all' || mobileFilterOpen) &&
+                          'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                      )}
+                      aria-label={t('筛选消息视图', 'Filter message view')}
+                      aria-expanded={mobileFilterOpen || chatViewFilter !== 'all'}
+                      onClick={() => {
+                        if (chatViewFilter !== 'all' && !mobileFilterOpen) {
+                          setChatViewFilter('all');
+                        } else {
+                          setMobileFilterOpen((v) => !v);
+                        }
+                      }}
+                    >
+                      <Filter className="h-3.5 w-3.5" />
+                      {errorMessageCount > 0 && (
+                        <span
+                          aria-hidden="true"
+                          className="pointer-events-none absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-rose-500"
+                        />
+                      )}
+                    </Button>
+                  )}
                   <InstantTooltip
                     side="bottom"
                     label={t(
                       '分享脱敏任务接力单 (.handoff.md)，他人拿到可直接继续跑',
                       'Share a redacted handoff (.handoff.md) so others can resume'
                     )}
+                    className="hidden sm:inline-flex"
                   >
                     <Button
                       variant="secondary"
                       size="sm"
-                      className="h-7 px-2 text-xs"
+                      className="hidden h-7 px-2 text-xs sm:inline-flex"
                       aria-label={t('分享任务接力单', 'Share task handoff')}
                       onClick={() => setShareModalOpen(true)}
                     >
@@ -11680,9 +13488,9 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                     </Button>
                   </InstantTooltip>
 
-                  {/* 节点目录快速跳转 */}
+                  {/* 节点目录快速跳转（超窄屏 <380px 自动收让空间给会话标题） */}
                   {turnOutlineItems.length > 0 && (
-                    <div ref={outlineRef} className="relative inline-flex">
+                    <div ref={outlineRef} className="relative hidden min-[380px]:inline-flex">
                       <InstantTooltip side="bottom" label={t('长会话轮次目录（快速跳节点）', 'Turn outline (jump to turn)')} disabled={outlineOpen}>
                         <Button
                           variant={outlineOpen ? 'secondary' : 'ghost'}
@@ -11708,7 +13516,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                               left: outlinePos.left,
                               visibility: outlinePos.ready ? 'visible' : 'hidden',
                             }}
-                            className="anim-pop fixed z-[75] w-80 overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-xl"
+                            className="anim-pop fixed z-[75] w-80 max-w-[calc(100vw-16px)] overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-xl"
                           >
                             <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-3 py-2 text-xs font-semibold text-[var(--text-primary)]">
                               <span>
@@ -11930,6 +13738,17 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                           </button>
                           <button
                             type="button"
+                            onClick={() => {
+                              setHeaderMoreOpen(false);
+                              setShareModalOpen(true);
+                            }}
+                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-muted)] sm:hidden cursor-pointer"
+                          >
+                            <Share2 className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                            <span>{t('分享任务接力单', 'Share task handoff')}</span>
+                          </button>
+                          <button
+                            type="button"
                             disabled={copyingMd}
                             onClick={() => {
                               setHeaderMoreOpen(false);
@@ -12022,6 +13841,61 @@ export const AgentChatPage = React.memo(function AgentChatPage({
             );
           })()}
 
+          {/* 长会话视图过滤子栏（桌面常驻；手机默认收进顶栏筛选图标，点开或筛选生效时展示） */}
+          {!isWelcomeEmpty && visibleMessages.length > 0 && (
+            <div
+              className={cn(
+                'shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-mantle)]/45 px-2.5 py-1 text-[11px] sm:px-4',
+                mobileFilterOpen || chatViewFilter !== 'all' ? 'flex' : 'hidden sm:flex'
+              )}
+            >
+              <div
+                role="group"
+                aria-label={t('会话视图过滤', 'Session message filter')}
+                className="inline-flex items-center gap-0.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5"
+              >
+                {([
+                  { id: 'all' as const, label: t('全部', 'All') },
+                  { id: 'summary' as const, label: t('结论与审批', 'Summary') },
+                  { id: 'errors' as const, label: t('报错', 'Errors') },
+                ]).map((opt) => {
+                  const active = chatViewFilter === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      data-chat-view-filter={opt.id}
+                      aria-pressed={active}
+                      onClick={() => setChatViewFilter(opt.id)}
+                      className={cn(
+                        'inline-flex h-6 items-center gap-1 whitespace-nowrap rounded-md px-2 text-[11px] font-medium transition-colors cursor-pointer',
+                        active
+                          ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent-text)]'
+                          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-muted)]/70 hover:text-[var(--text-primary)]'
+                      )}
+                    >
+                      <span>{opt.label}</span>
+                      {opt.id === 'errors' && errorMessageCount > 0 && (
+                        <span className="rounded-full bg-rose-500/15 px-1 font-mono text-[9.5px] leading-tight font-semibold tabular-nums text-rose-600 dark:text-rose-400">
+                          {errorMessageCount}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+              {chatViewFilter !== 'all' && (
+                <div className="flex shrink-0 items-center gap-2 font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
+                  <span>
+                    {isEn
+                      ? `Showing ${filteredMessages.length} / ${visibleMessages.length}`
+                      : `显示 ${filteredMessages.length} / ${visibleMessages.length} 条`}
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* 消息与工具执行流滚动区（全宽通透，无左右冗余留白） */}
           <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
           <div
@@ -12038,16 +13912,44 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                 cancelReclaimTimer();
               }
             }}
+            onTouchStart={(e) => {
+              touchStartYRef.current = e.touches[0]?.clientY ?? null;
+            }}
+            onTouchMove={(e) => {
+              const el = scrollContainerRef.current;
+              if (!el) return;
+              const currentY = e.touches[0]?.clientY;
+              const draggingUpScroll =
+                touchStartYRef.current !== null &&
+                typeof currentY === 'number' &&
+                currentY - touchStartYRef.current > 8;
+              const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+              if (draggingUpScroll || distFromBottom > 120) {
+                stickBottomRef.current = false;
+                instantScrollPendingRef.current = false;
+                programmaticScrollRef.current = false;
+                if (smoothScrollTimerRef.current !== null) {
+                  window.clearTimeout(smoothScrollTimerRef.current);
+                  smoothScrollTimerRef.current = null;
+                }
+                cancelReclaimTimer();
+              }
+            }}
+            onTouchEnd={() => {
+              touchStartYRef.current = null;
+            }}
+            onTouchCancel={() => {
+              touchStartYRef.current = null;
+            }}
             onScroll={() => {
               if (programmaticScrollRef.current) return;
               const el = scrollContainerRef.current;
               if (!el) return;
               const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-              const atBottom = distFromBottom < 90;
-              stickBottomRef.current = atBottom;
-              const farFromBottom = distFromBottom > 260;
-              setShowJumpBottom((prev) => (prev === farFromBottom ? prev : farFromBottom));
-              if (!atBottom) {
+              const scrolledUp = distFromBottom > 120;
+              stickBottomRef.current = !scrolledUp;
+              setUserScrolledUp((prev) => (prev === scrolledUp ? prev : scrolledUp));
+              if (scrolledUp) {
                 instantScrollPendingRef.current = false;
                 cancelReclaimTimer();
               } else if (visibleBlockLimitRef.current > RECLAIM_VISIBLE_BLOCKS) {
@@ -12057,7 +13959,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                 revealEarlierBlocks('more');
               }
             }}
-            className="stream-scroller min-h-0 flex-1 overflow-y-auto px-4 py-3 [overflow-anchor:none]"
+            className="stream-scroller min-h-0 flex-1 overflow-y-auto px-2.5 py-3 sm:px-4 [overflow-anchor:none]"
           >
             {Boolean(activeSessionId) && !activeDetail ? (
               <div className="flex h-full items-center justify-center gap-2 text-xs text-[var(--text-muted)]" role="status">
@@ -12102,7 +14004,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
 
                 {/* 画布内居中 URL 快速直跑栏 */}
                 <div className="mt-5 w-full space-y-2.5 rounded-2xl border border-zinc-200/90 bg-zinc-50/75 p-3.5 text-left dark:border-zinc-800 dark:bg-zinc-900/55">
-                  <div className="flex items-center gap-2.5">
+                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-2.5">
                     <div className="relative flex-1">
                       <Globe className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-zinc-400" />
                       <input
@@ -12113,13 +14015,13 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                           if (isImeSafeEnter(e) && !launching) void handleQuickLaunch();
                         }}
                         placeholder="https://example.com/signup"
-                        className="h-10 w-full rounded-xl border border-zinc-200 bg-[var(--bg-canvas)] pr-3.5 pl-9 font-mono text-[13px] text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-400 focus:outline-none dark:border-zinc-800 dark:text-zinc-100"
+                        className="h-10 w-full rounded-xl border border-zinc-200 bg-[var(--bg-canvas)] pr-3.5 pl-9 font-mono text-[16px] text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-400 focus:outline-none sm:text-[13px] dark:border-zinc-800 dark:text-zinc-100"
                       />
                     </div>
                     <Button
                       variant="primary"
                       size="md"
-                      className="h-10 shrink-0 rounded-xl px-4 text-[13px]"
+                      className="h-10 w-full shrink-0 justify-center rounded-xl px-4 text-[13px] sm:w-auto"
                       disabled={launching}
                       onClick={() => void handleQuickLaunch()}
                     >
@@ -12138,7 +14040,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                       '可选补充要求（如：优先走协议链路，拿到 API Key 后落盘验证）',
                       'Optional instructions (e.g., prefer pure protocol flow and verify the saved API key)'
                     )}
-                    className="h-9 w-full rounded-xl border border-zinc-200/80 bg-[var(--bg-canvas)] px-3 text-[13px] text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-400 focus:outline-none dark:border-zinc-800 dark:text-zinc-100"
+                    className="h-9 w-full rounded-xl border border-zinc-200/80 bg-[var(--bg-canvas)] px-3 text-[16px] text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-400 focus:outline-none sm:text-[13px] dark:border-zinc-800 dark:text-zinc-100"
                   />
                 </div>
 
@@ -12230,7 +14132,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                 </div>
               </div>
             ) : (
-              <div key={activeDetail?.id || 'stream'} className="w-full min-w-0 space-y-2.5">
+              <div key={activeDetail?.id || 'stream'} className="w-full min-w-0 space-y-2.5 pb-10 sm:pb-4">
                 {hiddenBlocksCount > 0 && (
                   <div className="flex items-center justify-center gap-2 py-1 text-[11px]">
                     <span className="text-[var(--text-muted)]">
@@ -12256,6 +14158,22 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                     </button>
                   </div>
                 )}
+                {chatViewFilter !== 'all' && displayedBlocks.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-hairline)] bg-[var(--bg-mantle)]/40 px-4 py-8 text-center text-xs text-[var(--text-secondary)]">
+                    <div>
+                      {chatViewFilter === 'errors'
+                        ? t('当前会话暂无匹配的报错或失败记录', 'No matching errors or failed tool calls in this session')
+                        : t('当前视图下暂无匹配消息', 'No messages match this view filter')}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setChatViewFilter('all')}
+                      className="mt-2 inline-flex h-7 items-center rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-muted)] cursor-pointer"
+                    >
+                      {t('查看全部', 'Show all')}
+                    </button>
+                  </div>
+                ) : (
                 <SessionHistoryList
                   key={activeDetail?.id || 'history'}
                   blocks={displayedBlocks}
@@ -12274,6 +14192,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                   restoringCheckpointId={restoringCheckpointId}
                   onPreviewAttachment={isMother ? handleHistoryPreviewAttachment : undefined}
                 />
+                )}
 
                 {/* 流式增量思考 + 正文 + 工具参数生成输出（独立订阅子树，高频流式期间主页面 0 次重渲染） */}
                 <LiveStreamingBubble
@@ -12292,13 +14211,14 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                       toolName: orphanPendingApproval.tool_name || orphanPendingApproval.tool || 'tool',
                       ruleName: orphanPendingApproval.rule_name || '',
                       reason: orphanPendingApproval.reason,
+                      note: orphanPendingApproval.note,
                       args: orphanPendingApproval.args,
                       status: orphanPendingApproval.status,
                       ts: orphanPendingApproval.created_at,
                     }}
                     busyId={approvalBusyId}
                     canDecide={Boolean(pendingApprovalId) && pendingApprovalId === approvalIdOf(orphanPendingApproval)}
-                    onDecision={(id, ok) => void handleApprovalDecision(id, ok)}
+                    onDecision={(id, decision) => void handleApprovalDecision(id, decision)}
                   />
                 )}
 
@@ -12318,21 +14238,38 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                   </div>
                 )}
 
-                {/* 运行中脉冲条 */}
-                {activeStatus === 'running' && !hasLiveStream && (
-                  <div className="flex items-center gap-2 px-2 py-1 text-xs text-[var(--text-secondary)]">
-                    <span className="inline-flex items-center gap-1" aria-hidden="true">
-                      <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[var(--accent-bar)] [animation-delay:-0.3s]" />
-                      <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[var(--accent-bar)] [animation-delay:-0.15s]" />
-                      <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[var(--accent-bar)]" />
-                    </span>
-                    <span>
-                      {runningToolName
-                        ? isEn
-                          ? `Running tool: ${runningToolName}${runningToolInfo.elapsed_s >= 1 ? ` (${Math.round(runningToolInfo.elapsed_s)}s)` : ''}...`
-                          : `正在执行工具：${runningToolName}${runningToolInfo.elapsed_s >= 1 ? `（已耗时 ${Math.round(runningToolInfo.elapsed_s)}s）` : ''}…`
-                        : t('Agent 正在思考并调度工具…', 'Agent is thinking and calling tools...')}
-                    </span>
+                {/* 运行中脉冲条 + 长耗时工具实时日志尾部窗口 */}
+                {activeStatus === 'running' && (
+                  <div className="min-w-0">
+                    {!hasLiveStream && (
+                      <div className="flex items-center gap-2 px-2 py-1 text-xs text-[var(--text-secondary)]">
+                        <span className="inline-flex items-center gap-1" aria-hidden="true">
+                          <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[var(--accent-bar)] [animation-delay:-0.3s]" />
+                          <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[var(--accent-bar)] [animation-delay:-0.15s]" />
+                          <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[var(--accent-bar)]" />
+                        </span>
+                        <span>
+                          {runningToolName
+                            ? isEn
+                              ? `Running tool: ${runningToolName}${runningToolInfo.elapsed_s >= 1 ? ` (${Math.round(runningToolInfo.elapsed_s)}s)` : ''}...`
+                              : `正在执行工具：${runningToolName}${runningToolInfo.elapsed_s >= 1 ? `（已耗时 ${Math.round(runningToolInfo.elapsed_s)}s）` : ''}…`
+                            : t('Agent 正在思考并调度工具…', 'Agent is thinking and calling tools...')}
+                        </span>
+                      </div>
+                    )}
+                    {activeToolTail && activeToolTail.lines.length > 0 && (
+                      <ToolLiveTailBox
+                        tail={activeToolTail}
+                        collapsed={Boolean(activeSessionId && toolTailCollapsedBySession[activeSessionId])}
+                        onToggleCollapse={() => {
+                          if (!activeSessionId) return;
+                          setToolTailCollapsedBySession((prev) => ({
+                            ...prev,
+                            [activeSessionId]: !prev[activeSessionId],
+                          }));
+                        }}
+                      />
+                    )}
                   </div>
                 )}
 
@@ -12350,25 +14287,58 @@ export const AgentChatPage = React.memo(function AgentChatPage({
               </div>
             )}
           </div>
-          {showJumpBottom && !isWelcomeEmpty && (
-            <button
-              type="button"
-              onClick={() => {
-                stickBottomRef.current = true;
-                scrollToBottom(false);
-              }}
-              title={t('回到底部', 'Jump to bottom')}
-              aria-label={t('回到底部', 'Jump to bottom')}
-              className="anim-pop-up absolute right-5 bottom-3 z-20 inline-flex items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)]/95 px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] shadow-md backdrop-blur-xs transition-colors hover:bg-[var(--bg-muted)] cursor-pointer"
-            >
-              <ArrowDown className="h-3.5 w-3.5" />
-              <span>{t('回到底部', 'Bottom')}</span>
-            </button>
+          {!isWelcomeEmpty && (userScrolledUp || (!isCompactMobile && userTurnBlockIndices.length >= 2)) && (
+            <div className="anim-pop-up absolute right-2.5 bottom-2.5 z-20 flex items-center gap-1.5 sm:right-5 sm:bottom-3">
+              {userTurnBlockIndices.length >= 2 && (
+                <div className="inline-flex items-center overflow-hidden rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)]/95 shadow-md backdrop-blur-xs">
+                  <button
+                    type="button"
+                    onClick={() => jumpUserTurn('prev')}
+                    title={t('跳到上一条我的提问', 'Previous user turn')}
+                    aria-label={t('跳到上一条我的提问', 'Previous user turn')}
+                    className="inline-flex h-7 w-7 items-center justify-center text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <ArrowUp className="h-3.5 w-3.5" />
+                  </button>
+                  <span className="h-3.5 w-px bg-[var(--border-hairline)]" aria-hidden="true" />
+                  <button
+                    type="button"
+                    onClick={() => jumpUserTurn('next')}
+                    title={t('跳到下一条我的提问', 'Next user turn')}
+                    aria-label={t('跳到下一条我的提问', 'Next user turn')}
+                    className="inline-flex h-7 w-7 items-center justify-center text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <ArrowDown className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
+              {userScrolledUp && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    stickBottomRef.current = true;
+                    scrollToBottom(false);
+                  }}
+                  title={t('回到底部', 'Jump to bottom')}
+                  aria-label={t('回到底部', 'Jump to bottom')}
+                  className="inline-flex h-7 items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)]/95 px-2.5 text-[11px] font-medium text-[var(--text-primary)] shadow-md backdrop-blur-xs transition-colors hover:bg-[var(--bg-muted)] cursor-pointer"
+                >
+                  {(isBusy || hasLiveStream) && (
+                    <span className="relative flex h-1.5 w-1.5 shrink-0" aria-hidden="true">
+                      <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-sky-400 opacity-75" />
+                      <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-sky-500" />
+                    </span>
+                  )}
+                  <ArrowDown className="h-3.5 w-3.5" />
+                  <span>{t('回到底部', 'Bottom')}</span>
+                </button>
+              )}
+            </div>
           )}
           </div>
 
           {/* ARTEX 极简单行输入条 + 外部 24px 无框遥测/模型元信息条（支持 Ctrl+V 粘图/接力单与整卡拖拽文件） */}
-          <div className="shrink-0 border-t border-zinc-200/80 px-4 pt-2.5 pb-2 dark:border-zinc-800/80">
+          <div className="shrink-0 border-t border-zinc-200/80 px-2 pt-1.5 pb-safe sm:px-4 sm:pt-2.5 dark:border-zinc-800/80">
             <input
               ref={fileInputRef}
               type="file"
@@ -12455,6 +14425,18 @@ export const AgentChatPage = React.memo(function AgentChatPage({
               </div>
             )}
             {pendingUploads.length > 0 && (
+              <>
+              {isAwaitingApproval && (
+                <div className="mb-1.5 flex items-center gap-1.5 rounded-lg border border-amber-300/75 bg-amber-50/80 px-2.5 py-1 text-[11px] text-amber-800 dark:border-amber-800/70 dark:bg-amber-950/35 dark:text-amber-200">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                  <span>
+                    {t(
+                      '当前等待审批：「拒绝并改向」仅发送文字意见，暂存附件将保留至审批结束后发送。',
+                      'Awaiting approval: "Reject & Redirect" sends text feedback only; staged attachments remain queued until after approval.'
+                    )}
+                  </span>
+                </div>
+              )}
               <div className="mb-2 flex flex-wrap items-end gap-2">
                 {pendingUploads.map((file) => {
                   const isImg = isImageUpload(file);
@@ -12529,6 +14511,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                   );
                 })}
               </div>
+              </>
             )}
 
             {queuedMessages.length > 0 && (
@@ -12621,10 +14604,118 @@ export const AgentChatPage = React.memo(function AgentChatPage({
               </div>
             )}
 
+            {/* 步数上限 / 防死循环熔断场景一键续跑横幅 */}
+            {showResumeBanner && resumeBanner && (
+              <div
+                data-resume-banner={resumeBanner.kind}
+                className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-mantle)] px-2.5 py-1.5 text-xs"
+              >
+                <div className="flex min-w-0 items-center gap-1.5 text-[var(--text-primary)]">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                  <span className="truncate font-medium">
+                    {isEn ? resumeBanner.titleEn : resumeBanner.titleZh}
+                  </span>
+                </div>
+                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                  {resumeBanner.actions.map((act) => (
+                    <button
+                      key={act.id}
+                      type="button"
+                      disabled={sending || uploadingHere || compacting}
+                      onClick={() => void handleResumeAction(act)}
+                      className="inline-flex h-6.5 items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-muted)] disabled:opacity-45 cursor-pointer"
+                    >
+                      <span>{isEn ? act.labelEn : act.labelZh}</span>
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => setDismissedResumeKeys((prev) => ({ ...prev, [resumeBannerKey]: true }))}
+                    aria-label={t('关闭续跑提示', 'Dismiss resume banner')}
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* 本机文件路径粘贴提示条 */}
+            {showLocalPathHint && localPathHint && (
+              <div
+                data-local-path-hint="true"
+                className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-mantle)] px-2.5 py-1 text-[11px]"
+              >
+                <div className="flex min-w-0 items-center gap-1.5 text-[var(--text-secondary)]">
+                  <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" />
+                  <span className="truncate">
+                    {isEn
+                      ? `Detected local path ${localPathHint.basename}`
+                      : `检测到本机路径 ${localPathHint.basename}`}
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={uploadingAttachment || sending}
+                    onClick={handleConvertLocalPathToAttachment}
+                    className="inline-flex h-6 items-center rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-muted)] disabled:opacity-45 cursor-pointer"
+                  >
+                    {t('转为附件', 'Attach file')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleApplyLocalPathHint}
+                    className="inline-flex h-6 items-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    {t('让 AI 读取此文件', 'Ask AI to read file')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDismissedPathHint(localPathHint.path);
+                      setPastedLocalPath(null);
+                    }}
+                    aria-label={t('忽略路径提示', 'Dismiss path hint')}
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* 单行高频快捷指令条（运行中自动收起释放手机阅读高度；空闲横滑带右缘淡出） */}
+            {!isBusy && !isWaitingApprovalStatus && !isWelcomeEmpty && (
+              <div
+                data-quick-commands="true"
+                className="mb-1.5 flex items-center gap-1.5 overflow-x-auto pr-5 no-scrollbar [mask-image:linear-gradient(to_right,black_calc(100%-22px),transparent)] sm:pr-0 sm:[mask-image:none]"
+              >
+                {QUICK_COMMAND_PRESETS.map((preset) => {
+                  const disabled =
+                    isWaitingApprovalStatus ||
+                    (preset.action === 'compact'
+                      ? !activeSessionId || isBusy || compacting || Boolean(historyEdit)
+                      : sending || uploadingHere);
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      disabled={disabled}
+                      onClick={() => handleQuickCommand(preset)}
+                      className="inline-flex h-6.5 shrink-0 items-center whitespace-nowrap rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
+                    >
+                      {isEn ? preset.labelEn : preset.labelZh}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
             {/* 单行极简输入框 + 向上弹出斜杠快捷命令面板（Portal z-[75] 不被镂空遮挡） + 底部模型切换栏 */}
             <div data-tour="agent-composer">
             <div ref={composerAnchorRef} className="relative">
-              {slashMatchState.open &&
+              {visibleSlashOpen &&
                 typeof document !== 'undefined' &&
                 createPortal(
                 <div
@@ -12656,9 +14747,9 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                           {
                             key: 'ranked',
                             title: isEn
-                              ? `Matches (${slashMatchState.items.length})`
-                              : `匹配结果 (${slashMatchState.items.length})`,
-                            entries: slashMatchState.items.map((item, globalIdx) => ({ item, globalIdx })),
+                              ? `Matches (${visibleSlashItems.length})`
+                              : `匹配结果 (${visibleSlashItems.length})`,
+                            entries: visibleSlashItems.map((item, globalIdx) => ({ item, globalIdx })),
                           },
                         ]
                       : (['common', 'mother'] as const).map((groupKey) => ({
@@ -12667,7 +14758,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                             groupKey === 'common'
                               ? t('常用会话', 'Session commands')
                               : t('母港专属工作流', 'Flagship workflows'),
-                          entries: slashMatchState.items
+                          entries: visibleSlashItems
                             .map((item, globalIdx) => ({ item, globalIdx }))
                             .filter(({ item }) => item.group === groupKey),
                         }))
@@ -12765,6 +14856,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
               <div
                 className={cn(
                   'flex items-end gap-2 rounded-xl border bg-[var(--bg-mantle)] px-2 py-1.5 shadow-xs transition-all',
+                  isBusy && 'flex-wrap sm:flex-nowrap',
                   composerDragOver
                     ? 'border-[var(--accent-border)] ring-2 ring-[var(--accent-border)]/20'
                     : isBusy
@@ -12808,8 +14900,54 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                   )}
                 >
                   <Target className="h-3.5 w-3.5 shrink-0" />
-                  <span className="hidden sm:inline">
+                  <span className={cn('hidden', btwOpen ? 'xl:inline' : 'sm:inline')}>
                     {goalModeArmed ? t('目标直通 ON', 'Goal ON') : t('目标直通', 'Goal')}
+                  </span>
+                </button>
+              </InstantTooltip>
+
+              <InstantTooltip
+                side="top"
+                label={
+                  activePermissionMode === 'full_access'
+                    ? t(
+                        '当前为完全权限模式（自动放行需审批工具，点击切回默认确认）',
+                        'Full Access ON (auto-approves ask tools; click for Standard)'
+                      )
+                    : t(
+                        '当前为默认确认模式（高危工具需确认，点击开启本会话完全权限）',
+                        'Standard mode (asks before sensitive tools; click for Full Access)'
+                      )
+                }
+              >
+                <button
+                  type="button"
+                  disabled={togglingPermissionMode}
+                  aria-pressed={activePermissionMode === 'full_access'}
+                  aria-label={
+                    activePermissionMode === 'full_access'
+                      ? t('切回默认确认模式', 'Switch to Standard permission mode')
+                      : t('开启完全权限模式', 'Enable Full Access permission mode')
+                  }
+                  onClick={() => void handleTogglePermissionMode()}
+                  className={cn(
+                    'inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border px-2 text-[11.5px] font-medium transition-colors disabled:opacity-50 cursor-pointer',
+                    activePermissionMode === 'full_access'
+                      ? 'border-amber-400/70 bg-amber-500/15 text-amber-700 dark:border-amber-500/60 dark:bg-amber-500/20 dark:text-amber-300'
+                      : 'border-transparent text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100'
+                  )}
+                >
+                  {togglingPermissionMode ? (
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                  ) : activePermissionMode === 'full_access' ? (
+                    <Unlock className="h-3.5 w-3.5 shrink-0" />
+                  ) : (
+                    <Shield className="h-3.5 w-3.5 shrink-0" />
+                  )}
+                  <span className={cn('hidden', btwOpen ? 'xl:inline' : 'sm:inline')}>
+                    {activePermissionMode === 'full_access'
+                      ? t('完全权限 ON', 'Full Access')
+                      : t('默认确认', 'Standard')}
                   </span>
                 </button>
               </InstantTooltip>
@@ -12825,28 +14963,28 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                 onPaste={handlePasteAttachment}
                 onKeyDown={(e) => {
                   if (
-                    slashMatchState.open &&
-                    slashMatchState.items.length > 0 &&
+                    visibleSlashOpen &&
+                    visibleSlashItems.length > 0 &&
                     !e.nativeEvent.isComposing &&
                     e.keyCode !== 229
                   ) {
                     if (e.key === 'ArrowDown') {
                       e.preventDefault();
-                      const next = (slashActiveIdx + 1) % slashMatchState.items.length;
+                      const next = (slashActiveIdx + 1) % visibleSlashItems.length;
                       setSlashActiveIdx(next);
                       slashItemRefs.current[next]?.scrollIntoView({ block: 'nearest' });
                       return;
                     }
                     if (e.key === 'ArrowUp') {
                       e.preventDefault();
-                      const next = (slashActiveIdx - 1 + slashMatchState.items.length) % slashMatchState.items.length;
+                      const next = (slashActiveIdx - 1 + visibleSlashItems.length) % visibleSlashItems.length;
                       setSlashActiveIdx(next);
                       slashItemRefs.current[next]?.scrollIntoView({ block: 'nearest' });
                       return;
                     }
                     if (e.key === 'Tab') {
                       e.preventDefault();
-                      const picked = slashMatchState.items[slashActiveIdx];
+                      const picked = visibleSlashItems[slashActiveIdx] || visibleSlashItems[0];
                       if (picked) handlePickSlashCommand(picked, true);
                       return;
                     }
@@ -12857,7 +14995,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                     }
                     if (isImeSafeEnter(e)) {
                       e.preventDefault();
-                      const picked = slashMatchState.items[slashActiveIdx];
+                      const picked = visibleSlashItems[slashActiveIdx] || visibleSlashItems[0];
                       if (picked) {
                         handlePickSlashCommand(picked);
                         return;
@@ -12872,29 +15010,45 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                           ? 'steer'
                           : 'queue'
                         : undefined;
-                    void handleSendComposer(undefined, altMode);
+                    void handleComposerSubmit(altMode);
                   }
                 }}
                 placeholder={
-                  isBusy
-                    ? busySendMode === 'queue'
+                  isCompactMobile
+                    ? isAwaitingApproval
+                      ? t('待审批：输入意见拒绝并改向…', 'Awaiting approval: type note to redirect...')
+                      : isBusy
+                        ? busySendMode === 'queue'
+                          ? t('运行中：输入排队指令…', 'Running: type message to queue...')
+                          : t('运行中：输入插队改方向…', 'Running: type message to steer...')
+                        : t('发消息或输 /…', 'Message or /...')
+                    : isAwaitingApproval
                       ? t(
-                          '运行中：Enter 排队等本轮完成，点「插队」下一步立刻注入（Ctrl+Enter 直接插队，支持 /btw、Ctrl+V 贴图）…',
-                          'Running: Enter to queue after turn, Steer to inject next step (Ctrl+Enter to steer; /btw & paste supported)...'
+                          '当前等待审批：直接输入意见按 Enter 将拒绝本次调用并按新方向重做…',
+                          'Awaiting approval: type feedback and press Enter to reject this call and redirect...'
                         )
-                      : t(
-                          '运行中：Enter 立刻插队改方向，点「排队」等本轮完成后执行（Ctrl+Enter 改为排队，支持 /btw、Ctrl+V 贴图）…',
-                          'Running: Enter to steer next step, Queue to run after turn (Ctrl+Enter to queue; /btw & paste supported)...'
-                        )
-                    : t(
-                        '输入任务要求、目标站点或输入 / 呼出快捷命令（Enter 发送，Ctrl+V 贴图）…',
-                        'Describe a task, paste a URL, or type / for commands (Enter to send, Ctrl+V to paste image)...'
-                      )
+                      : isBusy
+                        ? busySendMode === 'queue'
+                          ? t(
+                              '运行中：Enter 排队等本轮完成，点「插队」下一步立刻注入（Ctrl+Enter 直接插队，支持 /btw、Ctrl+V 贴图）…',
+                              'Running: Enter to queue after turn, Steer to inject next step (Ctrl+Enter to steer; /btw & paste supported)...'
+                            )
+                          : t(
+                              '运行中：Enter 立刻插队改方向，点「排队」等本轮完成后执行（Ctrl+Enter 改为排队，支持 /btw、Ctrl+V 贴图）…',
+                              'Running: Enter to steer next step, Queue to run after turn (Ctrl+Enter to queue; /btw & paste supported)...'
+                            )
+                        : t(
+                            '输入任务要求、目标站点或输入 / 呼出快捷命令（Enter 发送，Ctrl+V 贴图）…',
+                            'Describe a task, paste a URL, or type / for commands (Enter to send, Ctrl+V to paste image)...'
+                          )
                 }
-                className="min-h-[32px] max-h-[136px] min-w-0 flex-1 resize-none bg-transparent py-1 text-[13.5px] leading-6 text-zinc-900 placeholder:text-zinc-400 focus:outline-none dark:text-zinc-100 dark:placeholder:text-zinc-500"
+                className={cn(
+                  'min-h-[28px] max-h-[136px] min-w-0 flex-1 resize-none bg-transparent py-0.5 text-[16px] leading-5 text-zinc-900 placeholder:text-zinc-400 focus:outline-none sm:min-h-[32px] sm:py-1 sm:text-[13.5px] sm:leading-6 dark:text-zinc-100 dark:placeholder:text-zinc-500',
+                  isBusy && 'order-first w-full basis-full px-1 sm:order-none sm:w-auto sm:basis-auto sm:px-0'
+                )}
               />
 
-              <div className="flex shrink-0 items-center gap-1.5">
+              <div className={cn('flex shrink-0 items-center gap-1.5', isBusy && 'ml-auto sm:ml-0')}>
                 {!isBusy ? (
                   <button
                     type="button"
@@ -12918,6 +15072,33 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                     {stopping ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Square className="h-3 w-3 fill-current" />}
                     <span>{t('停止', 'Stop')}</span>
                   </button>
+                ) : isAwaitingApproval ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={stopping}
+                      onClick={() => void handleStopSession()}
+                      title={t('停止本次执行', 'Stop current run')}
+                      aria-label={t('停止本次执行', 'Stop current run')}
+                      className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-rose-500/35 bg-rose-500/12 text-rose-600 transition-colors hover:bg-rose-500/20 disabled:pointer-events-none disabled:opacity-50 dark:text-rose-400 cursor-pointer"
+                    >
+                      {stopping ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Square className="h-3 w-3 fill-current" />}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={Boolean(approvalBusyId) || sending || uploadingHere || !composerText.trim()}
+                      onClick={() => void handleComposerSubmit()}
+                      title={t('拒绝本次待审批调用并把输入框意见反馈给 Agent 改向重做', 'Reject pending approval and redirect with your note')}
+                      className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg bg-amber-500 px-2.5 text-xs font-medium text-white shadow-xs transition-colors hover:bg-amber-600 disabled:pointer-events-none disabled:opacity-45 dark:bg-amber-400 dark:text-zinc-950 dark:hover:bg-amber-300 cursor-pointer"
+                    >
+                      {approvalBusyId ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <CornerDownRight className="h-3.5 w-3.5" />
+                      )}
+                      <span>{t('拒绝并改向', 'Reject & Redirect')}</span>
+                    </button>
+                  </>
                 ) : (
                   <>
                     <button
@@ -13002,23 +15183,25 @@ export const AgentChatPage = React.memo(function AgentChatPage({
               </div>
             </div>
 
-            {/* 外部固定 24px 无框元信息条：锁定单行等高 h-6，切会话时零高度/字号抖动 */}
-            <div className="mt-1.5 flex h-6 items-center justify-between gap-2 overflow-hidden px-1 text-[11px]">
-              <div className="flex min-w-0 items-center gap-1 overflow-hidden">
+            {/* 外部固定 24px 无框元信息条：桌面端展示渠道+模型+思考+遥测；手机端收为「模型(内含渠道)+思考图标 … 缓/窗遥测胶囊」零横滑 */}
+            <div className="mt-1.5 flex h-6 items-center justify-between gap-1.5 overflow-hidden px-0.5 text-[11px] sm:gap-2 sm:overflow-x-auto sm:overflow-y-hidden sm:px-1 no-scrollbar">
+              <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden sm:flex-initial sm:shrink-0 sm:overflow-visible">
                 {profiles.length > 0 ? (
                   <>
-                    <SelectMenu
-                      size="sm"
-                      placement="top"
-                      value={selectedProfileId || FOLLOW_GLOBAL_VALUE}
-                      onChange={handleSelectSessionProfile}
-                      options={profileOptions}
-                      placeholder={t('选择 LLM 渠道', 'Select provider')}
-                      className="max-w-[164px] shrink-0 [&>button]:h-6 [&>button]:gap-1 [&>button]:rounded-md [&>button]:border-transparent [&>button]:bg-transparent [&>button]:px-1.5 [&>button]:text-[11px] [&>button]:font-medium [&>button]:text-zinc-600 [&>button]:hover:bg-zinc-100 [&>button]:hover:text-zinc-900 dark:[&>button]:border-transparent dark:[&>button]:bg-transparent dark:[&>button]:text-zinc-300 dark:[&>button]:hover:bg-zinc-800/80 dark:[&>button]:hover:text-zinc-100"
-                    />
+                    <div className="hidden shrink-0 sm:block">
+                      <SelectMenu
+                        size="sm"
+                        placement="top"
+                        value={selectedProfileId || FOLLOW_GLOBAL_VALUE}
+                        onChange={handleSelectSessionProfile}
+                        options={profileOptions}
+                        placeholder={t('选择 LLM 渠道', 'Select provider')}
+                        className="max-w-[164px] shrink-0 [&>button]:h-6 [&>button]:gap-1 [&>button]:rounded-md [&>button]:border-transparent [&>button]:bg-transparent [&>button]:px-1.5 [&>button]:text-[11px] [&>button]:font-medium [&>button]:text-zinc-600 [&>button]:hover:bg-zinc-100 [&>button]:hover:text-zinc-900 dark:[&>button]:border-transparent dark:[&>button]:bg-transparent dark:[&>button]:text-zinc-300 dark:[&>button]:hover:bg-zinc-800/80 dark:[&>button]:hover:text-zinc-100"
+                      />
+                    </div>
                     {boundProfile && (
                       <>
-                        <span className="text-zinc-300 dark:text-zinc-700">·</span>
+                        <span className="hidden text-zinc-300 sm:inline dark:text-zinc-700">·</span>
                         <AgentModelPicker
                           profile={boundProfile}
                           selectedModel={effectiveSessionModel}
@@ -13028,6 +15211,9 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                           onSelectModel={(m) => void handleQuickSwitchPinnedModel(boundProfile, m)}
                           onResetToProfileDefault={() => void handleResetSessionModel()}
                           onRefreshModels={() => handleRefreshProfileModels(boundProfile)}
+                          profileOptions={profileOptions}
+                          selectedProfileId={selectedProfileId || FOLLOW_GLOBAL_VALUE}
+                          onSelectProfile={handleSelectSessionProfile}
                         />
                         <AgentReasoningPicker
                           profile={boundProfile}
@@ -13041,17 +15227,19 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                       </>
                     )}
                     {boundKeyStats.total > 1 && (
-                      <Badge
-                        tone={boundKeyStats.resting > 0 ? 'amber' : 'emerald'}
-                        className="hidden h-5 shrink-0 px-1.5 py-0 font-mono text-[10px] sm:inline-flex"
-                      >
-                        <KeyRound className="h-2.5 w-2.5" />
-                        <span>
-                          {boundKeyStats.resting > 0
-                            ? `${boundKeyStats.healthy}/${boundKeyStats.total}`
-                            : `${boundKeyStats.total}K`}
-                        </span>
-                      </Badge>
+                      <span className="hidden shrink-0 sm:inline-flex">
+                        <Badge
+                          tone={boundKeyStats.resting > 0 ? 'amber' : 'emerald'}
+                          className="h-5 shrink-0 px-1.5 py-0 font-mono text-[10px]"
+                        >
+                          <KeyRound className="h-2.5 w-2.5" />
+                          <span>
+                            {boundKeyStats.resting > 0
+                              ? `${boundKeyStats.healthy}/${boundKeyStats.total}`
+                              : `${boundKeyStats.total}K`}
+                          </span>
+                        </Badge>
+                      </span>
                     )}
                   </>
                 ) : (
@@ -13085,11 +15273,13 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                       canCompact={Boolean(activeSessionId)}
                       onCompact={() => void handleCompactSession()}
                     />
-                    <LiveTokSReadout
-                      store={liveStreamStore}
-                      lastTokS={lastTokS}
-                      lastTtftMs={lastTtftMs}
-                    />
+                    <span className="hidden sm:inline-flex">
+                      <LiveTokSReadout
+                        store={liveStreamStore}
+                        lastTokS={lastTokS}
+                        lastTtftMs={lastTtftMs}
+                      />
+                    </span>
                   </div>
                 )}
 
@@ -13140,9 +15330,25 @@ export const AgentChatPage = React.memo(function AgentChatPage({
               )}
               <div
                 data-btw-drawer="true"
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  if (!btwDragOver) setBtwDragOver(true);
+                }}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setBtwDragOver(false);
+                  }
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setBtwDragOver(false);
+                  const files = Array.from(e.dataTransfer.files || []);
+                  if (files.length > 0) void handleUploadBtwImages(files);
+                }}
                 className={cn(
                   btwClosing ? 'anim-sheet-out' : 'anim-sheet',
-                  'relative z-10 flex h-full w-full max-w-[384px] flex-col overflow-hidden border-l border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-2xl 2xl:w-[340px] 2xl:max-w-[340px] 2xl:rounded-xl 2xl:border 2xl:shadow-none'
+                  'relative z-10 flex h-full w-full max-w-full flex-col overflow-hidden border-l border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-2xl sm:w-[360px] sm:max-w-[384px] 2xl:w-[340px] 2xl:max-w-[340px] 2xl:rounded-xl 2xl:border 2xl:shadow-none',
+                  btwDragOver && 'ring-2 ring-[var(--accent-border)]'
                 )}
               >
                 <div className="flex items-start justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-2.5">
@@ -13171,15 +15377,34 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                       )}
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setBtwOpen(false)}
-                    title={t('关闭旁路提问面板', 'Close side Q&A panel')}
-                    aria-label={t('关闭旁路提问面板', 'Close side Q&A panel')}
-                    className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus:outline-none cursor-pointer"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {sideQuestions.length > 0 && activeSessionId && (
+                      <button
+                        type="button"
+                        disabled={btwClearing}
+                        onClick={() => void handleClearSideQuestions()}
+                        title={t('清空当前会话旁路提问历史', 'Clear side Q&A history')}
+                        aria-label={t('清空旁路提问历史', 'Clear side Q&A history')}
+                        className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[10.5px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-muted)] hover:text-rose-600 disabled:opacity-45 dark:hover:text-rose-400 cursor-pointer"
+                      >
+                        {btwClearing ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Trash2 className="h-3 w-3" />
+                        )}
+                        <span>{t('清空', 'Clear')}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setBtwOpen(false)}
+                      title={t('关闭旁路提问面板', 'Close side Q&A panel')}
+                      aria-label={t('关闭旁路提问面板', 'Close side Q&A panel')}
+                      className="inline-flex h-9 w-9 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus:outline-none sm:h-7 sm:w-7 cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
 
                 <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
@@ -13311,6 +15536,23 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                                       onPreview={handlePreviewShot}
                                     />
                                   )}
+                                  {(() => {
+                                    const sqFileNames = normalizeBtwFileNames(sq.files);
+                                    return sqFileNames.length > 0 ? (
+                                      <div className="flex flex-wrap items-center gap-1">
+                                        {sqFileNames.map((fname) => (
+                                          <span
+                                            key={fname}
+                                            title={fname}
+                                            className="inline-flex max-w-full items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]"
+                                          >
+                                            <FileCode2 className="h-2.5 w-2.5 shrink-0 text-[var(--accent-text)]" />
+                                            <span className="max-w-[160px] truncate">{fname}</span>
+                                          </span>
+                                        ))}
+                                      </div>
+                                    ) : null;
+                                  })()}
                                 </div>
                               </div>
                             </div>
@@ -13389,10 +15631,42 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                                   )}
                                   {sq.ts && <span>{formatCompactTime(sq.ts)}</span>}
                                 </div>
-                                <div className="shrink-0">
+                                <div className="flex shrink-0 items-center gap-1">
                                   <CopyButton text={sqCopyText} label={t('复制', 'Copy')} />
                                 </div>
                               </div>
+                              {activeSessionId && (sqParsed.content || sq.answer) && (
+                                <div className="flex flex-wrap items-center justify-end gap-1.5 pt-0.5">
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(btwBridgingId)}
+                                    onClick={() => void handleBridgeBtwToMain(sq, 'queue')}
+                                    title={t('将本条旁路结论送入主聊排队执行', 'Send this side Q&A conclusion to main chat queue')}
+                                    className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-[10.5px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
+                                  >
+                                    {btwBridgingId === `${sq.id}:queue` ? (
+                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                    ) : (
+                                      <Clock className="h-3 w-3" />
+                                    )}
+                                    <span>{t('送入主聊排队', 'Queue to main')}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(btwBridgingId)}
+                                    onClick={() => void handleBridgeBtwToMain(sq, 'steer')}
+                                    title={t('将本条旁路结论插队发给主聊，下一步立即生效', 'Steer this side Q&A conclusion into main chat immediately')}
+                                    className="inline-flex h-6 items-center gap-1 rounded-md border border-amber-400/55 bg-amber-500/10 px-2 text-[10.5px] font-medium text-amber-700 transition-colors hover:bg-amber-500/20 disabled:pointer-events-none disabled:opacity-45 dark:border-amber-500/45 dark:text-amber-300 cursor-pointer"
+                                  >
+                                    {btwBridgingId === `${sq.id}:steer` ? (
+                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                    ) : (
+                                      <CornerDownRight className="h-3 w-3" />
+                                    )}
+                                    <span>{t('插队发给主聊', 'Steer to main')}</span>
+                                  </button>
+                                </div>
+                              )}
                             </div>
                           </div>
                         );
@@ -13427,6 +15701,23 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                                       onPreview={handlePreviewShot}
                                     />
                                   )}
+                                  {(() => {
+                                    const liveFileNames = normalizeBtwFileNames(btwStreaming.files);
+                                    return liveFileNames.length > 0 ? (
+                                      <div className="flex flex-wrap items-center gap-1">
+                                        {liveFileNames.map((fname) => (
+                                          <span
+                                            key={fname}
+                                            title={fname}
+                                            className="inline-flex max-w-full items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]"
+                                          >
+                                            <FileCode2 className="h-2.5 w-2.5 shrink-0 text-[var(--accent-text)]" />
+                                            <span className="max-w-[160px] truncate">{fname}</span>
+                                          </span>
+                                        ))}
+                                      </div>
+                                    ) : null;
+                                  })()}
                                 </div>
                               </div>
                             </div>
@@ -13508,12 +15799,12 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                 )}
                 </div>
 
-                <div className="border-t border-[var(--border-hairline)] bg-[var(--bg-mantle)] p-2.5">
+                <div className="border-t border-[var(--border-hairline)] bg-[var(--bg-mantle)] p-2.5 pb-safe">
                   <input
                     ref={btwFileInputRef}
                     type="file"
                     multiple
-                    accept=".png,.jpg,.jpeg,.webp,.gif,image/png,image/jpeg,image/webp,image/gif"
+                    accept={BTW_ACCEPT_ATTR}
                     className="hidden"
                     onChange={(e) => {
                       const files = Array.from(e.target.files || []);
@@ -13521,9 +15812,94 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                       if (files.length > 0) void handleUploadBtwImages(files);
                     }}
                   />
+                  {btwQueue.length > 0 && (
+                    <div
+                      aria-label={t('旁路待执行队列', 'Side Q&A queue')}
+                      className="mb-2 overflow-hidden rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+                    >
+                      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)]/70 px-2 py-1 text-[10.5px]">
+                        <span className="inline-flex items-center gap-1 font-medium text-[var(--text-secondary)]">
+                          <Clock className="h-3 w-3 text-[var(--accent-text)]" />
+                          <span>{t('旁路排队中', 'Queued side questions')}</span>
+                          <span className="rounded-full bg-[var(--accent-soft)] px-1.5 font-mono text-[9.5px] font-semibold tabular-nums text-[var(--accent-text)]">
+                            {btwQueue.length}
+                          </span>
+                        </span>
+                      </div>
+                      <div className="stream-scroller max-h-[104px] divide-y divide-[var(--border-hairline)]/60 overflow-y-auto">
+                        {btwQueue.map((item, idx) => {
+                          const qText = (item.question || '').replace(/\s+/g, ' ').trim();
+                          const fileCnt = Array.isArray(item.files) ? item.files.length : 0;
+                          const imgCnt = Array.isArray(item.images) ? item.images.length : 0;
+                          return (
+                            <div
+                              key={item.id}
+                              className="flex items-center gap-1.5 px-2 py-1 text-[11px] hover:bg-[var(--bg-muted)]/45"
+                            >
+                              <span className="shrink-0 font-mono text-[10px] font-semibold tabular-nums text-[var(--text-muted)]">
+                                #{idx + 1}
+                              </span>
+                              <span
+                                title={qText}
+                                className="min-w-0 flex-1 truncate text-[var(--text-primary)]"
+                              >
+                                {qText ||
+                                  (fileCnt > 0
+                                    ? t(`[${fileCnt} 个文件]`, `[${fileCnt} file(s)]`)
+                                    : imgCnt > 0
+                                      ? t(`[${imgCnt} 张图片]`, `[${imgCnt} image(s)]`)
+                                      : t('空提问', 'Empty'))}
+                              </span>
+                              {(fileCnt > 0 || imgCnt > 0) && (
+                                <span className="shrink-0 rounded bg-[var(--bg-muted)] px-1 font-mono text-[9.5px] text-[var(--text-muted)]">
+                                  {fileCnt + imgCnt}
+                                </span>
+                              )}
+                              <button
+                                type="button"
+                                disabled={btwQueueActionId === item.id}
+                                onClick={() => void handleDeleteBtwQueueItem(item.id)}
+                                title={t('移除此条排队', 'Remove queued item')}
+                                aria-label={t('移除此条排队', 'Remove queued item')}
+                                className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-muted)] hover:text-rose-600 disabled:opacity-45 dark:hover:text-rose-400 cursor-pointer"
+                              >
+                                {btwQueueActionId === item.id ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <X className="h-3 w-3" />
+                                )}
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                   {btwPendingImages.length > 0 && (
                     <div className="mb-2 flex flex-wrap items-center gap-1.5">
                       {btwPendingImages.map((file) => {
+                        const isImg = isImageUpload(file);
+                        if (!isImg) {
+                          return (
+                            <span
+                              key={file.path}
+                              title={`${file.name} (${formatFileSize(file.size_bytes)})`}
+                              className="inline-flex max-w-full items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] text-[var(--text-primary)]"
+                            >
+                              <FileCode2 className="h-3 w-3 shrink-0 text-[var(--accent-text)]" />
+                              <span className="max-w-[140px] truncate font-mono">{file.name}</span>
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveBtwImage(file.path)}
+                                title={t('移除文件', 'Remove file')}
+                                aria-label={isEn ? `Remove file ${file.name}` : `移除文件 ${file.name}`}
+                                className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-muted)] hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
+                              >
+                                <X className="h-2.5 w-2.5" />
+                              </button>
+                            </span>
+                          );
+                        }
                         const imgSrc =
                           uploadPreviews[`btw::${file.path}`] ||
                           file.url ||
@@ -13577,23 +15953,39 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                       onKeyDown={(e) => {
                         if (isImeSafeEnter(e)) {
                           e.preventDefault();
-                          void handleSendSideQuestion();
+                          if (btwSending && activeSessionId) {
+                            const mode: 'queue' | 'steer' =
+                              e.ctrlKey || e.metaKey ? 'steer' : 'queue';
+                            void handleEnqueueSideQuestion(mode);
+                          } else {
+                            void handleSendSideQuestion();
+                          }
                         }
                       }}
-                      placeholder={t(
-                        '输入旁路问题（Enter 发送，Ctrl+V 贴图，支持连续追问与无限步数工具执行）…',
-                        'Ask a side question (Enter to send, Ctrl+V to paste image; unlimited steps)...'
-                      )}
-                      className="min-h-[44px] max-h-[120px] w-full resize-none overflow-y-auto bg-transparent px-3 pt-2 pb-1 text-xs leading-4.5 text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+                      placeholder={
+                        btwSending
+                          ? t(
+                              '旁路回答中：Enter 加入排队，Ctrl+Enter 插队发送（可传图片/代码/HAR/日志）…',
+                              'Streaming: Enter to queue, Ctrl+Enter to steer (images, code, HAR & logs supported)...'
+                            )
+                          : t(
+                              '输入旁路问题（Enter 发送，支持贴图及 .py/.json/.har/.log/.md 等文本文件）…',
+                              'Ask a side question (Enter to send; images & .py/.json/.har/.log/.md files supported)...'
+                            )
+                      }
+                      className="min-h-[44px] max-h-[120px] w-full resize-none overflow-y-auto bg-transparent px-3 pt-2 pb-1 text-[16px] leading-4.5 text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none sm:text-xs"
                     />
-                    <div className="flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] px-2 py-1.5">
+                    <div className="flex items-center justify-between gap-1.5 border-t border-[var(--border-hairline)] px-2 py-1.5">
                       <div className="flex min-w-0 items-center gap-1.5">
                         <button
                           type="button"
-                          disabled={btwUploadingImage || btwSending}
+                          disabled={btwUploadingImage}
                           onClick={() => btwFileInputRef.current?.click()}
-                          title={t('上传图片用于旁路识图（也支持 Ctrl+V 贴图）', 'Upload image for side Q&A (or Ctrl+V paste)')}
-                          aria-label={t('上传旁路提问图片', 'Upload side Q&A image')}
+                          title={t(
+                            '上传图片或代码/日志/HAR 文件用于旁路提问（支持 Ctrl+V 或拖拽）',
+                            'Upload image or text/code/HAR/log file (or paste/drop)'
+                          )}
+                          aria-label={t('上传旁路提问附件', 'Upload side Q&A attachment')}
                           className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus:outline-none disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
                         >
                           {btwUploadingImage ? (
@@ -13604,20 +15996,60 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                         </button>
                         <span className="truncate text-[10.5px] text-[var(--text-muted)]">
                           {btwSending
-                            ? t('点击右侧停止可随时中断', 'Click Stop on the right to abort anytime')
-                            : t('Enter 发送 · Ctrl+V 贴图', 'Enter Send · Ctrl+V Paste image')}
+                            ? t('Enter 排队 · Ctrl+Enter 插队', 'Enter Queue · Ctrl+Enter Steer')
+                            : t('Enter 发送 · 支持图片/文本/HAR', 'Enter Send · Image/Code/HAR')}
                         </span>
                       </div>
                       {btwSending ? (
-                        <button
-                          type="button"
-                          onClick={handleStopSideQuestion}
-                          title={t('停止旁路流式输出', 'Stop side stream')}
-                          className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/12 px-2.5 text-xs font-medium text-rose-600 transition-colors hover:bg-rose-500/20 focus:outline-none dark:text-rose-400 cursor-pointer"
-                        >
-                          <Square className="h-2.5 w-2.5 fill-current" />
-                          <span>{t('停止', 'Stop')}</span>
-                        </button>
+                        btwInput.trim() || btwPendingImages.length > 0 ? (
+                          <div className="flex shrink-0 items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={handleStopSideQuestion}
+                              title={t('停止旁路流式输出', 'Stop side stream')}
+                              aria-label={t('停止旁路流式输出', 'Stop side stream')}
+                              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-rose-500/35 bg-rose-500/12 text-rose-600 transition-colors hover:bg-rose-500/20 focus:outline-none dark:text-rose-400 cursor-pointer"
+                            >
+                              <Square className="h-2.5 w-2.5 fill-current" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={btwQueueing || btwUploadingImage}
+                              onClick={() => {
+                                setBtwBusyMode('queue');
+                                void handleEnqueueSideQuestion('queue');
+                              }}
+                              title={t('排队等待当前旁路回答完成后执行 (Enter)', 'Queue after current side answer (Enter)')}
+                              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-[var(--accent-solid)] px-2 text-[11px] font-medium text-[var(--accent-fg)] shadow-xs transition-colors hover:bg-[var(--accent-solid-hover)] disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
+                            >
+                              {btwQueueing ? <Loader2 className="h-3 w-3 animate-spin" /> : <Clock className="h-3 w-3" />}
+                              <span>{t('排队', 'Queue')}</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={btwQueueing || btwUploadingImage}
+                              onClick={() => {
+                                setBtwBusyMode('steer');
+                                void handleEnqueueSideQuestion('steer');
+                              }}
+                              title={t('插队发给当前旁路通道 (Ctrl+Enter)', 'Steer into current side channel (Ctrl+Enter)')}
+                              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-amber-400/55 bg-amber-500/12 px-2 text-[11px] font-medium text-amber-700 transition-colors hover:bg-amber-500/20 disabled:pointer-events-none disabled:opacity-45 dark:border-amber-500/45 dark:text-amber-300 cursor-pointer"
+                            >
+                              <CornerDownRight className="h-3 w-3" />
+                              <span>{t('插队', 'Steer')}</span>
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={handleStopSideQuestion}
+                            title={t('停止旁路流式输出', 'Stop side stream')}
+                            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/12 px-2.5 text-xs font-medium text-rose-600 transition-colors hover:bg-rose-500/20 focus:outline-none dark:text-rose-400 cursor-pointer"
+                          >
+                            <Square className="h-2.5 w-2.5 fill-current" />
+                            <span>{t('停止', 'Stop')}</span>
+                          </button>
+                        )
                       ) : (
                         <button
                           type="button"

@@ -20,6 +20,7 @@ import collections
 import datetime
 import hashlib
 import hmac
+import ipaddress
 import json
 import mimetypes
 import os
@@ -37,8 +38,10 @@ import urllib.request
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional
-from urllib.parse import parse_qs, unquote, urlparse
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, unquote, urlparse, urlsplit
+
+mimetypes.add_type("application/manifest+json", ".webmanifest")
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -922,34 +925,1352 @@ def _probe_target_page(target_url: str) -> Dict[str, Any]:
 
 
 _ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "testserver"})
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1"})
+_WEB_TOKEN_ENV_KEYS = ("REGISTERHUB_API_TOKEN", "AUTOREGISTER_WEB_TOKEN")
+_AUTH_FILE = ROOT_DIR / "data" / "web_auth.json"
+_BIND_HOST = "127.0.0.1"
+
+_SESSION_LOCK = threading.Lock()
+_SESSIONS: Dict[str, float] = {}
+_SESSION_TTL_S = 86400.0 * 7
+_SESSION_TOUCH_INTERVAL_S = 300.0
+_SESSION_LAST_TOUCHED: Dict[str, float] = {}
+_MEM_SESSION_IDS: Dict[str, str] = {}
+_PROCESS_BOOT_ID = secrets.token_hex(8)
+_SESSIONS_FILE_STAT: Optional[Tuple[str, int, int]] = None
+
+_AUTH_LOGIN_LOCK = threading.Lock()
+_AUTH_LOGIN_FAILURES: Dict[str, Tuple[int, float, float]] = {}
+_AUTH_LOGIN_WINDOW_S = 60.0
+_AUTH_LOGIN_MAX_FAILURES = 5
+_AUTH_LOGIN_BLOCK_S = 300.0
+_AUTH_LOGIN_PRUNE_THRESHOLD = 1024
+_AUTH_LOGIN_HARD_CAP = 4096
+
 _STREAM_TICKET_LOCK = threading.Lock()
 _STREAM_TICKETS: Dict[str, float] = {}
+_STREAM_TICKET_TTL_S = 60.0
+
+_QUICK_CODE_LOCK = threading.Lock()
+_QUICK_CODES: Dict[str, float] = {}
+_QUICK_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+_QUICK_CODE_MAX_ACTIVE = 10
+
+_ALLOWED_ORIGINS = [
+    "http://127.0.0.1:18886",
+    "http://localhost:18886",
+    "http://127.0.0.1:5173",
+    "http://localhost:5173",
+]
+_ORIGIN_HOSTNAME_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+)
+_FORWARDED_FOR_RE = re.compile(
+    r'(?:^|[;,\s])for=(?:"\[([^\]]+)\](?::\d+)?"|\[([^\]]+)\](?::\d+)?|"([^;\s",]+)"|([^;\s",]+))(?=[;,\s]|$)',
+    re.I,
+)
+_PUBLIC_API_PATHS = frozenset({
+    "/api/console/meta",
+    "/api/meta",
+    "/api/auth/status",
+    "/api/auth/login",
+    "/api/auth/exchange-quick-code",
+    "/api/auth/setup",
+    "/api/auth/logout",
+})
+_SESSION_FILE_PATH_RE = re.compile(r"^/api/agent/sessions/[A-Za-z0-9_-]+/files/.+$")
 
 
-def _mint_stream_ticket(ttl_s: float = 60.0) -> str:
+class AuthStorageCorruptError(RuntimeError):
+    """data/web_auth.json 损坏或结构残缺时抛出，触发 HTTP 503 Fail-Closed 保护。"""
+
+
+def set_bind_host(host: str) -> None:
+    global _BIND_HOST
+    _BIND_HOST = (host or "127.0.0.1").strip() or "127.0.0.1"
+
+
+def get_bind_host() -> str:
+    return str(_BIND_HOST or "127.0.0.1").strip()
+
+
+def _is_loopback_addr_str(raw: str) -> bool:
+    h = (raw or "").strip().lower()
+    if not h:
+        return False
+    if h in _LOOPBACK_HOSTS:
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(h)
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            ip_obj = ip_obj.ipv4_mapped
+        return bool(ip_obj.is_loopback)
+    except ValueError:
+        return False
+
+
+def is_loopback_bind(host: Optional[str] = None) -> bool:
+    return _is_loopback_addr_str(host if host is not None else get_bind_host())
+
+
+def _handler_bind_host(handler: Any) -> str:
+    srv_obj = getattr(handler, "server", None)
+    bh = getattr(srv_obj, "_bind_host", None)
+    if isinstance(bh, str) and bh.strip():
+        return bh.strip()
+    return get_bind_host()
+
+
+def _get_header_values(headers: Any, name: str) -> List[str]:
+    if headers is None:
+        return []
+    get_all = getattr(headers, "get_all", None)
+    if callable(get_all):
+        return [str(v) for v in (get_all(name) or []) if v is not None]
+    getlist = getattr(headers, "getlist", None)
+    if callable(getlist):
+        return [str(v) for v in (getlist(name) or []) if v is not None]
+    if hasattr(headers, "items"):
+        target = name.lower()
+        vals: List[str] = []
+        for k, v in headers.items():
+            if str(k).lower() == target and v is not None:
+                if isinstance(v, (list, tuple)):
+                    vals.extend(str(item) for item in v if item is not None)
+                else:
+                    vals.append(str(v))
+        return vals
+    getter = getattr(headers, "get", None)
+    if callable(getter):
+        v = getter(name)
+        if v is None:
+            return []
+        return [str(v)]
+    return []
+
+
+def is_loopback_request(handler: Any) -> bool:
+    """结合当前监听地址、TCP 对端地址与反代转发头判定请求是否来自本机真实回环（Fail-Closed）。"""
+    bind_h = _handler_bind_host(handler) if handler is not None else get_bind_host()
+    if not _is_loopback_addr_str(bind_h):
+        return False
+    if handler is None:
+        return True
+    headers = getattr(handler, "headers", None)
+    for raw_xff in _get_header_values(headers, "X-Forwarded-For"):
+        xff = raw_xff.strip()
+        if xff:
+            hops = [seg.strip() for seg in xff.split(",") if seg.strip()]
+            if not hops or any(not _is_loopback_addr_str(h) for h in hops):
+                return False
+    for raw_xri in _get_header_values(headers, "X-Real-IP"):
+        xri = raw_xri.strip()
+        if xri:
+            hops = [seg.strip() for seg in xri.split(",") if seg.strip()]
+            if not hops or any(not _is_loopback_addr_str(h) for h in hops):
+                return False
+    for raw_fwd in _get_header_values(headers, "Forwarded"):
+        fwd = raw_fwd.strip()
+        if fwd:
+            matches = list(_FORWARDED_FOR_RE.finditer(fwd))
+            if not matches:
+                return False
+            for m in matches:
+                raw_ip = next((g for g in m.groups() if g is not None), "")
+                if raw_ip.count(":") == 1:
+                    host_part, port_part = raw_ip.split(":", 1)
+                    cand_ip = host_part if port_part.isdigit() else raw_ip
+                else:
+                    cand_ip = raw_ip
+                if not _is_loopback_addr_str(cand_ip):
+                    return False
+    addr = getattr(handler, "client_address", None)
+    client_host = str(addr[0] if isinstance(addr, (tuple, list)) and addr else "").strip().lower()
+    if not client_host:
+        return False
+    return _is_loopback_addr_str(client_host)
+
+
+def _trust_proxy_enabled() -> bool:
+    return (os.environ.get("AUTOREGISTER_TRUST_PROXY") or "").strip().lower() in {"1", "true", "yes"}
+
+
+def _parse_valid_ip(raw: str) -> Optional[str]:
+    cand = (raw or "").strip().strip('"').strip("'")
+    if not cand:
+        return None
+    if cand.startswith("[") and "]" in cand:
+        cand = cand[1 : cand.index("]")]
+    elif cand.count(":") == 1:
+        host_part, port_part = cand.split(":", 1)
+        if port_part.isdigit():
+            cand = host_part
+    try:
+        ip_obj = ipaddress.ip_address(cand)
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            ip_obj = ip_obj.ipv4_mapped
+        return str(ip_obj)
+    except ValueError:
+        return None
+
+
+def _parse_trusted_proxy_networks() -> List[Any]:
+    raw_env = (os.environ.get("AUTOREGISTER_TRUSTED_PROXIES") or "").strip()
+    if not raw_env:
+        return []
+    nets: List[Any] = []
+    for seg in raw_env.split(","):
+        item = seg.strip()
+        if not item:
+            continue
+        try:
+            if "/" not in item:
+                parsed_item = _parse_valid_ip(item)
+                if parsed_item:
+                    item = parsed_item
+            nets.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            continue
+    return nets
+
+
+def _is_trusted_proxy_peer(ip_str: str) -> bool:
+    raw = (ip_str or "").strip()
+    if not raw:
+        return False
+    if _is_loopback_addr_str(raw):
+        return True
+    parsed = _parse_valid_ip(raw)
+    if not parsed:
+        return False
+    if _is_loopback_addr_str(parsed):
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(parsed)
+    except ValueError:
+        return False
+    for net in _parse_trusted_proxy_networks():
+        if net.version == ip_obj.version and ip_obj in net:
+            return True
+    return False
+
+
+def _extract_client_ip(handler: Any) -> str:
+    """提取真实客户端 IP：仅当 AUTOREGISTER_TRUST_PROXY 开启且直连对端受信任时，从右向左跳过受信任反代跳点解析 XFF。"""
+    if handler is None:
+        return "unknown"
+    addr = getattr(handler, "client_address", None)
+    direct_host = str(addr[0] if isinstance(addr, (tuple, list)) and addr else "").strip()
+    if _trust_proxy_enabled() and _is_trusted_proxy_peer(direct_host):
+        headers = getattr(handler, "headers", None)
+        xff_hops: List[str] = []
+        for raw_val in _get_header_values(headers, "X-Forwarded-For"):
+            for seg in raw_val.split(","):
+                seg_clean = seg.strip()
+                if seg_clean:
+                    xff_hops.append(seg_clean)
+        for hop in reversed(xff_hops):
+            parsed = _parse_valid_ip(hop)
+            if not parsed or _is_trusted_proxy_peer(parsed):
+                continue
+            return parsed
+        xri_hops: List[str] = []
+        for raw_val in _get_header_values(headers, "X-Real-IP"):
+            for seg in raw_val.split(","):
+                seg_clean = seg.strip()
+                if seg_clean:
+                    xri_hops.append(seg_clean)
+        for hop in reversed(xri_hops):
+            parsed = _parse_valid_ip(hop)
+            if not parsed or _is_trusted_proxy_peer(parsed):
+                continue
+            return parsed
+    if not direct_host:
+        return "unknown"
+    parsed_direct = _parse_valid_ip(direct_host)
+    if parsed_direct:
+        return parsed_direct
+    return re.sub(r"[\x00-\x1f\x7f<>\"'`\s]+", "", direct_host).lower()[:64] or "unknown"
+
+
+def _sanitize_ip_hint(raw: Optional[str]) -> str:
+    clean = re.sub(r"[\x00-\x1f\x7f<>\"'`]+", "", str(raw or "")).strip()
+    if not clean or clean.lower() == "unknown":
+        return "unknown"
+    parsed = _parse_valid_ip(clean)
+    if parsed:
+        ip_obj = ipaddress.ip_address(parsed)
+        if ip_obj.is_loopback:
+            return str(ip_obj)
+        if isinstance(ip_obj, ipaddress.IPv4Address):
+            parts = str(ip_obj).split(".")
+            return f"{parts[0]}.{parts[1]}.{parts[2]}.*"
+        hextets = ip_obj.exploded.split(":")
+        return f"{hextets[0].lstrip('0') or '0'}:{hextets[1].lstrip('0') or '0'}:{hextets[2].lstrip('0') or '0'}::*"
+    safe = re.sub(r"[^A-Za-z0-9._:-]+", "", clean)
+    return safe[:45] or "unknown"
+
+
+def _sanitize_device_label(label: Any) -> str:
+    clean = re.sub(r"[\x00-\x1f\x7f<>\"'`]+", " ", str(label or ""))
+    clean = re.sub(r"\s+", " ", clean).strip()
+    return clean[:60] if clean else "Unknown Device"
+
+
+def _parse_device_label(user_agent: Optional[str]) -> str:
+    raw = re.sub(r"[\x00-\x1f\x7f<>\"'`]+", " ", str(user_agent or "")).strip()
+    if not raw:
+        return "Unknown Device"
+    low = raw.lower()
+    os_name = ""
+    if "iphone" in low:
+        os_name = "iPhone"
+    elif "ipad" in low:
+        os_name = "iPad"
+    elif "android" in low:
+        os_name = "Android"
+    elif "windows" in low:
+        os_name = "Windows"
+    elif "macintosh" in low or "mac os x" in low:
+        os_name = "macOS"
+    elif "cros" in low:
+        os_name = "ChromeOS"
+    elif "linux" in low:
+        os_name = "Linux"
+    browser = ""
+    if any(k in low for k in ("edg/", "edga/", "edgios/", "edge/")):
+        browser = "Edge"
+    elif "opr/" in low or "opera" in low:
+        browser = "Opera"
+    elif "firefox/" in low or "fxios/" in low:
+        browser = "Firefox"
+    elif "micromessenger" in low:
+        browser = "WeChat"
+    elif "chrome/" in low or "crios/" in low:
+        browser = "Chrome"
+    elif "safari/" in low:
+        browser = "Safari"
+    elif "curl/" in low:
+        browser = "curl"
+    elif "python-requests" in low or "urllib" in low:
+        browser = "Python"
+    if os_name and browser:
+        return _sanitize_device_label(f"{os_name} · {browser}")
+    return _sanitize_device_label(os_name or browser or "Unknown Device")
+
+
+def _validate_origin_item(raw: str) -> Optional[str]:
+    """严格校验单个 CORS Origin：仅允许 http(s)://host[:port]，拒绝通配符 *、路径、查询串与 userinfo。"""
+    item = (raw or "").strip()
+    if not item or "*" in item or "?" in item or "#" in item:
+        return None
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in item):
+        return None
+    parsed = urlsplit(item)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return None
+    if parsed.path or parsed.query or parsed.fragment:
+        return None
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return None
+    if not parsed.netloc or parsed.netloc.endswith(":"):
+        return None
+    hostname = parsed.hostname
+    if not hostname:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    host_low = hostname.lower()
+    if ":" in host_low:
+        try:
+            ipaddress.ip_address(host_low)
+        except ValueError:
+            return None
+        if not parsed.netloc.startswith("["):
+            return None
+        host_fmt = f"[{host_low}]"
+    else:
+        if len(host_low) > 253 or not _ORIGIN_HOSTNAME_RE.fullmatch(host_low):
+            return None
+        if all(part.isdigit() for part in host_low.split(".")):
+            try:
+                ipaddress.IPv4Address(host_low)
+            except ValueError:
+                return None
+        host_fmt = host_low
+    return f"{scheme}://{host_fmt}:{port}" if port is not None else f"{scheme}://{host_fmt}"
+
+
+def _resolve_allowed_origins() -> List[str]:
+    merged: List[str] = []
+    seen: set[str] = set()
+    for base in _ALLOWED_ORIGINS:
+        if base not in seen:
+            seen.add(base)
+            merged.append(base)
+    raw_env = os.environ.get("AUTOREGISTER_ALLOWED_ORIGINS", "")
+    for seg in raw_env.split(","):
+        s = seg.strip()
+        if not s:
+            continue
+        valid = _validate_origin_item(s)
+        if valid and valid not in seen:
+            seen.add(valid)
+            merged.append(valid)
+    return merged
+
+
+def _validate_host_header(raw_host: str) -> Optional[Tuple[str, Optional[int]]]:
+    """校验 HTTP Host 头语法，返回 (normalized_hostname, optional_port)；非法返回 None。"""
+    val = (raw_host or "").strip()
+    if not val or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in val):
+        return None
+    if any(ch in val for ch in ("/", "?", "#", "@", "\\", "*")):
+        return None
+    if val.endswith(":"):
+        return None
+    parsed = urlsplit(f"http://{val}")
+    if parsed.path or parsed.query or parsed.fragment or parsed.username is not None or parsed.password is not None:
+        return None
+    hostname = parsed.hostname
+    if not hostname:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    host_low = hostname.lower()
+    if ":" in host_low:
+        try:
+            ipaddress.ip_address(host_low)
+        except ValueError:
+            return None
+        if not val.startswith("["):
+            return None
+        return host_low, port
+    if len(host_low) > 253 or not _ORIGIN_HOSTNAME_RE.fullmatch(host_low):
+        return None
+    if all(part.isdigit() for part in host_low.split(".")):
+        try:
+            ipaddress.IPv4Address(host_low)
+        except ValueError:
+            return None
+    return host_low, port
+
+
+def get_auth_file() -> Path:
+    return Path(_AUTH_FILE)
+
+
+def _get_sessions_file() -> Path:
+    return get_auth_file().with_name("web_sessions.json")
+
+
+def _get_quick_codes_file() -> Path:
+    return get_auth_file().with_name("web_quick_codes.json")
+
+
+def _get_stream_tickets_file() -> Path:
+    return get_auth_file().with_name("web_stream_tickets.json")
+
+
+def _configured_web_token() -> str:
+    for key in _WEB_TOKEN_ENV_KEYS:
+        val = (os.environ.get(key) or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _hash_password(password: str, salt: str) -> str:
+    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000).hex()
+
+
+def _verify_password(password: str, salt: str, expected_hash: str) -> bool:
+    if not password or not salt or not expected_hash:
+        return False
+    return secrets.compare_digest(_hash_password(password, salt), expected_hash)
+
+
+def _load_auth_config() -> Optional[Dict[str, Any]]:
+    auth_file = get_auth_file()
+    if not auth_file.exists():
+        return None
+    try:
+        data = json.loads(auth_file.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise AuthStorageCorruptError(f"鉴权配置文件损坏，已触发安全拒绝: {auth_file}") from exc
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("salt"), str)
+        or not isinstance(data.get("hash"), str)
+        or not data["salt"].strip()
+        or not data["hash"].strip()
+    ):
+        raise AuthStorageCorruptError(f"鉴权配置文件结构不完整，已触发安全拒绝: {auth_file}")
+    return data
+
+
+def _save_auth_config(rec: Dict[str, Any]) -> None:
+    from core.locks import atomic_write_text_safe
+
+    auth_file = get_auth_file()
+    auth_file.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text_safe(auth_file, json.dumps(rec, indent=2, ensure_ascii=False))
+
+
+def ensure_remote_bootstrap_password(host: str) -> Optional[str]:
+    """非回环首次无头启动且尚未设密时，原子生成一次高熵 16 位引导密码并标记 must_change=True。"""
+    from core.locks import interprocess_file_lock
+
+    clean_host = (host or "").strip().lower()
+    if not clean_host or clean_host in _LOOPBACK_HOSTS or _is_loopback_addr_str(clean_host):
+        return None
+    if _configured_web_token():
+        return None
+    auth_file = get_auth_file()
+    auth_file.parent.mkdir(parents=True, exist_ok=True)
+    with interprocess_file_lock(auth_file):
+        if _configured_web_token():
+            return None
+        if _load_auth_config() is not None:
+            return None
+        plain = secrets.token_urlsafe(12)
+        salt = secrets.token_hex(16)
+        rec: Dict[str, Any] = {
+            "salt": salt,
+            "hash": _hash_password(plain, salt),
+            "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "must_change": True,
+            "bootstrap_generated": True,
+        }
+        _save_auth_config(rec)
+        return plain
+
+
+def _is_auth_initialized() -> bool:
+    return bool(_configured_web_token()) or (_load_auth_config() is not None)
+
+
+def _verify_master_password(candidate: str) -> bool:
+    if not candidate:
+        return False
+    env_tok = _configured_web_token()
+    if env_tok:
+        return secrets.compare_digest(candidate, env_tok)
+    rec = _load_auth_config()
+    return bool(rec and _verify_password(candidate, rec["salt"], rec["hash"]))
+
+
+def _auth_login_client_key(handler: Any) -> str:
+    host = _extract_client_ip(handler).strip().lower() or "unknown"
+    bh = (_handler_bind_host(handler) if handler is not None else get_bind_host()).lower()
+    return f"{bh}|{host}"
+
+
+def _prune_auth_login_failures_locked(now: float) -> None:
+    if len(_AUTH_LOGIN_FAILURES) <= _AUTH_LOGIN_PRUNE_THRESHOLD:
+        return
+    expired = [
+        k
+        for k, (_cnt, started, blocked_until) in _AUTH_LOGIN_FAILURES.items()
+        if blocked_until <= now and (now - started) >= _AUTH_LOGIN_WINDOW_S
+    ]
+    for k in expired:
+        _AUTH_LOGIN_FAILURES.pop(k, None)
+    if len(_AUTH_LOGIN_FAILURES) > _AUTH_LOGIN_HARD_CAP:
+        overflow = len(_AUTH_LOGIN_FAILURES) - _AUTH_LOGIN_HARD_CAP
+        ordered = sorted(_AUTH_LOGIN_FAILURES.items(), key=lambda kv: (kv[1][2] > now, kv[1][2], kv[1][1]))
+        for k, _ in ordered[:overflow]:
+            _AUTH_LOGIN_FAILURES.pop(k, None)
+
+
+def auth_login_retry_after(handler: Any) -> int:
     now = time.monotonic()
-    tok = secrets.token_urlsafe(24)
+    key = _auth_login_client_key(handler)
+    with _AUTH_LOGIN_LOCK:
+        _prune_auth_login_failures_locked(now)
+        rec = _AUTH_LOGIN_FAILURES.get(key)
+        if rec is None:
+            return 0
+        _count, window_started, blocked_until = rec
+        if blocked_until > now:
+            return max(1, int(blocked_until - now + 0.999))
+        if now - window_started >= _AUTH_LOGIN_WINDOW_S:
+            _AUTH_LOGIN_FAILURES.pop(key, None)
+        return 0
+
+
+def record_auth_login_failure(handler: Any) -> int:
+    now = time.monotonic()
+    key = _auth_login_client_key(handler)
+    with _AUTH_LOGIN_LOCK:
+        count, started, blocked_until = _AUTH_LOGIN_FAILURES.get(key, (0, now, 0.0))
+        if now - started >= _AUTH_LOGIN_WINDOW_S:
+            count, started, blocked_until = 0, now, 0.0
+        count += 1
+        if count >= _AUTH_LOGIN_MAX_FAILURES:
+            blocked_until = now + _AUTH_LOGIN_BLOCK_S
+        _AUTH_LOGIN_FAILURES[key] = (count, started, blocked_until)
+        _prune_auth_login_failures_locked(now)
+        return max(1, int(blocked_until - now + 0.999)) if blocked_until > now else 0
+
+
+def clear_auth_login_failures(handler: Any) -> None:
+    with _AUTH_LOGIN_LOCK:
+        _AUTH_LOGIN_FAILURES.pop(_auth_login_client_key(handler), None)
+
+
+def reset_auth_login_failures() -> None:
+    with _AUTH_LOGIN_LOCK:
+        _AUTH_LOGIN_FAILURES.clear()
+
+
+def _token_digest(tok: str) -> str:
+    return hashlib.sha256(tok.encode("utf-8")).hexdigest()
+
+
+def _clamp_remember_days(remember_days: Any) -> int:
+    try:
+        days = int(remember_days)
+    except (TypeError, ValueError):
+        return 7
+    return max(1, min(30, days))
+
+
+def _new_session_id() -> str:
+    return f"ses_{secrets.token_hex(5)}"
+
+
+def _normalize_session_entry(raw_entry: Any, now: float) -> Tuple[Optional[Dict[str, Any]], bool]:
+    if not isinstance(raw_entry, dict):
+        return None, True
+    try:
+        exp = float(raw_entry.get("exp") or 0.0)
+    except (TypeError, ValueError):
+        return None, True
+    if exp <= now:
+        return None, True
+    mutated = False
+    sid = str(raw_entry.get("id") or "").strip()
+    if not sid:
+        sid = _new_session_id()
+        mutated = True
+    try:
+        created_at = float(raw_entry.get("created_at") or now)
+    except (TypeError, ValueError):
+        created_at = now
+        mutated = True
+    try:
+        last_seen_at = float(raw_entry.get("last_seen_at") or created_at)
+    except (TypeError, ValueError):
+        last_seen_at = created_at
+        mutated = True
+    remember_days = _clamp_remember_days(raw_entry.get("remember_days", 7))
+    device_label = _sanitize_device_label(raw_entry.get("device_label"))
+    ip_hint = re.sub(r"[\x00-\x1f\x7f<>\"'`]+", "", str(raw_entry.get("ip_hint") or "unknown")).strip()[:64] or "unknown"
+    try:
+        pid = int(raw_entry.get("pid") or 0)
+    except (TypeError, ValueError):
+        pid = 0
+        mutated = True
+    boot_id = re.sub(r"[^A-Za-z0-9._-]+", "", str(raw_entry.get("boot_id") or "")).strip()[:32]
+    return {
+        "id": sid,
+        "exp": exp,
+        "created_at": created_at,
+        "last_seen_at": last_seen_at,
+        "remember_days": remember_days,
+        "device_label": device_label,
+        "ip_hint": ip_hint,
+        "pid": pid,
+        "boot_id": boot_id,
+    }, mutated
+
+
+def _stat_sessions_file(sf: Path) -> Optional[Tuple[str, int, int]]:
+    try:
+        st = sf.stat()
+        return (str(sf), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
+
+
+def _sync_mem_after_disk_locked(
+    disk_entries: Optional[Dict[str, Dict[str, Any]]],
+    pre_stat: Optional[Tuple[str, int, int]],
+    post_stat: Optional[Tuple[str, int, int]],
+    sf: Path,
+) -> None:
+    global _SESSIONS_FILE_STAT
+    last_stat = _SESSIONS_FILE_STAT
+    external_changed = (pre_stat is not None and pre_stat != last_stat) or (
+        pre_stat is None and last_stat is not None and last_stat[0] == str(sf)
+    )
+    if external_changed and disk_entries is not None:
+        for t in list(_SESSIONS.keys()):
+            d = _token_digest(t)
+            if d not in disk_entries:
+                _SESSIONS.pop(t, None)
+                _SESSION_LAST_TOUCHED.pop(d, None)
+                _MEM_SESSION_IDS.pop(d, None)
+    _SESSIONS_FILE_STAT = post_stat
+
+
+def _load_persisted_session_entries_unlocked(sf: Path, now: float) -> Tuple[Dict[str, Dict[str, Any]], bool]:
+    if not sf.exists():
+        return {}, False
+    try:
+        loaded = json.loads(sf.read_text(encoding="utf-8"))
+    except Exception:
+        return {}, False
+    raw_entries = loaded.get("entries") if isinstance(loaded, dict) and isinstance(loaded.get("entries"), dict) else {}
+    cleaned: Dict[str, Dict[str, Any]] = {}
+    dirty = False
+    for k, v in raw_entries.items():
+        norm, mutated = _normalize_session_entry(v, now)
+        if norm is None:
+            dirty = True
+            continue
+        if mutated:
+            dirty = True
+        cleaned[str(k)] = norm
+    return cleaned, dirty
+
+
+def _read_sessions_file_snapshot(
+    sf: Path,
+    now: float,
+) -> Optional[Tuple[Dict[str, Dict[str, Any]], Optional[Tuple[str, int, int]]]]:
+    from core.locks import interprocess_file_lock
+
+    for attempt in range(3):
+        try:
+            with interprocess_file_lock(sf, timeout=2.0):
+                cur_stat = _stat_sessions_file(sf)
+                if cur_stat is None:
+                    return {}, None
+                entries, _ = _load_persisted_session_entries_unlocked(sf, now)
+                return entries, cur_stat
+        except PermissionError:
+            if attempt < 2:
+                time.sleep(0.02)
+                continue
+            return None
+        except Exception:
+            return None
+    return None
+
+
+def _maybe_touch_session_last_seen(digest: str, now: float) -> None:
+    from core.locks import atomic_write_text_safe, interprocess_file_lock
+
+    with _SESSION_LOCK:
+        prev = _SESSION_LAST_TOUCHED.get(digest)
+        if prev is not None and (now - prev) < _SESSION_TOUCH_INTERVAL_S:
+            return
+    sf = _get_sessions_file()
+    if not sf.exists():
+        with _SESSION_LOCK:
+            _SESSION_LAST_TOUCHED[digest] = now
+        return
+    try:
+        with interprocess_file_lock(sf):
+            pre_stat = _stat_sessions_file(sf)
+            cleaned, dirty = _load_persisted_session_entries_unlocked(sf, now)
+            rec = cleaned.get(digest)
+            if rec is not None:
+                rec["last_seen_at"] = now
+                dirty = True
+            if dirty:
+                atomic_write_text_safe(sf, json.dumps({"entries": cleaned}, ensure_ascii=False))
+            post_stat = _stat_sessions_file(sf)
+            with _SESSION_LOCK:
+                _sync_mem_after_disk_locked(cleaned, pre_stat, post_stat, sf)
+                if rec is not None:
+                    _SESSION_LAST_TOUCHED[digest] = now
+    except Exception:
+        pass
+
+
+def _clear_stream_tickets() -> None:
+    from core.locks import atomic_write_text_safe, interprocess_file_lock
+
+    sf = _get_stream_tickets_file()
+    try:
+        with interprocess_file_lock(sf):
+            if sf.exists():
+                atomic_write_text_safe(sf, json.dumps({}, ensure_ascii=False))
+            with _STREAM_TICKET_LOCK:
+                _STREAM_TICKETS.clear()
+    except Exception as exc:
+        with _STREAM_TICKET_LOCK:
+            _STREAM_TICKETS.clear()
+        raise RuntimeError(f"清理流票据失败: {exc}") from exc
+
+
+def _clear_quick_codes() -> None:
+    from core.locks import atomic_write_text_safe, interprocess_file_lock
+
+    qf = _get_quick_codes_file()
+    try:
+        with interprocess_file_lock(qf):
+            if qf.exists():
+                atomic_write_text_safe(qf, json.dumps({"entries": {}}, ensure_ascii=False))
+            with _QUICK_CODE_LOCK:
+                _QUICK_CODES.clear()
+    except Exception as exc:
+        with _QUICK_CODE_LOCK:
+            _QUICK_CODES.clear()
+        raise RuntimeError(f"清理快捷登录码失败: {exc}") from exc
+
+
+def _issue_session_token(*, remember_days: int = 7, handler: Any = None) -> str:
+    from core.locks import atomic_write_text_safe, interprocess_file_lock
+
+    days = _clamp_remember_days(remember_days)
+    tok = secrets.token_urlsafe(32)
+    now = time.time()
+    exp = now + days * 86400.0
+    digest = _token_digest(tok)
+    ua = ""
+    if handler is not None:
+        ua_vals = _get_header_values(getattr(handler, "headers", None), "User-Agent")
+        ua = ua_vals[0] if ua_vals else ""
+    device_label = _parse_device_label(ua)
+    ip_hint = _extract_client_ip(handler)
+    sid = _new_session_id()
+    sf = _get_sessions_file()
+    sf.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with interprocess_file_lock(sf):
+            pre_stat = _stat_sessions_file(sf)
+            cleaned, _ = _load_persisted_session_entries_unlocked(sf, now)
+            cleaned[digest] = {
+                "id": sid,
+                "exp": float(exp),
+                "created_at": float(now),
+                "last_seen_at": float(now),
+                "remember_days": days,
+                "device_label": _sanitize_device_label(device_label),
+                "ip_hint": re.sub(r"[\x00-\x1f\x7f<>\"'`]+", "", str(ip_hint or "unknown")).strip()[:64] or "unknown",
+                "pid": os.getpid(),
+                "boot_id": _PROCESS_BOOT_ID,
+            }
+            atomic_write_text_safe(sf, json.dumps({"entries": cleaned}, ensure_ascii=False))
+            post_stat = _stat_sessions_file(sf)
+            with _SESSION_LOCK:
+                for k in [sk for sk, s_exp in _SESSIONS.items() if s_exp <= now]:
+                    del _SESSIONS[k]
+                _sync_mem_after_disk_locked(cleaned, pre_stat, post_stat, sf)
+                _SESSIONS[tok] = exp
+                _SESSION_LAST_TOUCHED[digest] = now
+    except Exception as exc:
+        raise RuntimeError(f"签发会话持久化写入失败: {exc}") from exc
+    return tok
+
+
+def get_session_remember_days(tok: str, default: int = 7) -> int:
+    fallback = _clamp_remember_days(default)
+    if not tok:
+        return fallback
+    now = time.time()
+    digest = _token_digest(tok)
+    sf = _get_sessions_file()
+    if sf.exists():
+        snap = _read_sessions_file_snapshot(sf, now)
+        if snap is not None:
+            rec = snap[0].get(digest)
+            if isinstance(rec, dict) and rec.get("remember_days") is not None:
+                return _clamp_remember_days(rec.get("remember_days"))
+    with _SESSION_LOCK:
+        s_exp = _SESSIONS.get(tok, 0.0)
+    if s_exp > now:
+        return max(1, min(30, int(round((s_exp - now) / 86400.0))))
+    return fallback
+
+
+def _revoke_session_token(tok: str) -> None:
+    from core.locks import atomic_write_text_safe, interprocess_file_lock
+
+    if not tok:
+        return
+    digest = _token_digest(tok)
+    sf = _get_sessions_file()
+    try:
+        with interprocess_file_lock(sf):
+            pre_stat = _stat_sessions_file(sf)
+            cleaned: Optional[Dict[str, Dict[str, Any]]] = None
+            if sf.exists():
+                now = time.time()
+                cleaned, dirty = _load_persisted_session_entries_unlocked(sf, now)
+                if digest in cleaned:
+                    cleaned.pop(digest, None)
+                    dirty = True
+                if dirty:
+                    atomic_write_text_safe(sf, json.dumps({"entries": cleaned}, ensure_ascii=False))
+            post_stat = _stat_sessions_file(sf)
+            with _SESSION_LOCK:
+                _SESSIONS.pop(tok, None)
+                _SESSION_LAST_TOUCHED.pop(digest, None)
+                _MEM_SESSION_IDS.pop(digest, None)
+                _sync_mem_after_disk_locked(cleaned, pre_stat, post_stat, sf)
+    except Exception as exc:
+        with _SESSION_LOCK:
+            _SESSIONS.pop(tok, None)
+            _SESSION_LAST_TOUCHED.pop(digest, None)
+            _MEM_SESSION_IDS.pop(digest, None)
+        raise RuntimeError(f"吊销会话持久化写入失败: {exc}") from exc
+
+
+def _clear_all_sessions() -> None:
+    from core.locks import atomic_write_text_safe, interprocess_file_lock
+
+    global _SESSIONS_FILE_STAT
+    sf = _get_sessions_file()
+    try:
+        with interprocess_file_lock(sf):
+            if sf.exists():
+                atomic_write_text_safe(sf, json.dumps({"entries": {}}, ensure_ascii=False))
+            post_stat = _stat_sessions_file(sf)
+            with _SESSION_LOCK:
+                _SESSIONS.clear()
+                _SESSION_LAST_TOUCHED.clear()
+                _MEM_SESSION_IDS.clear()
+                _SESSIONS_FILE_STAT = post_stat
+    except Exception as exc:
+        with _SESSION_LOCK:
+            _SESSIONS.clear()
+            _SESSION_LAST_TOUCHED.clear()
+            _MEM_SESSION_IDS.clear()
+            _SESSIONS_FILE_STAT = None
+        raise RuntimeError(f"清空会话持久化存储失败: {exc}") from exc
+    _clear_stream_tickets()
+    _clear_quick_codes()
+
+
+def _verify_session_token(tok: str) -> bool:
+    global _SESSIONS_FILE_STAT
+    if not tok:
+        return False
+    now = time.time()
+    digest = _token_digest(tok)
+    sf = _get_sessions_file()
+    in_mem_valid = False
+    last_stat: Optional[Tuple[str, int, int]] = None
+    with _SESSION_LOCK:
+        exp = _SESSIONS.get(tok, 0.0)
+        if exp > now:
+            in_mem_valid = True
+            last_stat = _SESSIONS_FILE_STAT
+        elif tok in _SESSIONS:
+            del _SESSIONS[tok]
+            _SESSION_LAST_TOUCHED.pop(digest, None)
+            _MEM_SESSION_IDS.pop(digest, None)
+
+    if in_mem_valid:
+        cur_stat = _stat_sessions_file(sf)
+        if cur_stat is not None and cur_stat == last_stat:
+            _maybe_touch_session_last_seen(digest, now)
+            return True
+        if cur_stat is None and (last_stat is None or last_stat[0] != str(sf)):
+            return True
+        snap = _read_sessions_file_snapshot(sf, now)
+        if snap is None:
+            return False
+        disk_entries, snap_stat = snap
+        with _SESSION_LOCK:
+            for t in list(_SESSIONS.keys()):
+                d = _token_digest(t)
+                if d not in disk_entries:
+                    _SESSIONS.pop(t, None)
+                    _SESSION_LAST_TOUCHED.pop(d, None)
+                    _MEM_SESSION_IDS.pop(d, None)
+            _SESSIONS_FILE_STAT = snap_stat
+            still_valid = _SESSIONS.get(tok, 0.0) > now
+        if not still_valid:
+            return False
+        _maybe_touch_session_last_seen(digest, now)
+        return True
+
+    if not sf.exists():
+        return False
+    snap = _read_sessions_file_snapshot(sf, now)
+    if snap is None:
+        return False
+    disk_entries, snap_stat = snap
+    rec = disk_entries.get(digest)
+    if isinstance(rec, dict):
+        f_exp = float(rec.get("exp") or 0.0)
+        f_pid = int(rec.get("pid") or 0)
+        f_boot_id = str(rec.get("boot_id") or "")
+        if f_exp > now and (f_pid != os.getpid() or (bool(f_boot_id) and f_boot_id != _PROCESS_BOOT_ID)):
+            with _SESSION_LOCK:
+                for t in list(_SESSIONS.keys()):
+                    d = _token_digest(t)
+                    if d not in disk_entries:
+                        _SESSIONS.pop(t, None)
+                        _SESSION_LAST_TOUCHED.pop(d, None)
+                        _MEM_SESSION_IDS.pop(d, None)
+                _SESSIONS[tok] = f_exp
+                _SESSIONS_FILE_STAT = snap_stat
+            _maybe_touch_session_last_seen(digest, now)
+            return True
+    return False
+
+
+def list_active_sessions(current_token: str = "") -> List[Dict[str, Any]]:
+    from core.locks import atomic_write_text_safe, interprocess_file_lock
+
+    now = time.time()
+    current_digest = _token_digest(current_token) if current_token else ""
+    sf = _get_sessions_file()
+    entries: Dict[str, Dict[str, Any]] = {}
+    try:
+        with interprocess_file_lock(sf):
+            pre_stat = _stat_sessions_file(sf)
+            entries, dirty = _load_persisted_session_entries_unlocked(sf, now)
+            if dirty:
+                atomic_write_text_safe(sf, json.dumps({"entries": entries}, ensure_ascii=False))
+            post_stat = _stat_sessions_file(sf)
+            with _SESSION_LOCK:
+                for k in [sk for sk, s_exp in _SESSIONS.items() if s_exp <= now]:
+                    del _SESSIONS[k]
+                _sync_mem_after_disk_locked(entries if sf.exists() else None, pre_stat, post_stat, sf)
+                for tok, s_exp in list(_SESSIONS.items()):
+                    if s_exp <= now:
+                        continue
+                    d = _token_digest(tok)
+                    if d not in entries:
+                        sid = _MEM_SESSION_IDS.setdefault(d, _new_session_id())
+                        entries[d] = {
+                            "id": sid,
+                            "exp": float(s_exp),
+                            "created_at": now,
+                            "last_seen_at": _SESSION_LAST_TOUCHED.get(d, now),
+                            "remember_days": max(1, min(30, int(round((s_exp - now) / 86400.0)))),
+                            "device_label": "Unknown Device",
+                            "ip_hint": "127.0.0.1",
+                            "pid": os.getpid(),
+                            "boot_id": _PROCESS_BOOT_ID,
+                        }
+    except Exception:
+        entries = {}
+        with _SESSION_LOCK:
+            for tok, s_exp in list(_SESSIONS.items()):
+                if s_exp <= now:
+                    continue
+                d = _token_digest(tok)
+                if d not in entries:
+                    sid = _MEM_SESSION_IDS.setdefault(d, _new_session_id())
+                    entries[d] = {
+                        "id": sid,
+                        "exp": float(s_exp),
+                        "created_at": now,
+                        "last_seen_at": _SESSION_LAST_TOUCHED.get(d, now),
+                        "remember_days": max(1, min(30, int(round((s_exp - now) / 86400.0)))),
+                        "device_label": "Unknown Device",
+                        "ip_hint": "127.0.0.1",
+                        "pid": os.getpid(),
+                        "boot_id": _PROCESS_BOOT_ID,
+                    }
+
+    items: List[Dict[str, Any]] = []
+    for digest, rec in entries.items():
+        items.append({
+            "id": str(rec["id"]),
+            "created_at": float(rec["created_at"]),
+            "last_seen_at": float(rec["last_seen_at"]),
+            "exp": float(rec["exp"]),
+            "expires_at": float(rec["exp"]),
+            "remember_days": int(rec["remember_days"]),
+            "device_label": _sanitize_device_label(rec.get("device_label")),
+            "ip_hint": _sanitize_ip_hint(rec.get("ip_hint")),
+            "is_current": bool(current_digest and digest == current_digest),
+        })
+    items.sort(key=lambda x: (not x["is_current"], -x["last_seen_at"], -x["created_at"]))
+    return items
+
+
+def revoke_session_by_id(session_id: str) -> bool:
+    from core.locks import atomic_write_text_safe, interprocess_file_lock
+
+    sid = (session_id or "").strip()
+    if not sid:
+        return False
+    now = time.time()
+    target_digest: Optional[str] = None
+    sf = _get_sessions_file()
+    try:
+        with interprocess_file_lock(sf):
+            pre_stat = _stat_sessions_file(sf)
+            entries, dirty = _load_persisted_session_entries_unlocked(sf, now)
+            for digest, rec in list(entries.items()):
+                if rec.get("id") == sid:
+                    target_digest = digest
+                    entries.pop(digest, None)
+                    dirty = True
+                    break
+            if dirty:
+                atomic_write_text_safe(sf, json.dumps({"entries": entries}, ensure_ascii=False))
+            post_stat = _stat_sessions_file(sf)
+            with _SESSION_LOCK:
+                if target_digest is None:
+                    for d, mem_sid in list(_MEM_SESSION_IDS.items()):
+                        if mem_sid == sid:
+                            target_digest = d
+                            break
+                if target_digest is not None:
+                    for tok in [t for t in _SESSIONS if _token_digest(t) == target_digest]:
+                        _SESSIONS.pop(tok, None)
+                    _SESSION_LAST_TOUCHED.pop(target_digest, None)
+                    _MEM_SESSION_IDS.pop(target_digest, None)
+                _sync_mem_after_disk_locked(entries if sf.exists() else None, pre_stat, post_stat, sf)
+    except Exception as exc:
+        raise RuntimeError(f"吊销设备会话失败: {exc}") from exc
+    return target_digest is not None
+
+
+def revoke_all_sessions(*, keep_token: str = "") -> int:
+    from core.locks import atomic_write_text_safe, interprocess_file_lock
+
+    global _SESSIONS_FILE_STAT
+    now = time.time()
+    keep_digest = _token_digest(keep_token) if keep_token else ""
+    sf = _get_sessions_file()
+    revoked_digests: set[str] = set()
+    try:
+        with interprocess_file_lock(sf):
+            entries, _ = _load_persisted_session_entries_unlocked(sf, now)
+            with _SESSION_LOCK:
+                for k in [sk for sk, s_exp in _SESSIONS.items() if s_exp <= now]:
+                    del _SESSIONS[k]
+                mem_by_digest: Dict[str, List[str]] = {}
+                for tok in list(_SESSIONS.keys()):
+                    mem_by_digest.setdefault(_token_digest(tok), []).append(tok)
+                all_active = set(entries.keys()) | set(mem_by_digest.keys())
+                keep_valid = bool(keep_digest and keep_digest in all_active)
+                kept_entries = {keep_digest: entries[keep_digest]} if (keep_valid and keep_digest in entries) else {}
+                for d in all_active:
+                    if keep_valid and d == keep_digest:
+                        continue
+                    revoked_digests.add(d)
+            if sf.exists() or kept_entries:
+                atomic_write_text_safe(sf, json.dumps({"entries": kept_entries}, ensure_ascii=False))
+            post_stat = _stat_sessions_file(sf)
+            with _SESSION_LOCK:
+                for d in revoked_digests:
+                    for tok in [t for t in _SESSIONS if _token_digest(t) == d]:
+                        _SESSIONS.pop(tok, None)
+                    _SESSION_LAST_TOUCHED.pop(d, None)
+                    _MEM_SESSION_IDS.pop(d, None)
+                _SESSIONS_FILE_STAT = post_stat
+    except Exception as exc:
+        raise RuntimeError(f"批量吊销会话失败: {exc}") from exc
+    _clear_stream_tickets()
+    _clear_quick_codes()
+    return len(revoked_digests)
+
+
+def issue_quick_login_code(*, ttl_s: float = 120.0, created_by_ip: str = "") -> Tuple[str, int, int]:
+    from core.locks import atomic_write_text_safe, interprocess_file_lock
+
+    ttl_val = max(0.01, min(600.0, float(ttl_s)))
+    raw = "".join(secrets.choice(_QUICK_CODE_ALPHABET) for _ in range(16))
+    formatted = f"{raw[0:4]}-{raw[4:8]}-{raw[8:12]}-{raw[12:16]}"
+    digest = _token_digest(raw)
+    now = time.time()
+    exp = now + ttl_val
+    qf = _get_quick_codes_file()
+    qf.parent.mkdir(parents=True, exist_ok=True)
+    safe_ip = _sanitize_ip_hint(created_by_ip)
+    try:
+        with interprocess_file_lock(qf):
+            entries: Dict[str, Dict[str, Any]] = {}
+            if qf.exists():
+                try:
+                    loaded = json.loads(qf.read_text(encoding="utf-8"))
+                    raw_e = loaded.get("entries") if isinstance(loaded, dict) and isinstance(loaded.get("entries"), dict) else {}
+                    for k, v in raw_e.items():
+                        if isinstance(v, dict) and float(v.get("exp") or 0.0) > now:
+                            entries[str(k)] = {
+                                "exp": float(v["exp"]),
+                                "created_at": float(v.get("created_at") or now),
+                                "created_by_ip": str(v.get("created_by_ip") or "unknown")[:64],
+                            }
+                except Exception:
+                    entries = {}
+            entries[digest] = {"exp": exp, "created_at": now, "created_by_ip": safe_ip}
+            if len(entries) > _QUICK_CODE_MAX_ACTIVE:
+                ordered = sorted(entries.items(), key=lambda kv: (kv[1]["created_at"], kv[1]["exp"]))
+                for old_k, _ in ordered[:-_QUICK_CODE_MAX_ACTIVE]:
+                    entries.pop(old_k, None)
+            atomic_write_text_safe(qf, json.dumps({"entries": entries}, ensure_ascii=False))
+            with _QUICK_CODE_LOCK:
+                _QUICK_CODES.clear()
+                for k, v in entries.items():
+                    _QUICK_CODES[k] = float(v["exp"])
+    except Exception as exc:
+        raise RuntimeError(f"签发快捷登录码失败: {exc}") from exc
+    return formatted, int(ttl_val), int(exp)
+
+
+def consume_quick_login_code(raw_code: str) -> bool:
+    from core.locks import atomic_write_text_safe, interprocess_file_lock
+
+    norm = re.sub(r"[^A-Z0-9]", "", (raw_code or "").upper())
+    if len(norm) != 16:
+        return False
+    digest = _token_digest(norm)
+    now = time.time()
+    qf = _get_quick_codes_file()
+    hit = False
+    try:
+        with interprocess_file_lock(qf):
+            if not qf.exists():
+                with _QUICK_CODE_LOCK:
+                    _QUICK_CODES.clear()
+                return False
+            try:
+                loaded = json.loads(qf.read_text(encoding="utf-8"))
+            except Exception:
+                return False
+            raw_e = loaded.get("entries") if isinstance(loaded, dict) and isinstance(loaded.get("entries"), dict) else {}
+            cleaned: Dict[str, Any] = {}
+            dirty = False
+            matched_valid = False
+            for k, v in raw_e.items():
+                if not isinstance(v, dict):
+                    dirty = True
+                    continue
+                try:
+                    v_exp = float(v.get("exp") or 0.0)
+                except (TypeError, ValueError):
+                    dirty = True
+                    continue
+                if secrets.compare_digest(str(k), digest):
+                    dirty = True
+                    if v_exp > now:
+                        matched_valid = True
+                    continue
+                if v_exp > now:
+                    cleaned[str(k)] = v
+                else:
+                    dirty = True
+            if dirty:
+                atomic_write_text_safe(qf, json.dumps({"entries": cleaned}, ensure_ascii=False))
+            if matched_valid:
+                hit = True
+            with _QUICK_CODE_LOCK:
+                _QUICK_CODES.clear()
+                for k, v in cleaned.items():
+                    _QUICK_CODES[k] = float(v["exp"])
+    except Exception:
+        return False
+    return hit
+
+
+def issue_stream_ticket(ttl_s: float = _STREAM_TICKET_TTL_S) -> Tuple[str, int]:
+    from core.locks import atomic_write_text_safe, interprocess_file_lock
+
+    ticket = secrets.token_urlsafe(24)
+    now = time.time()
+    eff_ttl = max(1.0, float(ttl_s))
+    exp = now + eff_ttl
     with _STREAM_TICKET_LOCK:
-        expired = [k for k, exp in _STREAM_TICKETS.items() if exp <= now]
-        for k in expired:
+        for k in [tk for tk, t_exp in _STREAM_TICKETS.items() if t_exp <= now]:
             _STREAM_TICKETS.pop(k, None)
         while len(_STREAM_TICKETS) >= 128:
             oldest = next(iter(_STREAM_TICKETS))
             _STREAM_TICKETS.pop(oldest, None)
-        _STREAM_TICKETS[tok] = now + ttl_s
-    return tok
+        _STREAM_TICKETS[ticket] = exp
+    sf = _get_stream_tickets_file()
+    try:
+        sf.parent.mkdir(parents=True, exist_ok=True)
+        with interprocess_file_lock(sf):
+            entries: Dict[str, float] = {}
+            if sf.exists():
+                try:
+                    raw = json.loads(sf.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        entries = {str(k): float(v) for k, v in raw.items() if float(v or 0) > now}
+                except Exception:
+                    entries = {}
+            entries[_token_digest(ticket)] = exp
+            atomic_write_text_safe(sf, json.dumps(entries, ensure_ascii=False))
+    except Exception:
+        pass
+    return ticket, int(eff_ttl)
+
+
+def _consume_stream_ticket(ticket: str) -> bool:
+    from core.locks import atomic_write_text_safe, interprocess_file_lock
+
+    clean = (ticket or "").strip()
+    if not clean:
+        return False
+    now = time.time()
+    hit = False
+    with _STREAM_TICKET_LOCK:
+        exp = _STREAM_TICKETS.pop(clean, 0.0)
+        if exp > now:
+            hit = True
+    sf = _get_stream_tickets_file()
+    if sf.exists():
+        digest = _token_digest(clean)
+        try:
+            with interprocess_file_lock(sf):
+                raw = json.loads(sf.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and digest in raw:
+                    f_exp = float(raw.pop(digest, 0.0) or 0.0)
+                    atomic_write_text_safe(sf, json.dumps(raw, ensure_ascii=False))
+                    if f_exp > now:
+                        hit = True
+        except Exception:
+            pass
+    return hit
+
+
+def _mint_stream_ticket(ttl_s: float = 60.0) -> str:
+    ticket, _ = issue_stream_ticket(ttl_s=ttl_s)
+    return ticket
 
 
 def _verify_stream_ticket(tok: str) -> bool:
-    clean = (tok or "").strip()
-    if not clean:
+    return _consume_stream_ticket(tok)
+
+
+def _extract_auth_token_from_headers(headers: Any) -> str:
+    if headers is None:
+        return ""
+    auth_hdr = (headers.get("Authorization") or "").strip()
+    if auth_hdr.lower().startswith("bearer "):
+        tok = auth_hdr[7:].strip()
+        if tok:
+            return tok
+    for key in ("X-Web-Token", "X-RegisterHub-Token"):
+        v = (headers.get(key) or "").strip()
+        if v:
+            return v
+    return ""
+
+
+def _is_ticket_allowed_path(path: str, *, is_write: bool) -> bool:
+    if is_write:
         return False
-    now = time.monotonic()
-    with _STREAM_TICKET_LOCK:
-        exp = _STREAM_TICKETS.pop(clean, None)
-        if exp is None or exp <= now:
-            return False
+    clean = path.rstrip("/")
+    if clean.endswith("/stream") or clean == "/api/agent/sessions/events":
         return True
+    if clean.startswith("/api/snapshots/") or _SESSION_FILE_PATH_RE.fullmatch(clean):
+        return True
+    return False
 
 
 def _extract_host_header_hostname(raw_host: str) -> str:
@@ -986,13 +2307,24 @@ class LiteRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         return
 
-    def _send_json(self, payload: Any, status: int = 200) -> None:
+    def _emit_cors_headers(self) -> None:
+        cors_orig = getattr(self, "_cors_origin", "")
+        if cors_orig:
+            self.send_header("Access-Control-Allow-Origin", cors_orig)
+            self.send_header("Access-Control-Allow-Credentials", "true")
+            self.send_header("Vary", "Origin")
+
+    def _send_json(self, payload: Any, status: int = 200, *, extra_headers: Optional[Dict[str, str]] = None) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self._emit_cors_headers()
+        if extra_headers:
+            for hk, hv in extra_headers.items():
+                self.send_header(str(hk), str(hv))
         self.end_headers()
         self.wfile.write(raw)
 
@@ -1017,6 +2349,28 @@ class LiteRequestHandler(BaseHTTPRequestHandler):
                 return False
         return True
 
+    def _is_allowed_request_origin(self, raw_origin: str, *, loopback_bound: bool, allowed_origins: set[str]) -> Optional[str]:
+        norm = _validate_origin_item(raw_origin)
+        if not norm:
+            return None
+        if norm in allowed_origins:
+            return norm
+        if loopback_bound:
+            return norm if self._is_same_local_origin(raw_origin) else None
+        # Non-loopback bind: allow same-origin matching the validated request Host header
+        raw_host = (self.headers.get("Host") or "").strip()
+        host_parsed = _validate_host_header(raw_host) if raw_host else None
+        if host_parsed is None:
+            return None
+        req_host, req_port = host_parsed
+        p = urlsplit(norm)
+        orig_host = (p.hostname or "").lower()
+        orig_port = p.port or (443 if p.scheme == "https" else 80)
+        eff_req_port = req_port or (443 if p.scheme == "https" else 80)
+        if orig_host == req_host and orig_port == eff_req_port:
+            return norm
+        return None
+
     def _drain_small_body(self) -> None:
         """Drain small unread request bodies before early 4xx responses to avoid Windows TCP RST (WinError 10053)."""
         try:
@@ -1029,24 +2383,57 @@ class LiteRequestHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
-    def _reject_early(self, payload: Any, status: int) -> None:
+    def _reject_early(self, payload: Any, status: int, *, extra_headers: Optional[Dict[str, str]] = None) -> None:
         self._drain_small_body()
         self.close_connection = True
-        self._send_json(payload, status=status)
+        self._send_json(payload, status=status, extra_headers=extra_headers)
 
-    def _check_local_origin_guard(self, path: str, *, is_write: bool = False) -> bool:
-        """Zero-password transparent browser-origin & Host guard (B-1): blocks DNS rebinding & cross-site CSRF."""
-        # 1. Host header allowlist (blocks DNS rebinding where attacker.com resolves to 127.0.0.1)
+    def _check_local_origin_guard(self, path: str, *, is_write: bool = False, is_preflight: bool = False) -> bool:
+        """Host / Origin / CORS & Unified Auth Guard (loopback zero-password + remote fail-closed)."""
+        self._cors_origin = ""
+        bind_h = _handler_bind_host(self)
+        loopback_bound = _is_loopback_addr_str(bind_h)
+        allowed_origins = set(_resolve_allowed_origins())
+
+        # 1. Host header validation: strict loopback allowlist on loopback bind; syntax-validated host on remote bind
         raw_host = self.headers.get("Host") or ""
         if raw_host:
-            host_only = _extract_host_header_hostname(raw_host)
-            if host_only not in _ALLOWED_LOCAL_HOSTS:
-                self._reject_early({"ok": False, "error": "Forbidden: invalid Host header"}, status=403)
-                return False
+            if loopback_bound:
+                host_only = _extract_host_header_hostname(raw_host)
+                if host_only not in _ALLOWED_LOCAL_HOSTS:
+                    self._reject_early({"ok": False, "error": "Forbidden: invalid Host header"}, status=403)
+                    return False
+            else:
+                if _validate_host_header(raw_host) is None:
+                    self._reject_early({"ok": False, "error": "Forbidden: invalid Host header"}, status=403)
+                    return False
 
-        # 2. Modern browser Sec-Fetch-Site guard (blocks cross-site / cross-port fetch, XHR, EventSource, form)
+        # 2. Origin / Referer enforcement & explicit AUTOREGISTER_ALLOWED_ORIGINS CORS allowlist
+        origin = (self.headers.get("Origin") or "").strip()
+        origin_explicit_allow = False
+        if origin:
+            matched_orig = self._is_allowed_request_origin(
+                origin, loopback_bound=loopback_bound, allowed_origins=allowed_origins
+            )
+            if not matched_orig:
+                self._reject_early({"ok": False, "error": "Forbidden: cross-origin request blocked"}, status=403)
+                return False
+            self._cors_origin = matched_orig
+            origin_explicit_allow = matched_orig in allowed_origins
+        elif is_write:
+            referer = (self.headers.get("Referer") or "").strip()
+            if referer:
+                rp = urlsplit(referer)
+                ref_orig = f"{rp.scheme}://{rp.netloc}" if (rp.scheme and rp.netloc) else ""
+                if not ref_orig or not self._is_allowed_request_origin(
+                    ref_orig, loopback_bound=loopback_bound, allowed_origins=allowed_origins
+                ):
+                    self._reject_early({"ok": False, "error": "Forbidden: cross-origin referer blocked"}, status=403)
+                    return False
+
+        # 3. Modern browser Sec-Fetch-Site guard (allow explicitly whitelisted CORS origins)
         sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-        if sfs:
+        if sfs and not origin_explicit_allow:
             if path.startswith("/api/") or is_write:
                 if sfs not in ("same-origin", "none"):
                     self._reject_early({"ok": False, "error": "Forbidden: cross-site request blocked"}, status=403)
@@ -1057,33 +2444,51 @@ class LiteRequestHandler(BaseHTTPRequestHandler):
                     self._reject_early({"ok": False, "error": "Forbidden: cross-site asset request blocked"}, status=403)
                     return False
 
-        # 3. Origin / Referer same-origin enforcement (covers browsers without Sec-Fetch-Site)
-        origin = (self.headers.get("Origin") or "").strip()
-        if origin:
-            if not self._is_same_local_origin(origin):
-                self._reject_early({"ok": False, "error": "Forbidden: cross-origin request blocked"}, status=403)
-                return False
-        elif is_write:
-            referer = (self.headers.get("Referer") or "").strip()
-            if referer and not self._is_same_local_origin(referer):
-                self._reject_early({"ok": False, "error": "Forbidden: cross-origin referer blocked"}, status=403)
+        # CORS preflight (OPTIONS) returns 204 after Origin/Host check without requiring auth credentials
+        if is_preflight:
+            return True
+
+        # 4. Unified API auth gate (env token OR data/web_auth.json PBKDF2 OR remote non-loopback fail-closed)
+        if path.startswith("/api/") and path not in _PUBLIC_API_PATHS:
+            env_tok = _configured_web_token()
+            try:
+                auth_rec = _load_auth_config()
+            except AuthStorageCorruptError as exc:
+                self._reject_early({"ok": False, "detail": str(exc), "error": str(exc)}, status=503)
                 return False
 
-        # 4. Optional explicit API token gate (only enforced when user sets REGISTERHUB_API_TOKEN env var)
-        env_tok = os.environ.get("REGISTERHUB_API_TOKEN", "").strip()
-        if env_tok and path.startswith("/api/"):
-            import hmac
+            qs_parsed = parse_qs(urlparse(self.path).query)
+            if "ticket" in qs_parsed:
+                qs_tok = (qs_parsed.get("ticket") or [""])[0]
+                if _is_ticket_allowed_path(path, is_write=is_write) and _consume_stream_ticket(qs_tok):
+                    return True
+                self._reject_early(
+                    {"ok": False, "detail": "鉴权失败：流票据无效、已过期或不允许用于该端点", "error": "Unauthorized: invalid stream ticket"},
+                    status=401,
+                )
+                return False
 
-            auth_hdr = (self.headers.get("Authorization") or "").strip()
-            bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
-            x_tok = (self.headers.get("X-RegisterHub-Token") or "").strip()
-            provided = bearer or x_tok
-            authed = bool(provided) and hmac.compare_digest(provided, env_tok)
-            if not authed and (not is_write) and path.endswith("/stream"):
-                qs_tok = (parse_qs(urlparse(self.path).query).get("ticket") or [""])[0]
-                authed = _verify_stream_ticket(qs_tok)
+            if not env_tok and auth_rec is None:
+                if not is_loopback_request(self):
+                    self._reject_early(
+                        {"ok": False, "detail": "非回环访问模式下未配置鉴权口令，受保护接口已安全拒绝", "error": "Forbidden: remote auth not initialized"},
+                        status=403,
+                    )
+                    return False
+                return True
+
+            provided = _extract_auth_token_from_headers(self.headers)
+            authed = False
+            if provided:
+                if _verify_session_token(provided):
+                    authed = True
+                elif env_tok and secrets.compare_digest(provided, env_tok):
+                    authed = True
             if not authed:
-                self._reject_early({"ok": False, "error": "Unauthorized: invalid REGISTERHUB_API_TOKEN"}, status=401)
+                self._reject_early(
+                    {"ok": False, "detail": "鉴权失败：访问令牌缺失或不正确", "error": "Unauthorized: invalid token"},
+                    status=401,
+                )
                 return False
 
         return True
@@ -1126,9 +2531,16 @@ class LiteRequestHandler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self) -> None:
         path = urlparse(self.path).path
-        if not self._check_local_origin_guard(path, is_write=True):
+        if not self._check_local_origin_guard(path, is_write=True, is_preflight=True):
             return
         self.send_response(204)
+        cors_orig = getattr(self, "_cors_origin", "")
+        if cors_orig:
+            self.send_header("Access-Control-Allow-Origin", cors_orig)
+            self.send_header("Access-Control-Allow-Credentials", "true")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Web-Token, X-RegisterHub-Token, Last-Event-ID")
+            self.send_header("Vary", "Origin")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -1138,8 +2550,11 @@ class LiteRequestHandler(BaseHTTPRequestHandler):
         if root not in resolved.parents or not resolved.is_file():
             self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
             return
-        if resolved.suffix.lower() == ".ico":
+        sfx = resolved.suffix.lower()
+        if sfx == ".ico":
             ctype = "image/x-icon"
+        elif sfx == ".webmanifest":
+            ctype = "application/manifest+json"
         else:
             ctype, _ = mimetypes.guess_type(str(resolved))
             ctype = ctype or "application/octet-stream"
@@ -1262,6 +2677,7 @@ class LiteRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "keep-alive")
+            self._emit_cors_headers()
             self.end_headers()
             hist, sub_q = job.subscribe()
             try:
@@ -1426,6 +2842,7 @@ class LiteRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "keep-alive")
             self.send_header("X-Accel-Buffering", "no")
+            self._emit_cors_headers()
             self.end_headers()
             hist, sub_q = sess.subscribe(keep_open=keep_open)
             if raw_after_seq is not None and raw_after_seq == 0 and sess.next_seq == 0 and not hist:
@@ -1483,7 +2900,7 @@ class LiteRequestHandler(BaseHTTPRequestHandler):
                             self.wfile.flush()
                         break
                     ev_type = str(ev.get("type") or "")
-                    if ev.get("_ephemeral") or ev_type in ("text_delta", "thinking_delta", "tool_call_delta"):
+                    if ev.get("_ephemeral") or ev_type in ("text_delta", "thinking_delta", "tool_call_delta", "tool_tail"):
                         clean_ev = {k: v for k, v in ev.items() if k != "_ephemeral"}
                         payload_json = json.dumps(clean_ev, ensure_ascii=False)
                         self.wfile.write(f"data: {payload_json}\n\n".encode("utf-8"))
@@ -1540,6 +2957,7 @@ class LiteRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self._emit_cors_headers()
             self.end_headers()
             self.wfile.write(data)
             return
@@ -1555,6 +2973,20 @@ class LiteRequestHandler(BaseHTTPRequestHandler):
 
         if path.startswith("/api/"):
             self._send_json({"error": "API endpoint not found"}, status=404)
+            return
+
+        if path.lower().endswith(".webmanifest"):
+            if path == "/manifest.webmanifest" and (DIST_DIR / "manifest.webmanifest").is_file():
+                self._serve_dist("manifest.webmanifest")
+                return
+            self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
+            return
+
+        if path in ("/icon-community-192.png", "/icon-community-512.png"):
+            if (DIST_DIR / path.lstrip("/")).is_file():
+                self._serve_dist(path.lstrip("/"))
+                return
+            self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
             return
 
         has_dist = (DIST_DIR / "index.html").is_file()
@@ -2189,16 +3621,22 @@ class LiteRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/agent/sessions":
             title = str(body.get("title") or "").strip()
             target_url = str(body.get("target_url") or "").strip()
-            llm_pid = str(body.get("llm_profile_id") or "").strip()
+            llm_pid = str(body.get("llm_profile_id") or body.get("profile_id") or "").strip()
             llm_mod = str(body.get("llm_model") or "").strip()
             llm_eff = str(body.get("llm_reasoning_effort") or "").strip()
-            sess = agent_manager.create_session(
-                title=title,
-                target_url=target_url,
-                llm_profile_id=llm_pid,
-                llm_model=llm_mod,
-                llm_reasoning_effort=llm_eff,
-            )
+            perm_mode = str(body.get("permission_mode") or "").strip()
+            try:
+                sess = agent_manager.create_session(
+                    title=title,
+                    target_url=target_url,
+                    llm_profile_id=llm_pid,
+                    llm_model=llm_mod,
+                    llm_reasoning_effort=llm_eff,
+                    permission_mode=perm_mode,
+                )
+            except ValueError as ve:
+                self._send_json({"ok": False, "error": str(ve)}, status=400)
+                return
             self._send_json({"ok": True, "session": studio_bridge.enrich_agent_detail(sess.to_detail())})
             return
 
@@ -2402,7 +3840,11 @@ class LiteRequestHandler(BaseHTTPRequestHandler):
 
 
 def create_server(host: str = "127.0.0.1", port: int = 18886) -> ThreadingHTTPServer:
-    return ThreadingHTTPServer((host, port), LiteRequestHandler)
+    eff_host = (host or "127.0.0.1").strip() or "127.0.0.1"
+    set_bind_host(eff_host)
+    srv = ThreadingHTTPServer((eff_host, port), LiteRequestHandler)
+    setattr(srv, "_bind_host", eff_host)
+    return srv
 
 
 def _open_browser_when_ready(url: str, health_url: str, timeout_s: float = 10.0) -> None:
@@ -2421,14 +3863,28 @@ def _open_browser_when_ready(url: str, health_url: str, timeout_s: float = 10.0)
             time.sleep(0.15)
 
 
-def start_server(host: str = "127.0.0.1", port: int = 18886, open_browser: bool = False) -> None:
-    """Start RegisterHub Lite Web Workbench on loopback."""
-    srv = create_server(host=host, port=port)
+def start_server(host: Optional[str] = None, port: int = 18886, open_browser: bool = False) -> None:
+    """Start RegisterHub Lite Web Workbench (supports loopback & remote 0.0.0.0 bootstrap auth)."""
+    effective_host = (
+        host
+        if host is not None
+        else (os.environ.get("AUTOREGISTER_HOST") or os.environ.get("REGISTERHUB_HOST") or "127.0.0.1")
+    ).strip() or "127.0.0.1"
+    set_bind_host(effective_host)
+    bootstrap_pw = ensure_remote_bootstrap_password(effective_host)
+    srv = create_server(host=effective_host, port=port)
     actual_port = int(srv.server_address[1])
-    base_url = f"http://{host}:{actual_port}"
+    display_host = "127.0.0.1" if effective_host in ("0.0.0.0", "::") else effective_host
+    base_url = f"http://{display_host}:{actual_port}"
     print("=" * 68)
-    print(f"  RegisterHub Lite Workbench -> {base_url}")
+    print(f"  RegisterHub Lite Workbench -> http://{effective_host}:{actual_port}")
     print("  Open-Source Single-Thread Edition (Press Ctrl+C to stop)")
+    if bootstrap_pw:
+        print("-" * 68)
+        print("  [REMOTE AUTH] First non-loopback startup detected!")
+        print(f"  One-Time Bootstrap Password: {bootstrap_pw}")
+        print("  Please sign in with this password and change it in Settings.")
+        print("-" * 68)
     if not os.environ.get("REGISTERHUB_NO_BANNER", "").strip():
         print("  Community & Pro: QQ Group 1130324020 | Discord https://discord.gg/6PrcSSQBUr")
         print("  GitHub (Star!):  https://github.com/waw666waw666/RegisterHub")

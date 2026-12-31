@@ -29,12 +29,19 @@ import {
   Sparkles,
   Star,
   Trash2,
+  Unlock,
   WrapText,
   X,
   XCircle,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
-import { approvalDecisionStatus, approvalIdOf, approvalView } from '../lib/agentApproval';
+import {
+  type ApprovalDecisionAction,
+  approvalIdOf,
+  approvalView,
+  resolveApprovalActionResult,
+} from '../lib/agentApproval';
+import { refreshGlobalSessions } from '../lib/sessionLiveStore';
 import { getViewCache, setViewCache } from '../lib/cache';
 import { useDebouncedValue, useSaveShortcut, useSlashFocus } from '../lib/hooks';
 import { useI18n } from '../lib/i18n';
@@ -454,6 +461,8 @@ export const AiEnginePage = React.memo(function AiEnginePage({
     ),
     llm_profile_id: '',
     max_steps: 0,
+    default_permission_mode: 'standard',
+    github_research_enabled: true,
     system_prompt: '',
     enabled_tools: [],
     enabled_skills: [],
@@ -610,6 +619,8 @@ export const AiEnginePage = React.memo(function AiEnginePage({
           description: src.description || '',
           llm_profile_id: src.llm_profile_id || '',
           max_steps: Math.max(0, Math.min(1000, parseFiniteNumber(src.max_steps, 0))),
+          default_permission_mode: src.default_permission_mode === 'full_access' ? 'full_access' : 'standard',
+          github_research_enabled: src.github_research_enabled !== false,
           system_prompt: src.system_prompt || '',
           enabled_tools: Array.isArray(src.enabled_tools) ? src.enabled_tools : [],
           enabled_skills: Array.isArray(defaultEnabledSkills) ? defaultEnabledSkills : [],
@@ -1030,6 +1041,8 @@ export const AiEnginePage = React.memo(function AiEnginePage({
         description: agentCfg.description.trim(),
         llm_profile_id: agentCfg.llm_profile_id,
         max_steps: Math.max(0, Math.min(1000, parseFiniteNumber(agentCfg.max_steps, 0))),
+        default_permission_mode: agentCfg.default_permission_mode === 'full_access' ? 'full_access' : 'standard',
+        github_research_enabled: agentCfg.github_research_enabled !== false,
         system_prompt: agentCfg.system_prompt,
         enabled_tools: agentCfg.enabled_tools,
         enabled_skills: agentCfg.enabled_skills,
@@ -1172,23 +1185,29 @@ export const AiEnginePage = React.memo(function AiEnginePage({
 
   // ---------- Tab 4 Actions ----------
 
-  const handleApprovalDecision = async (id: string, approved: boolean) => {
+  const handleApprovalDecision = async (id: string, decision: ApprovalDecisionAction) => {
     if (!id || approvalBusyId) return;
     setApprovalBusyId(id);
     try {
       const response = await apiFetch(`/api/agent/approvals/${encodeURIComponent(id)}`, {
         method: 'POST',
-        body: JSON.stringify({ decision: approved ? 'approve' : 'reject' }),
+        body: JSON.stringify({ decision }),
       });
-      const status = approvalDecisionStatus(id, response);
-      push(approvalView(status, id, t).label, status === 'approved' ? 'success' : 'info');
+      const resolved = resolveApprovalActionResult(id, decision, response);
+      const status = resolved.status;
+      push(
+        resolved.permissionMode === 'full_access'
+          ? t('已完全批准并开启该会话完全权限', 'Approved all and enabled Full Access for session')
+          : approvalView(status, id, t).label,
+        status === 'approved' ? 'success' : 'info'
+      );
       setApprovals((prev) => prev.map((ap) =>
         (ap.approval_id || ap.id) === id && ap.status === 'pending' ? { ...ap, status } : ap
       ));
     } catch (e) {
       push(e instanceof Error ? e.message : t('审批操作失败', 'Approval action failed'), 'error');
     } finally {
-      await loadAgentData();
+      await Promise.all([loadAgentData(), refreshGlobalSessions()]);
       setApprovalBusyId(null);
     }
   };
@@ -2600,6 +2619,75 @@ export const AiEnginePage = React.memo(function AiEnginePage({
                 </div>
               </div>
 
+              {/* 新建会话默认权限模式 */}
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-200/90 bg-zinc-50/55 px-3 py-2 dark:border-zinc-800 dark:bg-zinc-900/45">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 font-medium text-zinc-800 dark:text-zinc-200">
+                    {agentCfg.default_permission_mode === 'full_access' ? (
+                      <Unlock className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                    ) : (
+                      <Shield className="h-3.5 w-3.5 shrink-0 text-zinc-500 dark:text-zinc-400" />
+                    )}
+                    <span>{t('新建会话默认权限模式', 'Default Permission Mode for New Sessions')}</span>
+                  </div>
+                  <p className="mt-0.5 text-[10.5px] text-zinc-500 dark:text-zinc-400">
+                    {t(
+                      '完全权限会自动放行需审批（ask）工具调用，硬禁止（deny）红线规则仍强制生效。',
+                      'Full Access auto-approves "ask" tools; hard "deny" guard rules remain enforced.'
+                    )}
+                  </p>
+                </div>
+                <div className="inline-flex h-8 shrink-0 items-center gap-0.5 rounded-lg border border-zinc-200 bg-zinc-100/80 p-0.5 dark:border-zinc-800 dark:bg-zinc-950">
+                  <button
+                    type="button"
+                    onClick={() => patchAgent({ default_permission_mode: 'standard' })}
+                    className={cn(
+                      'inline-flex h-full items-center gap-1 rounded-md px-2.5 text-[11px] font-medium transition-colors cursor-pointer',
+                      (agentCfg.default_permission_mode || 'standard') === 'standard'
+                        ? 'bg-white text-zinc-950 shadow-2xs dark:bg-zinc-800 dark:text-zinc-50'
+                        : 'text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200'
+                    )}
+                  >
+                    <Shield className="h-3 w-3" />
+                    <span>{t('默认确认', 'Standard')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => patchAgent({ default_permission_mode: 'full_access' })}
+                    className={cn(
+                      'inline-flex h-full items-center gap-1 rounded-md px-2.5 text-[11px] font-medium transition-colors cursor-pointer',
+                      agentCfg.default_permission_mode === 'full_access'
+                        ? 'bg-amber-500/18 text-amber-800 shadow-2xs dark:bg-amber-500/25 dark:text-amber-200'
+                        : 'text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200'
+                    )}
+                  >
+                    <Unlock className="h-3 w-3" />
+                    <span>{t('新建会话默认完全权限', 'Full Access by Default')}</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* GitHub 公开仓库自动预研 */}
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-200/90 bg-zinc-50/55 px-3 py-2 dark:border-zinc-800 dark:bg-zinc-900/45">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 font-medium text-zinc-800 dark:text-zinc-200">
+                    <Sparkles className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+                    <span>{t('GitHub 公开仓库自动预研与检索', 'Auto GitHub OSS Pre-Research & Search')}</span>
+                  </div>
+                  <p className="mt-0.5 text-[10.5px] text-zinc-500 dark:text-zinc-400">
+                    {t(
+                      '本地无同站历史工程时，自动按站点品牌与技术词脱敏搜索 GitHub 公开仓库；遇滑块/验证码/协议难关可随时查 README 与参考源码。',
+                      'Automatically searches public GitHub repos (redacted) when no local same-site project exists, and enables read-only README/file lookup.'
+                    )}
+                  </p>
+                </div>
+                <ToggleSwitch
+                  checked={agentCfg.github_research_enabled !== false}
+                  onChange={(checked) => patchAgent({ github_research_enabled: checked })}
+                  label={t('开启 GitHub 公开仓库检索', 'Enable GitHub public repo research')}
+                />
+              </div>
+
               {/* 系统提示词充满剩余高度 */}
               <div className="flex min-h-0 flex-1 flex-col gap-1.5">
                 <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
@@ -3403,12 +3491,12 @@ export const AiEnginePage = React.memo(function AiEnginePage({
                         </pre>
                       )}
                       {isPending && (
-                        <div className="mt-2 flex items-center justify-end gap-1.5">
+                        <div className="mt-2 flex flex-wrap items-center justify-end gap-1.5">
                           <Button
                             variant="danger"
                             size="sm"
                             disabled={Boolean(approvalBusyId)}
-                            onClick={() => void handleApprovalDecision(apId, false)}
+                            onClick={() => void handleApprovalDecision(apId, 'reject')}
                           >
                             <X className="h-3.5 w-3.5" />
                             <span>{t('拒绝', 'Reject')}</span>
@@ -3417,10 +3505,21 @@ export const AiEnginePage = React.memo(function AiEnginePage({
                             variant="success"
                             size="sm"
                             disabled={Boolean(approvalBusyId)}
-                            onClick={() => void handleApprovalDecision(apId, true)}
+                            onClick={() => void handleApprovalDecision(apId, 'approve')}
                           >
                             {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
                             <span>{t('仅批准本次', 'Approve once')}</span>
+                          </Button>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            disabled={Boolean(approvalBusyId)}
+                            onClick={() => void handleApprovalDecision(apId, 'approve_all')}
+                            title={t('批准本次并将对应会话切为完全权限', 'Approve and enable Full Access for that session')}
+                            className="border-amber-400/75 bg-amber-500/15 text-amber-800 hover:bg-amber-500/25 dark:border-amber-600/70 dark:bg-amber-500/20 dark:text-amber-200 dark:hover:bg-amber-500/30"
+                          >
+                            <Unlock className="h-3.5 w-3.5" />
+                            <span>{t('完全批准', 'Approve all')}</span>
                           </Button>
                         </div>
                       )}

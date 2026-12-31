@@ -58,6 +58,25 @@ export interface AuthStatus {
   auth_required?: boolean;
   initialized: boolean;
   env_managed: boolean;
+  must_change_password?: boolean;
+}
+
+export interface AuthSessionDevice {
+  id: string;
+  device_label: string;
+  ip_hint: string;
+  created_at: number;
+  last_seen_at: number;
+  expires_at: number;
+  remember_days: number;
+  is_current: boolean;
+}
+
+export interface QuickLoginCodeResponse {
+  ok: boolean;
+  code: string;
+  expires_in: number;
+  expires_at: number;
 }
 
 export interface ServiceItem {
@@ -808,17 +827,22 @@ export interface AgentApproval {
   tool_name?: string;
   rule_name?: string;
   reason?: string;
+  note?: string;
   args?: Record<string, unknown> | string;
   status: 'pending' | 'approved' | 'rejected' | string;
   created_at?: string;
   decided_at?: string;
 }
 
+export type AgentPermissionMode = 'standard' | 'full_access';
+
 export interface AgentConfigData {
   name: string;
   description: string;
   llm_profile_id: string;
   max_steps: number;
+  default_permission_mode?: AgentPermissionMode;
+  github_research_enabled?: boolean;
   system_prompt: string;
   enabled_tools: string[];
   enabled_skills: string[];
@@ -905,12 +929,14 @@ export interface AgentMessage {
   error?: string;
   screenshot_url?: string;
   checkpoint_id?: string;
+  auto_approved?: boolean;
   // Approval inline fields
   approval_id?: string;
   approval_conflict?: boolean;
   rule_name?: string;
   rule?: string;
   reason?: string;
+  note?: string;
   // Mid-run steering & /goal badge
   steered?: boolean;
   goal?: boolean;
@@ -936,10 +962,26 @@ export interface AgentSideQuestionTool {
   ts?: string;
 }
 
+export interface AgentSideQuestionQueueItem {
+  id: string;
+  question: string;
+  images?: AgentMessageImage[];
+  files?: string[];
+  created_at?: string;
+}
+
+export interface AgentToolTailState {
+  tool_name: string;
+  lines: string[];
+  elapsed_s?: number;
+  updated_at?: number;
+}
+
 export interface AgentSideQuestion {
   id: string;
   question: string;
   images?: AgentMessageImage[];
+  files?: Array<string | { name?: string; subpath?: string; size_bytes?: number; truncated?: boolean }>;
   answer: string;
   thinking?: string;
   tools?: AgentSideQuestionTool[];
@@ -1015,6 +1057,11 @@ export interface AgentSessionSummary {
   goal_active?: boolean;
   active_tool?: string;
   active_tool_elapsed_s?: number;
+  permission_mode?: AgentPermissionMode;
+  live_activity?: string;
+  live_tool_started_at?: number;
+  pending_approval_tool?: string;
+  side_question_queue?: AgentSideQuestionQueueItem[];
   resumable?: boolean;
   resume_hint?: string;
   external_running?: boolean;

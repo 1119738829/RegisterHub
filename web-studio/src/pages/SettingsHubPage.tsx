@@ -50,7 +50,7 @@ export function SettingsHubPage({
       id: 'access',
       label: t('访问密码', 'Access'),
       icon: <KeyRound className="h-3.5 w-3.5" />,
-      show: meta?.edition === 'mother' && !meta.features.demo_mode,
+      show: Boolean(meta && ['mother', 'pro', 'community'].includes(meta.edition) && !meta.features.demo_mode),
       hint: t('控制台访问密码', 'Console password'),
     },
     {
