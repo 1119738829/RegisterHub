@@ -261,14 +261,14 @@ The open-source Community Edition includes the full zero-dependency Studio UI, a
 
 | Capability | RegisterHub Community v1.8.0 (Apache 2.0 Free) | AutoRegister Pro v3.11.0 Edition |
 | :--- | :--- | :--- |
-| **Studio Workbench, Token Usage & AI Agent** | Included: 30 tools (lightweight `pre_research` 3-library advisor + write-time `reuse_hints` + `/usage` dashboard + 4-protocol vision & streaming + read-only DAG concurrency + HAR 1.2 recorder + ResourceVault auto-ingest + 6 skills + green session status dot + handoff) | Included + **35 AI tools** + **full route selection & evidence gates** + 3-library `pre_research` + `reuse_hints` + CDP anti-close hardening + multi-site orchestration & failover LLM pool |
-| **Built-in Mail & Proxy Pools (Zero Docker)** | Included (Outlook / iCloud / IMAP + Static / **ELEproxy & zhizhuip** residential presets / API + CDP anti-close hardening) | Included + **Cloudflare Wildcard Catch-all** + **Managed Subscription Kernel** |
-| **Multi-Worker Concurrency (`-c 2 / 4 / 8`)** | Pro Only (deterministic single-thread execution only) | Included: **Multi-worker concurrent pool + shared queue** |
-| **Unattended Scheduling & Watermark Refill** | Pro Only (manual trigger only) | Included: **Background cron & Key-watermark auto-replenishment scheduler** |
-| **Smart Failure Triage & Soft-Fail Recycle** | Pro Only (blackbox logs & screenshots only) | Included: **Auto dead/soft-fail classification + 1-click atomic soft-fail recycling** |
-| **Commercial Captcha API Bridge** | Pro Only (offline OpenCV slider + human assist only) | Included: **Native CapSolver / 2Captcha / YesCaptcha REST bridges** |
-| **Alerts & Downstream Gateway Sync** | Pro Only (local ledger + CSV / JSON / Bitwarden export only) | Included: **WeCom / Feishu / Telegram / Discord alerts + One-API / New-API / gpt-load export** |
-| **Multi-Auth Patterns & Onboarding** | Included: 3 clean reference targets (+ 6 standalone OSS repos) | Included: **3 core auth patterns (REST / OpenCV slider / Clerk OTP) + `_template.py` starter** |
+| **Studio Workbench, Token Usage & AI Agent** | ✅ Included: 30 tools (lightweight `pre_research` 3-library advisor + write-time `reuse_hints` + `/usage` dashboard + 4-protocol vision & streaming + read-only DAG concurrency + HAR 1.2 recorder + ResourceVault auto-ingest + 6 skills + green session status dot + handoff) | ✅ Included + **35 AI tools** + **full route selection & evidence gates** + 3-library `pre_research` + `reuse_hints` + CDP anti-close hardening + multi-site orchestration & failover LLM pool |
+| **Built-in Mail & Proxy Pools (Zero Docker)** | ✅ Included (Outlook / iCloud / IMAP + Static / **ELEproxy & zhizhuip** residential presets / API + CDP anti-close hardening) | ✅ Included + **Cloudflare Wildcard Catch-all** + **Managed Subscription Kernel** |
+| **Multi-Worker Concurrency (`-c 2 / 4 / 8`)** | ❌ Deterministic single-thread execution only | ✅ **Multi-worker concurrent pool + shared queue** |
+| **Unattended Scheduling & Watermark Refill** | ❌ Manual trigger only | ✅ **Background cron & Key-watermark auto-replenishment scheduler** |
+| **Smart Failure Triage & Soft-Fail Recycle** | ❌ Blackbox logs & screenshots only | ✅ **Auto dead/soft-fail classification + 1-click atomic soft-fail recycling** |
+| **Commercial Captcha API Bridge** | ❌ Offline OpenCV slider + human assist only | ✅ **Native CapSolver / 2Captcha / YesCaptcha REST bridges** |
+| **Alerts & Downstream Gateway Sync** | ❌ Local ledger + CSV / JSON / Bitwarden export only | ✅ **WeCom / Feishu / Telegram / Discord alerts + One-API / New-API / gpt-load export** |
+| **Multi-Auth Patterns & Onboarding** | ✅ 3 clean reference targets (+ 6 standalone OSS repos) | ✅ **3 core auth patterns (REST / OpenCV slider / Clerk OTP) + `_template.py` starter** |
 
 > Personal workflows and single-thread development are fully covered by this free open-source edition. For **AutoRegister Pro** demos, licensing, or team deployment, join our community:  
 > **QQ Group: `1130324020`** ｜ **Discord: [Join Community](https://discord.gg/6PrcSSQBUr)**

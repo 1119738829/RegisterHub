@@ -281,14 +281,14 @@ RegisterHub/
 
 | 能力维度 | RegisterHub 开源社区版 v1.8.0（永久免费） | AutoRegister Pro v3.11.0 商业旗舰版 |
 | :--- | :--- | :--- |
-| **Web 工作台、Token 看板 & AI Agent** | 支持完整开放（30 工具 / 轻量 `pre_research` 三库预研 / 写时 `reuse_hints` / `/usage` 单屏看板 / 四协议多模态识图与流式 / DAG 只读并发 / HAR 1.2 录制 / 素材库自动比对入库 / 6 Skills / 绿色会话状态点 / 脱敏接力单） | 支持完整开放 + **35 AI 工具** + **全链路路由选型与证据门禁** + 三库 `pre_research` + `reuse_hints` + CDP 防误关加固 + 多站调度与多协议熔断池 |
-| **内置加密邮箱池 & 代理池** | 支持零 Docker 完整开放（Outlook / iCloud / IMAP + 静态 / **ELEproxy & zhizhuip** 动态住宅预设 / API 提取 + CDP 防误关保护） | 支持完整开放 + **Cloudflare 通配企业域 Catch-all** + **受控机场订阅内核托管** |
-| **多通道并发调度池 (`-c 2 / 4 / 8`)** | 不含（仅确定性单线程串行执行） | 支持：**多通道并发调度池 + 共享待跑队列** |
-| **无人值守定时 & 水位补货** | 不含（仅手动单次触发） | 支持：**后台定时轮询 & Key 水位线自动补货调度器** |
-| **失败分诊与软失败回炉** | 不含（仅黑匣子日志与截图查看） | 支持：**自动区分死号 / 限流软失败，软失败一键原子回炉重跑** |
-| **商业打码 API 协议桥接** | 不含（仅离线 OpenCV 滑块 + 人工协同） | 支持：**原生集成 CapSolver / 2Captcha / YesCaptcha 自动取票** |
-| **实时告警与下游网关纳管** | 不含（仅本地台账 + CSV / JSON / Bitwarden 导出） | 支持：**企微 / 飞书 / Telegram / Discord 告警 + One-API / New-API / gpt-load 批量导出** |
-| **多认证栈范本与极速打新** | 支持 3 个纯净示范基准（另附 6 个独立开源派生仓） | 支持：**3 套核心对抗范本（纯协议 / OpenCV 滑块 / Clerk OTP）+ `_template.py` 标准脚手架** |
+| **Web 工作台、Token 看板 & AI Agent** | ✅ 完整开放（30 工具 / 轻量 `pre_research` 三库预研 / 写时 `reuse_hints` / `/usage` 单屏看板 / 四协议多模态识图与流式 / DAG 只读并发 / HAR 1.2 录制 / 素材库自动比对入库 / 6 Skills / 绿色会话状态点 / 脱敏接力单） | ✅ 完整开放 + **35 AI 工具** + **全链路路由选型与证据门禁** + 三库 `pre_research` + `reuse_hints` + CDP 防误关加固 + 多站调度与多协议熔断池 |
+| **内置加密邮箱池 & 代理池** | ✅ 零 Docker 完整开放（Outlook / iCloud / IMAP + 静态 / **ELEproxy & zhizhuip** 动态住宅预设 / API 提取 + CDP 防误关保护） | ✅ 完整开放 + **Cloudflare 通配企业域 Catch-all** + **受控机场订阅内核托管** |
+| **多通道并发调度池 (`-c 2 / 4 / 8`)** | ❌ 仅确定性单线程串行执行 | ✅ **多通道并发调度池 + 共享待跑队列** |
+| **无人值守定时 & 水位补货** | ❌ 仅手动单次触发 | ✅ **后台定时轮询 & Key 水位线自动补货调度器** |
+| **失败分诊与软失败回炉** | ❌ 仅黑匣子日志与截图查看 | ✅ **自动区分死号 / 限流软失败，软失败一键原子回炉重跑** |
+| **商业打码 API 协议桥接** | ❌ 仅离线 OpenCV 滑块 + 人工协同 | ✅ **原生集成 CapSolver / 2Captcha / YesCaptcha 自动取票** |
+| **实时告警与下游网关纳管** | ❌ 仅本地台账 + CSV / JSON / Bitwarden 导出 | ✅ **企微 / 飞书 / Telegram / Discord 告警 + One-API / New-API / gpt-load 批量导出** |
+| **多认证栈范本与极速打新** | ✅ 3 个纯净示范基准（另附 6 个独立开源派生仓） | ✅ **3 套核心对抗范本（纯协议 / OpenCV 滑块 / Clerk OTP）+ `_template.py` 标准脚手架** |
 
 > 个人体验与单路开发，直接用本开源社区版即可；如需 **AutoRegister Pro** 演示、授权或站点定制交流，欢迎直接进群：  
 > **QQ 交流群：`1130324020`** ｜ **Discord：[点击加入社区](https://discord.gg/6PrcSSQBUr)**
