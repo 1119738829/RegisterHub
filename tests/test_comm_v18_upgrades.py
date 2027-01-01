@@ -507,7 +507,7 @@ def test_runner_cdp_anti_close_preserves_user_context_and_tabs(
 
 
 def test_v18_stdlib_gate_version_and_zero_private_leaks() -> None:
-    assert core.__version__ == "1.9.1"
+    assert core.__version__ == "1.9.2"
 
     stdlib_names = set(getattr(sys, "stdlib_module_names", ()))
     for rel in ("core/github_components.py", "core/knowledge_reuse.py", "core/pre_research.py"):
@@ -586,8 +586,8 @@ def test_v18_stdlib_gate_version_and_zero_private_leaks() -> None:
     readme_en = (ROOT / "README_EN.md").read_text(encoding="utf-8")
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     chat_test = (ROOT / "web-studio" / "tests" / "chat-composer.test.mjs").read_text(encoding="utf-8")
-    assert "Release-v1.9.1" in readme_zh
-    assert "Release-v1.9.1" in readme_en
+    assert "Release-v1.9.2" in readme_zh
+    assert "Release-v1.9.2" in readme_en
     assert "--manual-demo" not in readme_zh
     assert "--manual-demo" not in readme_en
     assert "## [v1.8.0] - 2026-12-30" in changelog

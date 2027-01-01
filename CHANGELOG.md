@@ -4,6 +4,15 @@
 
 ---
 
+## [v1.9.2] - 2027-01-01（同步前端源码 web-studio 与文档徽章对齐）
+
+- 同步 `web-studio/` 前端源码与测试套件至与 `web/dist/` 完全一致的版本（`3.1.1`，143 项前端行为测试通过），消除自编译 `npm run build` 覆盖回旧版前端的风险。
+- 对齐 `README.md` / `README_EN.md` 测试计数徽章（`358 Passing`）与 Pro 能力对比表工具数（`36 AI 工具`）。
+
+### English Summary
+
+Synced `web-studio/` frontend source and test suite (`3.1.1`, 143 passing tests) with the shipped `web/dist/` bundle so local `npm run build` stays consistent, and updated README test/tool counts.
+
 ## [v1.9.1] - 2027-01-01（会话数据一致性与工作台修复）
 
 - 修复手机端模型选择器意外关闭、长会话滚动跳动、保存渠道与刷新交错时配置回退的问题。实时日志适配浅色与深色主题。

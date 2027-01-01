@@ -123,32 +123,41 @@ export function PreferencesPopover({
 
   useEffect(() => {
     if (!open) return;
-    const onDown = (e: MouseEvent) => {
+    const onDown = (e: PointerEvent) => {
       const target = e.target as Node;
       if (triggerWrapRef.current?.contains(target) || panelRef.current?.contains(target)) return;
       setOpen(false);
     };
-    const onResize = () => setOpen(false);
-    document.addEventListener('mousedown', onDown);
-    window.addEventListener('resize', onResize);
+    document.addEventListener('pointerdown', onDown);
     return () => {
-      document.removeEventListener('mousedown', onDown);
-      window.removeEventListener('resize', onResize);
+      document.removeEventListener('pointerdown', onDown);
     };
   }, [open]);
 
   useLayoutEffect(() => {
     if (!mounted) return;
-    const trigger = triggerWrapRef.current;
-    const panel = panelRef.current;
-    if (!trigger || !panel) return;
-    const tr = trigger.getBoundingClientRect();
-    const pr = panel.getBoundingClientRect();
-    const panelW = pr.width || 320;
-    const margin = 8;
-    const top = Math.min(tr.bottom + 8, Math.max(margin, window.innerHeight - (pr.height || 420) - margin));
-    const left = Math.max(margin, Math.min(tr.right - panelW, window.innerWidth - panelW - margin));
-    setPos({ top, left, ready: true });
+    const updatePos = () => {
+      const trigger = triggerWrapRef.current;
+      const panel = panelRef.current;
+      if (!trigger || !panel) return;
+      const tr = trigger.getBoundingClientRect();
+      const pr = panel.getBoundingClientRect();
+      const vw = window.visualViewport?.width ?? window.innerWidth;
+      const vh = window.visualViewport?.height ?? window.innerHeight;
+      const panelW = pr.width || 320;
+      const margin = 8;
+      const top = Math.min(tr.bottom + 8, Math.max(margin, vh - (pr.height || 420) - margin));
+      const left = Math.max(margin, Math.min(tr.right - panelW, vw - panelW - margin));
+      setPos({ top, left, ready: true });
+    };
+    updatePos();
+    const vv = window.visualViewport;
+    window.addEventListener('resize', updatePos);
+    vv?.addEventListener('resize', updatePos);
+    return () => {
+      window.removeEventListener('resize', updatePos);
+      vv?.removeEventListener('resize', updatePos);
+    };
   }, [mounted, open]);
 
   const Seg = <T extends string>({

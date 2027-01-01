@@ -424,6 +424,7 @@ test('AgentChatPage SSE 处理新事件 permission_mode / tool_tail / side_quest
     sessionEventCursor: outcomeApi.sessionEventCursor,
     normalizeBtwQueue: btwApi.normalizeBtwQueue,
     normalizeBtwFileNames: btwApi.normalizeBtwFileNames,
+    sideClearGenBySessionRef: { current: new Map() },
     normalizeSideQuestionTools: (x) => (Array.isArray(x) && x.length ? x : undefined),
     normalizeMessageImages: () => undefined,
     imageListSignature: () => '',
@@ -540,4 +541,347 @@ test('AgentChatPage SSE 处理新事件 permission_mode / tool_tail / side_quest
   runner.handlePayload('status', JSON.stringify({ type: 'status', seq: 8, status: 'waiting_approval' }));
   runner.flushEventBatch();
   assert.ok(clearedTails.length >= prevClears + 3);
+
+  // #02 side_question_error：持久化可回看失败卡，不覆盖用户编辑草稿
+  assert.ok(runner.namedEvents.includes('side_question_error'));
+  runner.handlePayload(
+    'side_question_error',
+    JSON.stringify({
+      type: 'side_question_error',
+      seq: 9,
+      session_id: 'S1',
+      item_id: 'btw_fail_1',
+      question: '检查 403',
+      error: 'upstream timeout',
+      item: {
+        id: 'btw_fail_1',
+        question: '检查 403',
+        answer: '',
+        status: 'failed',
+        failed: true,
+        error: 'upstream timeout',
+      },
+    })
+  );
+  runner.flushEventBatch();
+  const failedCard = currentDetail.side_questions.find((x) => x.id === 'btw_fail_1');
+  assert.ok(failedCard);
+  assert.equal(failedCard.status, 'failed');
+  assert.equal(failedCard.error, 'upstream timeout');
+});
+
+/* ---------- 6. #05 Global SSE reconnect catch-up, fallback retention & in-flight race ---------- */
+
+test('#05 startGlobalSessionLive 断线 3 秒重连立即补拉待审批、同连接去重、首轮补拉失败保留兜底与在途变更保护', async () => {
+  const timeouts = new Map();
+  const intervals = new Map();
+  let nextTimerId = 1;
+  const fakeWindow = {
+    setTimeout(fn, ms) {
+      const id = nextTimerId++;
+      timeouts.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeout(id) {
+      timeouts.delete(id);
+    },
+    setInterval(fn, ms) {
+      const id = nextTimerId++;
+      intervals.set(id, { fn, ms });
+      return id;
+    },
+    clearInterval(id) {
+      intervals.delete(id);
+    },
+  };
+  const fakeDoc = {
+    hidden: false,
+    listeners: new Map(),
+    addEventListener(name, fn) { this.listeners.set(name, fn); },
+    removeEventListener(name) { this.listeners.delete(name); },
+  };
+  class FakeEventSource {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSED = 2;
+    constructor() {
+      this.readyState = FakeEventSource.CONNECTING;
+      this.onopen = null;
+      this.onmessage = null;
+      this.onerror = null;
+      this.handlers = new Map();
+    }
+    addEventListener(name, fn) {
+      const arr = this.handlers.get(name) || [];
+      arr.push(fn);
+      this.handlers.set(name, arr);
+    }
+    emit(name, data) {
+      for (const fn of this.handlers.get(name) || []) {
+        fn({ data: typeof data === 'string' ? data : JSON.stringify(data) });
+      }
+    }
+    open() {
+      this.readyState = FakeEventSource.OPEN;
+      this.onopen?.();
+    }
+    fail() {
+      this.readyState = FakeEventSource.CLOSED;
+      this.onerror?.();
+    }
+    close() {
+      this.readyState = FakeEventSource.CLOSED;
+    }
+  }
+
+  const prevWindow = globalThis.window;
+  const prevDoc = globalThis.document;
+  const prevES = globalThis.EventSource;
+  globalThis.window = fakeWindow;
+  globalThis.document = fakeDoc;
+  globalThis.EventSource = FakeEventSource;
+
+  try {
+    const sockets = [];
+    const fetchResolvers = [];
+    let fetchCalls = 0;
+    const localCache = new Map();
+    const store = loadTsModule('../src/lib/sessionLiveStore.ts', {
+      './agentOutcome': outcomeApi,
+      './api': {
+        apiFetch: () => {
+          fetchCalls += 1;
+          const d = Promise.withResolvers();
+          fetchResolvers.push(d);
+          return d.promise;
+        },
+        openAuthedEventSource: async () => {
+          const es = new FakeEventSource();
+          sockets.push(es);
+          return es;
+        },
+      },
+      './cache': {
+        getViewCache: (k) => localCache.get(k) ?? null,
+        setViewCache: (k, v) => localCache.set(k, v),
+      },
+    });
+
+    const alerts = [];
+    const unsubAlert = store.onGlobalApprovalNeeded((s) => alerts.push(s.id));
+    const stop = store.startGlobalSessionLive({ enabled: true });
+
+    // 1) 初始列表加载 + 首连 SSE
+    await Promise.resolve();
+    assert.equal(fetchCalls, 1);
+    fetchResolvers[0].resolve([
+      { id: 'S1', title: 'Task 1', status: 'running', last_seq: 5 },
+      { id: 'S_DEL', title: 'Will Delete', status: 'idle', last_seq: 2 },
+    ]);
+    await Promise.resolve();
+    await Promise.resolve();
+    sockets[0].open();
+    sockets[0].emit('connected', { type: 'connected' });
+    assert.equal(store.getGlobalSessionsSnapshot().runningCount, 1);
+    assert.equal(store.getGlobalSessionsSnapshot().waitingApprovalCount, 0);
+
+    // 2) 短暂断线，3 秒重连成功（5 秒轮询尚未触发）-> 同连接 onopen + connected 只补拉一次
+    sockets[0].fail();
+    assert.equal(intervals.size, 1); // 5s fallback poll armed
+    assert.equal(timeouts.size, 1);  // 3s reconnect timer armed
+    const [reconnTimer] = Array.from(timeouts.values());
+    assert.equal(reconnTimer.ms, 3000);
+    timeouts.clear();
+    reconnTimer.fn();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(sockets.length, 2);
+
+    const callsBeforeOpen = fetchCalls;
+    sockets[1].open();
+    sockets[1].emit('connected', { type: 'connected' });
+    assert.equal(fetchCalls, callsBeforeOpen + 1, 'onopen + connected on same socket must fetch once');
+
+    // 3) 若首轮补拉失败，兜底轮询不得被永久停掉
+    fetchResolvers[fetchResolvers.length - 1].reject(new Error('transient 502'));
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(intervals.size, 1, 'fallback poll must stay alive when reconnect catch-up fails');
+
+    // 4) 兜底轮询补拉期间，SSE 先送达 session_deleted(S_DEL)、session_created(S_NEW) 与更新后的 S1；
+    //    随后较旧的 GET 列表返回（仍含 S_DEL、不含 S_NEW、含 S1 旧序号但待审批）
+    const [pollEntry] = Array.from(intervals.values());
+    pollEntry.fn();
+    const catchUpResolver = fetchResolvers[fetchResolvers.length - 1];
+
+    sockets[1].emit('session_deleted', { type: 'session_deleted', session_id: 'S_DEL' });
+    sockets[1].emit('session_created', {
+      type: 'session_created',
+      session: { id: 'S_NEW', title: 'Fresh', status: 'running', last_seq: 1 },
+    });
+    catchUpResolver.resolve([
+      { id: 'S1', title: 'Task 1', status: 'waiting_approval', pending_approval_tool: 'run_scratch_python', last_seq: 8 },
+      { id: 'S_DEL', title: 'Stale Zombie', status: 'idle', last_seq: 2 },
+    ]);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const snap = store.getGlobalSessionsSnapshot();
+    assert.equal(snap.waitingApprovalCount, 1);
+    assert.equal(snap.sessions.some((s) => s.id === 'S_DEL'), false, 'deleted session must not resurrect');
+    assert.equal(snap.sessions.some((s) => s.id === 'S_NEW'), true, 'in-flight created session must survive');
+    assert.equal(snap.sessions.find((s) => s.id === 'S1')?.status, 'waiting_approval');
+    assert.deepEqual(alerts, ['S1'], 'approval transition must notify exactly once');
+    assert.equal(intervals.size, 0, 'fallback poll stops once catch-up succeeds while SSE connected');
+
+    // 5) 重复收到相同待审批状态不重复提醒
+    sockets[1].emit('session_update', {
+      type: 'session_update',
+      session: { id: 'S1', status: 'waiting_approval', last_seq: 9 },
+    });
+    assert.deepEqual(alerts, ['S1']);
+
+    // 6) #05 补齐 1：重连 B 补拉在途时再次断线 -> 旧补拉先成功 -> 再连 C 时 C 仍必须发起新一轮补拉捕获待审批
+    sockets[1].emit('session_update', {
+      type: 'session_update',
+      session: { id: 'S1', status: 'running', last_seq: 10 },
+    });
+    sockets[1].fail();
+    const [timerB] = Array.from(timeouts.values());
+    timeouts.clear();
+    timerB.fn();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(sockets.length, 3); // socket B = sockets[2]
+    sockets[2].open();
+    const fetchBResolver = fetchResolvers[fetchResolvers.length - 1];
+
+    // B 的补拉尚在途中 -> B 再次断线
+    sockets[2].fail();
+    // 旧补拉 B 在断线后才返回成功（此时仍为 running），绝不能解除新一轮断线的补拉责任
+    fetchBResolver.resolve([{ id: 'S1', title: 'Task 1', status: 'running', last_seq: 10 }]);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // 连上 C（sockets[3]）-> 必须触发新一轮补拉并捕获 waiting_approval
+    const [timerC] = Array.from(timeouts.values());
+    timeouts.clear();
+    timerC.fn();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(sockets.length, 4);
+    const callsBeforeC = fetchCalls;
+    sockets[3].open();
+    assert.equal(fetchCalls, callsBeforeC + 1, 'C must still run catch-up after stale B fetch succeeded');
+    const fetchCResolver = fetchResolvers[fetchResolvers.length - 1];
+    fetchCResolver.resolve([
+      { id: 'S1', title: 'Task 1', status: 'waiting_approval', pending_approval_tool: 'run_adapter', last_seq: 12 },
+    ]);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(store.getGlobalSessionsSnapshot().waitingApprovalCount, 1);
+    assert.equal(intervals.size, 0);
+
+    // 7) #05 补齐 2：首次补拉失败 -> 标签隐藏停轮询 -> 恢复可见时请求再次失败 -> 兜底轮询必须重新拉起并在随后成功同步
+    sockets[3].emit('session_update', {
+      type: 'session_update',
+      session: { id: 'S1', status: 'running', last_seq: 13 },
+    });
+    sockets[3].fail();
+    const [timerD] = Array.from(timeouts.values());
+    timeouts.clear();
+    timerD.fn();
+    await Promise.resolve();
+    await Promise.resolve();
+    sockets[4].open();
+    fetchResolvers[fetchResolvers.length - 1].reject(new Error('first catch-up failed'));
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(intervals.size, 1);
+
+    // 切后台 -> 轮询暂停
+    const onVis = fakeDoc.listeners.get('visibilitychange');
+    fakeDoc.hidden = true;
+    onVis();
+    assert.equal(intervals.size, 0);
+
+    // 恢复可见 -> 发起补拉并再次失败 -> 即使 SSE 已连上，兜底轮询也必须保持拉起
+    fakeDoc.hidden = false;
+    onVis();
+    fetchResolvers[fetchResolvers.length - 1].reject(new Error('visibility catch-up failed'));
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(intervals.size, 1, 'fallback poll must re-arm when visibility recovery fetch fails during pending catch-up');
+
+    // 随后兜底轮询成功 -> 捕获待审批并关闭轮询
+    const [recoverPoll] = Array.from(intervals.values());
+    recoverPoll.fn();
+    fetchResolvers[fetchResolvers.length - 1].resolve([
+      { id: 'S1', title: 'Task 1', status: 'waiting_approval', pending_approval_tool: 'run_adapter', last_seq: 15 },
+    ]);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(store.getGlobalSessionsSnapshot().waitingApprovalCount, 1);
+    assert.equal(intervals.size, 0);
+
+    // 8) #05 补齐 3：C 已完成校准并关闭轮询后，旧连接 B 的迟到补拉才返回 -> 过期回调绝不得重启 5 秒轮询
+    sockets[4].fail();
+    const [timerE] = Array.from(timeouts.values());
+    timeouts.clear();
+    timerE.fn();
+    await Promise.resolve();
+    await Promise.resolve();
+    sockets[5].open(); // B
+    const staleBFetch = fetchResolvers[fetchResolvers.length - 1];
+    sockets[5].fail();
+    const [timerF] = Array.from(timeouts.values());
+    timeouts.clear();
+    timerF.fn();
+    await Promise.resolve();
+    await Promise.resolve();
+    sockets[6].open(); // C
+    const freshCFetch = fetchResolvers[fetchResolvers.length - 1];
+    freshCFetch.resolve([{ id: 'S1', title: 'Task 1', status: 'running', last_seq: 16 }]);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(intervals.size, 0, 'C succeeded so fallback poll must be stopped');
+    // 现在让过期 B 的旧补拉迟到返回 -> 过期 handleConnReady(B) 回调不得重启轮询
+    staleBFetch.resolve([{ id: 'S1', title: 'Task 1', status: 'running', last_seq: 15 }]);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(intervals.size, 0, 'stale B catch-up returning after C settled must NOT restart 5s poll');
+
+    // 9) #05 补齐 4：SSE 始终健康，仅切回前台时列表请求失败一次 -> 下一次轮询成功即立刻撤销兜底轮询
+    fakeDoc.hidden = true;
+    onVis();
+    fakeDoc.hidden = false;
+    onVis();
+    fetchResolvers[fetchResolvers.length - 1].reject(new Error('single visibility blip'));
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(intervals.size, 1);
+    const [blipPoll] = Array.from(intervals.values());
+    blipPoll.fn();
+    fetchResolvers[fetchResolvers.length - 1].resolve([{ id: 'S1', title: 'Task 1', status: 'running', last_seq: 17 }]);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(intervals.size, 0, 'healthy SSE must stop fallback poll immediately after next list fetch succeeds');
+
+    // 10) #09 联动：畸形列表响应（缺少 sessions 字段）不得清空现有快照
+    fakeDoc.hidden = true;
+    onVis();
+    fakeDoc.hidden = false;
+    onVis();
+    fetchResolvers[fetchResolvers.length - 1].resolve({ ok: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(store.getGlobalSessionsSnapshot().sessions.length, 1);
+
+    unsubAlert();
+    stop();
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDoc;
+    globalThis.EventSource = prevES;
+  }
 });

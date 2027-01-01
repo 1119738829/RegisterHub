@@ -1,7 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowRight, Check, Eye, EyeOff, KeyRound, Layers, QrCode, RefreshCw, ShieldCheck, Sparkles } from 'lucide-react';
 import { apiFetch, getAuthToken, setAuthToken } from '../lib/api';
-import { accessMode, confirmAccess, type VerifiedAccess } from '../lib/consoleAccess';
+import { accessMode, confirmAccess, isTransientAccessConfirmError, type VerifiedAccess } from '../lib/consoleAccess';
 import { localizeMetaSubtitle, useI18n } from '../lib/i18n';
 import { extractQuickLoginCodeFromSearch, normalizeQuickLoginCode } from '../lib/qrSvg';
 import type { AuthStatus, ConsoleMeta } from '../types';
@@ -49,6 +49,30 @@ export function LoginScreen({
   const [showPw, setShowPw] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(initialError);
+  const pendingReceiptRef = useRef<{
+    res: { ok: boolean; token: string };
+    previous: string;
+    fromQuickCode: boolean;
+    normalizedCode?: string;
+    rememberDays?: number;
+  } | null>(null);
+  const authAttemptSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  const clearPendingReceipt = useCallback(() => {
+    pendingReceiptRef.current = null;
+    authAttemptSeqRef.current += 1;
+    setLoading(false);
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      pendingReceiptRef.current = null;
+      authAttemptSeqRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     if (initialError) {
@@ -56,14 +80,53 @@ export function LoginScreen({
     }
   }, [initialError]);
 
-  const finishAuthResponse = async (res: { ok: boolean; token: string }, previous: string) => {
+  const finishAuthResponse = async (
+    res: { ok: boolean; token: string },
+    previous: string,
+    opts?: { fromQuickCode?: boolean; normalizedCode?: string; rememberDays?: number; attemptSeq?: number }
+  ) => {
+    const fromQuickCode = Boolean(opts?.fromQuickCode);
+    const attemptSeq = opts?.attemptSeq ?? authAttemptSeqRef.current;
+    const isCurrentAttempt = () => mountedRef.current && authAttemptSeqRef.current === attemptSeq;
+
     if (managedEdition) {
       try {
-        onSuccess(await confirmAccess(res, previous));
-      } catch {
-        setError(t('未能确认登录状态，请重新检查。', 'Could not confirm sign-in. Recheck access.'));
+        const verified = await confirmAccess(res, previous, false, isCurrentAttempt);
+        if (!isCurrentAttempt()) return;
+        pendingReceiptRef.current = null;
+        onSuccess(verified);
+      } catch (err) {
+        if (!isCurrentAttempt()) return;
+        if (fromQuickCode && isTransientAccessConfirmError(err)) {
+          pendingReceiptRef.current = {
+            res,
+            previous,
+            fromQuickCode: true,
+            normalizedCode: opts?.normalizedCode,
+            rememberDays: opts?.rememberDays,
+          };
+          setError(
+            t(
+              '快捷登录已提交但状态确认中断，请点击「重新检查」重试验证。',
+              'Quick sign-in exchanged, but status verification was interrupted. Click Recheck to retry.'
+            )
+          );
+          return;
+        }
+        pendingReceiptRef.current = null;
+        if (fromQuickCode) {
+          setError(
+            t(
+              '快捷登录验证失效，请重新获取快捷登录码或改用密码登录。',
+              'Quick sign-in verification failed. Generate a new quick code or sign in with password.'
+            )
+          );
+        } else {
+          setError(t('未能确认登录状态，请重新检查。', 'Could not confirm sign-in. Recheck access.'));
+        }
       }
     } else if (res?.token) {
+      if (!isCurrentAttempt()) return;
       setAuthToken(res.token);
       onSuccess();
     } else {
@@ -71,14 +134,52 @@ export function LoginScreen({
     }
   };
 
+  const handleRecheckClick = async () => {
+    if (loading) return;
+    const pending = pendingReceiptRef.current;
+    if (!pending) {
+      onRecheck();
+      return;
+    }
+    const attemptSeq = ++authAttemptSeqRef.current;
+    setLoading(true);
+    setError('');
+    try {
+      await finishAuthResponse(pending.res, pending.previous, {
+        fromQuickCode: pending.fromQuickCode,
+        normalizedCode: pending.normalizedCode,
+        rememberDays: pending.rememberDays,
+        attemptSeq,
+      });
+    } finally {
+      if (mountedRef.current && authAttemptSeqRef.current === attemptSeq) {
+        setLoading(false);
+      }
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (unavailable || loading) return;
-    setError('');
     const rememberDays = rememberDevice ? 30 : 7;
 
     if (allowQuickCode && loginMethod === 'quick') {
       const normalizedCode = resolveManualQuickCode(quickCode);
+      const pending = pendingReceiptRef.current;
+      // 确认中断后若输入与记住设备选项未变，按 Enter 或点主按钮直接复检内存回执，绝不重复兑换一次性登录码
+      if (
+        pending &&
+        pending.fromQuickCode &&
+        normalizedCode &&
+        pending.normalizedCode === normalizedCode &&
+        pending.rememberDays === rememberDays
+      ) {
+        await handleRecheckClick();
+        return;
+      }
+      clearPendingReceipt();
+      const attemptSeq = authAttemptSeqRef.current;
+      setError('');
       if (!normalizedCode) {
         setError(
           t(
@@ -96,18 +197,31 @@ export function LoginScreen({
           body: JSON.stringify({ code: normalizedCode, remember_days: rememberDays }),
           skipAuthRedirect: true,
         });
-        await finishAuthResponse(res, previous);
+        if (!mountedRef.current || authAttemptSeqRef.current !== attemptSeq) return;
+        await finishAuthResponse(res, previous, {
+          fromQuickCode: true,
+          normalizedCode,
+          rememberDays,
+          attemptSeq,
+        });
       } catch (err) {
+        if (!mountedRef.current || authAttemptSeqRef.current !== attemptSeq) return;
         setError(
           err instanceof Error
             ? localizeText(err.message)
             : t('快捷登录码无效、已过期或已被使用', 'Quick-login code is invalid, expired, or already used.')
         );
       } finally {
-        setLoading(false);
+        if (mountedRef.current && authAttemptSeqRef.current === attemptSeq) {
+          setLoading(false);
+        }
       }
       return;
     }
+
+    clearPendingReceipt();
+    const attemptSeq = authAttemptSeqRef.current;
+    setError('');
 
     if (!password.trim()) {
       setError(t('请输入访问密码', 'Please enter your access password'));
@@ -134,11 +248,15 @@ export function LoginScreen({
         body: JSON.stringify(bodyPayload),
         skipAuthRedirect: true,
       });
-      await finishAuthResponse(res, previous);
+      if (!mountedRef.current || authAttemptSeqRef.current !== attemptSeq) return;
+      await finishAuthResponse(res, previous, { fromQuickCode: false, attemptSeq });
     } catch (err) {
+      if (!mountedRef.current || authAttemptSeqRef.current !== attemptSeq) return;
       setError(err instanceof Error ? localizeText(err.message) : t('认证失败', 'Authentication failed'));
     } finally {
-      setLoading(false);
+      if (mountedRef.current && authAttemptSeqRef.current === attemptSeq) {
+        setLoading(false);
+      }
     }
   };
 
@@ -158,7 +276,7 @@ export function LoginScreen({
           <div>
             <div className="text-sm font-semibold tracking-tight">{brand}</div>
             <div className="text-[11px] text-zinc-400">
-              v{meta?.version || '3.1.0'} ·{' '}
+              v{meta?.version || '3.1.1'} ·{' '}
               {meta?.edition === 'pro'
                 ? t('PRO 商业版', 'PRO Edition')
                 : meta?.edition === 'community'
@@ -263,6 +381,8 @@ export function LoginScreen({
                 role="tab"
                 aria-selected={loginMethod === 'password'}
                 onClick={() => {
+                  if (loginMethod === 'password') return;
+                  clearPendingReceipt();
                   setLoginMethod('password');
                   setError('');
                 }}
@@ -280,6 +400,8 @@ export function LoginScreen({
                 role="tab"
                 aria-selected={loginMethod === 'quick'}
                 onClick={() => {
+                  if (loginMethod === 'quick') return;
+                  clearPendingReceipt();
                   setLoginMethod('quick');
                   setError('');
                 }}
@@ -314,7 +436,10 @@ export function LoginScreen({
                   spellCheck={false}
                   autoFocus
                   value={quickCode}
-                  onChange={(e) => setQuickCode(e.target.value)}
+                  onChange={(e) => {
+                    clearPendingReceipt();
+                    setQuickCode(e.target.value);
+                  }}
                   placeholder="XXXX-XXXX-XXXX-XXXX"
                   className="h-10 w-full rounded-lg border border-zinc-200 bg-white px-3 font-mono text-sm tracking-wider text-zinc-900 uppercase placeholder:tracking-normal placeholder:text-zinc-400 focus:border-zinc-400 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
                 />
@@ -337,7 +462,10 @@ export function LoginScreen({
                       autoComplete={isSetup ? 'new-password' : 'current-password'}
                       type={showPw ? 'text' : 'password'}
                       value={password}
-                      onChange={(e) => setPassword(e.target.value)}
+                      onChange={(e) => {
+                        clearPendingReceipt();
+                        setPassword(e.target.value);
+                      }}
                       autoFocus
                       placeholder={isSetup ? t('至少 4 位字符', 'At least 4 characters') : t('输入访问密码', 'Enter access password')}
                       className="h-10 w-full rounded-lg border border-zinc-200 bg-white pr-10 pl-3 text-sm text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-400 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
@@ -361,7 +489,10 @@ export function LoginScreen({
                     <input
                       type={showPw ? 'text' : 'password'}
                       value={confirmPw}
-                      onChange={(e) => setConfirmPw(e.target.value)}
+                      onChange={(e) => {
+                        clearPendingReceipt();
+                        setConfirmPw(e.target.value);
+                      }}
                       placeholder={t('再次输入以确认', 'Re-enter password to confirm')}
                       className="h-10 w-full rounded-lg border border-zinc-200 bg-white px-3 text-sm text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-400 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
                     />
@@ -380,7 +511,10 @@ export function LoginScreen({
                     id="console-login-remember"
                     type="checkbox"
                     checked={rememberDevice}
-                    onChange={(e) => setRememberDevice(e.target.checked)}
+                    onChange={(e) => {
+                      clearPendingReceipt();
+                      setRememberDevice(e.target.checked);
+                    }}
                     className="peer sr-only"
                   />
                   <span
@@ -401,7 +535,7 @@ export function LoginScreen({
             {error && (
               <div role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
                 {error}
-                {managedEdition && <button type="button" className="ml-2 cursor-pointer underline" onClick={onRecheck}>
+                {managedEdition && <button type="button" disabled={loading} className="ml-2 cursor-pointer underline disabled:opacity-50" onClick={() => void handleRecheckClick()}>
                   {t('重新检查', 'Recheck')}
                 </button>}
               </div>

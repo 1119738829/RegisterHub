@@ -99,11 +99,13 @@ import {
 } from '../lib/agentApproval';
 import {
   BTW_ACCEPT_ATTR,
+  BTW_MAX_TEXT_FILES,
   buildBtwBridgeMessage,
   isBtwAllowedFile,
   isBtwImageFile,
   normalizeBtwFileNames,
   normalizeBtwQueue,
+  planBtwRestoreAttachments,
   removeBtwQueueItem,
   splitBtwUploads,
 } from '../lib/btwHelpers';
@@ -120,9 +122,14 @@ import {
   type LocalFilePathHint,
   type QuickCommandPreset,
   QUICK_COMMAND_PRESETS,
+  createSessionLlmPatchQueue,
   detectInterruptedResumeBanner,
   detectLocalFilePathPaste,
   filterChatMessages,
+  matchesConvertedLocalFile,
+  resolveEffectiveModelPrefix,
+  shouldResetLiveStreamOnDetailRefresh,
+  stripLocalPathFromText,
 } from '../lib/mobileChatHelpers';
 import { ApiError, apiFetch, getAuthToken, openAuthedEventSource, streamPostSSE } from '../lib/api';
 import { getViewCache, setViewCache } from '../lib/cache';
@@ -975,7 +982,10 @@ const ToolExecutionCard = React.memo(function ToolExecutionCard({
 
   useEffect(() => {
     if (userToggledRef.current) return;
-    setExpanded(isFailed && autoExpandFailed);
+    // 仅在新失败时自动展开，不随新消息推入把已展开的失败卡骤然收起导致 250px 跳屏
+    if (isFailed && autoExpandFailed) {
+      setExpanded(true);
+    }
   }, [isRunning, isFailed, autoExpandFailed]);
 
   const rawArgs = msg.tool_args ?? msg.args ?? msg.arguments;
@@ -1081,7 +1091,7 @@ const ToolExecutionCard = React.memo(function ToolExecutionCard({
             userToggledRef.current = true;
             setExpanded((e) => !e);
           }}
-          className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-1 text-left text-xs transition-colors hover:bg-[var(--bg-muted)]/60 focus:outline-none cursor-pointer"
+          className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors hover:bg-[var(--bg-muted)]/60 focus:outline-none cursor-pointer"
         >
           <ChevronRight
             className={cn(
@@ -2262,25 +2272,25 @@ const ToolLiveTailBox = React.memo(function ToolLiveTailBox({
   return (
     <div
       data-tool-live-tail="true"
-      className="mt-1.5 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-zinc-950/92 text-zinc-200 dark:bg-zinc-950/95"
+      className="overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
     >
-      <div className="flex items-center justify-between gap-2 border-b border-zinc-800/90 px-2.5 py-1.5 text-[11px]">
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-mantle)]/70 px-3 py-1.5 text-[11px]">
         <div className="flex min-w-0 items-center gap-1.5">
-          <Terminal className="h-3 w-3 shrink-0 text-sky-400" />
-          <span className="truncate font-mono font-medium text-zinc-100">{tail.tool_name}</span>
+          <Terminal className="h-3 w-3 shrink-0 text-[var(--accent-text)]" />
+          <span className="truncate font-mono font-medium text-[var(--text-primary)]">{tail.tool_name}</span>
           {typeof tail.elapsed_s === 'number' && Number.isFinite(tail.elapsed_s) && tail.elapsed_s >= 1 && (
-            <span className="shrink-0 font-mono text-[10px] tabular-nums text-zinc-400">
+            <span className="shrink-0 font-mono text-[10px] tabular-nums text-[var(--text-secondary)]">
               {Math.round(tail.elapsed_s)}s
             </span>
           )}
-          <span className="shrink-0 font-mono text-[10px] tabular-nums text-zinc-500">
+          <span className="shrink-0 font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
             {isEn ? `${tail.lines.length} lines` : `${tail.lines.length} 行`}
           </span>
         </div>
         <button
           type="button"
           onClick={onToggleCollapse}
-          className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
+          className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
         >
           <ChevronRight className={cn('h-3 w-3 transition-transform duration-150', !collapsed && 'rotate-90')} />
           <span>{collapsed ? t('展开实时日志', 'Expand live log') : t('收起实时日志', 'Collapse live log')}</span>
@@ -2294,7 +2304,7 @@ const ToolLiveTailBox = React.memo(function ToolLiveTailBox({
             if (!el) return;
             stickBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
           }}
-          className="stream-scroller m-0 max-h-[160px] overflow-auto px-3 py-2 font-mono text-[11px] leading-4 whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-zinc-200"
+          className="stream-scroller m-0 max-h-[160px] overflow-auto bg-[var(--bg-mantle)]/35 px-3 py-2 font-mono text-[11px] leading-4.5 whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-[var(--text-secondary)] dark:bg-[var(--bg-canvas)]/65 dark:text-zinc-300"
         >
           {text}
         </pre>
@@ -2685,7 +2695,7 @@ const ThinkingBlock = React.memo(function ThinkingBlock({
             if (!el) return;
             stickBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 28;
           }}
-          className="stream-scroller m-0 ml-4 mr-1 mb-0.5 mt-1.5 max-h-60 min-w-0 overflow-x-hidden overflow-y-auto rounded-lg bg-zinc-200/40 px-2.5 py-2 font-sans text-[11.5px] leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-zinc-600 dark:bg-zinc-950/60 dark:text-zinc-300"
+          className="stream-scroller m-0 ml-4 mr-1 mb-0.5 mt-1.5 max-h-60 min-w-0 overflow-x-hidden overflow-y-auto rounded-lg border border-[var(--border-hairline)]/70 bg-[var(--bg-mantle)]/55 px-2.5 py-2 font-sans text-[11.5px] leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-[var(--text-secondary)] dark:bg-[var(--bg-surface)]/65 dark:text-zinc-300"
         >
           {renderedBody}
         </pre>
@@ -2740,6 +2750,7 @@ const AgentModelPicker = React.memo(function AgentModelPicker({
     top?: number;
     bottom?: number;
     left: number;
+    maxHeight?: number;
     ready: boolean;
     openedTop: boolean;
   }>({
@@ -2752,6 +2763,8 @@ const AgentModelPicker = React.memo(function AgentModelPicker({
   const panelRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const allModelsRef = useRef<string[]>([]);
+  const effectiveModelRef = useRef(effectiveModel);
 
   const pinnedSet = useMemo(() => new Set(profile.pinned_models || []), [profile.pinned_models]);
 
@@ -2771,6 +2784,8 @@ const AgentModelPicker = React.memo(function AgentModelPicker({
     for (const m of profile.catalog_models || []) pushOne(m);
     return out;
   }, [effectiveModel, profile.model, profile.pinned_models, profile.catalog_models]);
+  allModelsRef.current = allModels;
+  effectiveModelRef.current = effectiveModel;
 
   const prefixGroups = useMemo(() => {
     const counts = new Map<string, number>();
@@ -2790,77 +2805,105 @@ const AgentModelPicker = React.memo(function AgentModelPicker({
 
   const hasSidebar = prefixGroups.length >= 2;
   const isSearching = query.trim().length > 0;
+  const effectivePrefix = useMemo(
+    () => resolveEffectiveModelPrefix(prefix, prefixGroups, pinnedSet.size, allModels.length),
+    [prefix, prefixGroups, pinnedSet.size, allModels.length]
+  );
 
   // 输入搜索词时自动全局检索，避免切过分组后搜不到其他渠道模型
   const filteredModels = useMemo(() => {
     const q = query.trim().toLowerCase();
     return allModels.filter((m) => {
       if (!q) {
-        if (prefix === '__pinned__' && !pinnedSet.has(m)) return false;
-        if (prefix !== 'all' && prefix !== '__pinned__' && !m.startsWith(`${prefix}/`)) return false;
+        if (effectivePrefix === '__pinned__' && !pinnedSet.has(m)) return false;
+        if (effectivePrefix !== 'all' && effectivePrefix !== '__pinned__' && !m.startsWith(`${effectivePrefix}/`)) return false;
       } else if (!m.toLowerCase().includes(q)) {
         return false;
       }
       return true;
     });
-  }, [allModels, prefix, pinnedSet, query]);
+  }, [allModels, effectivePrefix, pinnedSet, query]);
 
   useEffect(() => {
     setPrefix('all');
   }, [profile.id]);
 
   useEffect(() => {
+    if (prefix !== effectivePrefix) {
+      setPrefix(effectivePrefix);
+    }
+  }, [prefix, effectivePrefix]);
+
+  useEffect(() => {
     setActiveIdx(0);
-  }, [query, prefix, open]);
+  }, [query, effectivePrefix, open]);
 
   useOverlayEscape(open, () => setOpen(false));
 
+  // 仅在弹窗打开瞬间初始化状态；桌面精准指针才自动聚焦搜索框，避免手机触屏弹出软键盘触发 resize 立即闪关
   useEffect(() => {
     if (!open) return;
     setQuery('');
-    const currentIdx = allModels.indexOf(effectiveModel);
+    const currentIdx = allModelsRef.current.indexOf(effectiveModelRef.current);
     setActiveIdx(currentIdx >= 0 ? currentIdx : 0);
-    const t = window.setTimeout(() => searchRef.current?.focus(), 20);
-    const onDown = (e: MouseEvent) => {
+    const canAutoFocus =
+      typeof window !== 'undefined' &&
+      window.innerWidth >= 640 &&
+      Boolean(window.matchMedia?.('(hover: hover) and (pointer: fine)').matches);
+    const timer = canAutoFocus ? window.setTimeout(() => searchRef.current?.focus(), 20) : null;
+    const onDown = (e: PointerEvent) => {
       const target = e.target as Node;
       if (wrapRef.current?.contains(target) || panelRef.current?.contains(target)) return;
       setOpen(false);
     };
-    const onResize = () => setOpen(false);
-    document.addEventListener('mousedown', onDown);
-    window.addEventListener('resize', onResize);
+    document.addEventListener('pointerdown', onDown);
     return () => {
-      window.clearTimeout(t);
-      document.removeEventListener('mousedown', onDown);
-      window.removeEventListener('resize', onResize);
+      if (timer !== null) window.clearTimeout(timer);
+      document.removeEventListener('pointerdown', onDown);
     };
-  }, [open, allModels, effectiveModel]);
+  }, [open]);
 
+  // 视口尺寸或手机软键盘变动时仅重新定位与限高，绝不误关弹窗
   useLayoutEffect(() => {
     if (!mounted) return;
-    const trigger = wrapRef.current;
-    const panel = panelRef.current;
-    if (!trigger || !panel) return;
-    const tr = trigger.getBoundingClientRect();
-    const panelW = panel.offsetWidth || (hasSidebar ? 496 : 340);
-    const panelH = panel.offsetHeight || 390;
-    const gap = 8;
-    const margin = 8;
-    const spaceAbove = tr.top - margin;
-    const spaceBelow = window.innerHeight - tr.bottom - margin;
-    const openedTop = spaceAbove >= Math.min(panelH, 240) || spaceAbove >= spaceBelow;
-    let left = tr.left;
-    if (left + panelW > window.innerWidth - margin) {
-      left = window.innerWidth - panelW - margin;
-    }
-    left = Math.max(margin, left);
-    if (openedTop) {
-      const bottom = Math.max(margin, window.innerHeight - tr.top + gap);
-      setPos({ bottom, left, ready: true, openedTop: true });
-    } else {
-      const top = Math.max(margin, Math.min(tr.bottom + gap, window.innerHeight - panelH - margin));
-      setPos({ top, left, ready: true, openedTop: false });
-    }
+    const updatePos = () => {
+      const trigger = wrapRef.current;
+      const panel = panelRef.current;
+      if (!trigger || !panel) return;
+      const tr = trigger.getBoundingClientRect();
+      const vw = window.visualViewport?.width ?? window.innerWidth;
+      const vh = window.visualViewport?.height ?? window.innerHeight;
+      const panelW = Math.min(panel.offsetWidth || (hasSidebar ? 496 : 340), vw - 16);
+      const panelH = panel.offsetHeight || 390;
+      const gap = 8;
+      const margin = 8;
+      const spaceAbove = Math.max(0, tr.top - margin - gap);
+      const spaceBelow = Math.max(0, vh - tr.bottom - margin - gap);
+      const openedTop = spaceAbove >= Math.min(panelH, 240) || spaceAbove >= spaceBelow;
+      const maxHeight = Math.max(200, Math.min(460, Math.floor(openedTop ? spaceAbove : spaceBelow)));
+      let left = tr.left;
+      if (left + panelW > vw - margin) {
+        left = vw - panelW - margin;
+      }
+      left = Math.max(margin, left);
+      if (openedTop) {
+        const bottom = Math.max(margin, vh - tr.top + gap);
+        setPos({ bottom, left, maxHeight, ready: true, openedTop: true });
+      } else {
+        const top = Math.max(margin, Math.min(tr.bottom + gap, vh - Math.min(panelH, maxHeight) - margin));
+        setPos({ top, left, maxHeight, ready: true, openedTop: false });
+      }
+    };
+    updatePos();
+    const vv = window.visualViewport;
+    window.addEventListener('resize', updatePos);
+    vv?.addEventListener('resize', updatePos);
+    vv?.addEventListener('scroll', updatePos);
+    return () => {
+      window.removeEventListener('resize', updatePos);
+      vv?.removeEventListener('resize', updatePos);
+      vv?.removeEventListener('scroll', updatePos);
+    };
   }, [mounted, open, hasSidebar, filteredModels.length, prefixGroups.length]);
 
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -2886,7 +2929,7 @@ const AgentModelPicker = React.memo(function AgentModelPicker({
     }
   };
 
-  const showChannelTag = isSearching || prefix === 'all' || prefix === '__pinned__';
+  const showChannelTag = isSearching || effectivePrefix === 'all' || effectivePrefix === '__pinned__';
   const shortTriggerModel = effectiveModel ? splitModelId(effectiveModel).shortName : '';
 
   return (
@@ -2939,11 +2982,12 @@ const AgentModelPicker = React.memo(function AgentModelPicker({
               top: pos.openedTop ? undefined : pos.top,
               bottom: pos.openedTop ? pos.bottom : undefined,
               left: pos.left,
+              maxHeight: pos.maxHeight,
               visibility: pos.ready ? 'visible' : 'hidden',
             }}
             className={cn(
               closing ? 'anim-pop-out pointer-events-none' : pos.openedTop ? 'anim-pop-up' : 'anim-pop',
-              hasSidebar ? 'w-[496px]' : 'w-[340px]',
+              hasSidebar ? 'w-[calc(100vw-16px)] sm:w-[496px]' : 'w-[calc(100vw-16px)] sm:w-[340px]',
               'fixed z-[75] flex max-w-[calc(100vw-16px)] flex-col overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-2xl'
             )}
           >
@@ -2992,10 +3036,10 @@ const AgentModelPicker = React.memo(function AgentModelPicker({
                 onKeyDown={handleSearchKeyDown}
                 placeholder={
                   isEn
-                    ? `Search ${allModels.length} models (keyword / provider)...`
-                    : `搜索 ${allModels.length} 个模型（支持关键词 / 渠道名）…`
+                    ? `Search ${allModels.length} models...`
+                    : `搜索 ${allModels.length} 个模型…`
                 }
-                className="min-w-0 flex-1 bg-transparent text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+                className="min-w-0 flex-1 bg-transparent text-[16px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none sm:text-xs"
               />
               {query && (
                 <button
@@ -3034,7 +3078,7 @@ const AgentModelPicker = React.memo(function AgentModelPicker({
                   }}
                   className={cn(
                     'inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-2 text-[11px] whitespace-nowrap transition-colors cursor-pointer',
-                    !isSearching && prefix === 'all'
+                    !isSearching && effectivePrefix === 'all'
                       ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent-text)]'
                       : 'text-[var(--text-secondary)] hover:bg-[var(--bg-muted)]'
                   )}
@@ -3051,7 +3095,7 @@ const AgentModelPicker = React.memo(function AgentModelPicker({
                     }}
                     className={cn(
                       'inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-2 text-[11px] whitespace-nowrap transition-colors cursor-pointer',
-                      !isSearching && prefix === '__pinned__'
+                      !isSearching && effectivePrefix === '__pinned__'
                         ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent-text)]'
                         : 'text-[var(--text-secondary)] hover:bg-[var(--bg-muted)]'
                     )}
@@ -3061,7 +3105,7 @@ const AgentModelPicker = React.memo(function AgentModelPicker({
                   </button>
                 )}
                 {prefixGroups.map(([pfx, cnt]) => {
-                  const active = !isSearching && prefix === pfx;
+                  const active = !isSearching && effectivePrefix === pfx;
                   return (
                     <button
                       key={pfx}
@@ -3085,8 +3129,8 @@ const AgentModelPicker = React.memo(function AgentModelPicker({
               </div>
             )}
 
-            {/* 主体：桌面端左侧渠道垂直分栏 + 右侧纯净模型列表（手机端全宽模型列表） */}
-            <div className="flex h-[280px] min-h-0 overflow-hidden sm:h-[320px]">
+            {/* 主体：桌面端左侧渠道垂直分栏 + 右侧纯净模型列表（手机端自适应限高，避免软键盘顶裁） */}
+            <div className="flex h-[280px] min-h-[120px] flex-1 overflow-hidden sm:h-[320px] sm:flex-none">
               {hasSidebar && (
                 <div className="stream-scroller hidden w-[144px] shrink-0 flex-col gap-0.5 overflow-y-auto border-r border-[var(--border-hairline)] bg-[var(--bg-mantle)] p-1.5 sm:flex">
                   <button
@@ -3097,7 +3141,7 @@ const AgentModelPicker = React.memo(function AgentModelPicker({
                     }}
                     className={cn(
                       'flex h-7 w-full shrink-0 items-center justify-between gap-1.5 rounded-md px-2 text-left text-[11.5px] transition-colors cursor-pointer',
-                      !isSearching && prefix === 'all'
+                      !isSearching && effectivePrefix === 'all'
                         ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent-text)]'
                         : 'text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]'
                     )}
@@ -3115,7 +3159,7 @@ const AgentModelPicker = React.memo(function AgentModelPicker({
                       }}
                       className={cn(
                         'flex h-7 w-full shrink-0 items-center justify-between gap-1.5 rounded-md px-2 text-left text-[11.5px] transition-colors cursor-pointer',
-                        !isSearching && prefix === '__pinned__'
+                        !isSearching && effectivePrefix === '__pinned__'
                           ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent-text)]'
                           : 'text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]'
                       )}
@@ -3134,7 +3178,7 @@ const AgentModelPicker = React.memo(function AgentModelPicker({
                   </div>
 
                   {prefixGroups.map(([pfx, cnt]) => {
-                    const active = !isSearching && prefix === pfx;
+                    const active = !isSearching && effectivePrefix === pfx;
                     return (
                       <button
                         key={pfx}
@@ -3345,11 +3389,17 @@ const ContextWindowPopover = React.memo(function ContextWindowPopover({
   }, []);
 
   const handleMouseEnter = useCallback(() => {
+    if (typeof window !== 'undefined' && !window.matchMedia?.('(hover: hover) and (pointer: fine)').matches) {
+      return;
+    }
     clearHoverCloseTimer();
     setHoverOpen(true);
   }, [clearHoverCloseTimer]);
 
   const handleMouseLeave = useCallback(() => {
+    if (typeof window !== 'undefined' && !window.matchMedia?.('(hover: hover) and (pointer: fine)').matches) {
+      return;
+    }
     clearHoverCloseTimer();
     hoverCloseTimerRef.current = window.setTimeout(() => {
       setHoverOpen(false);
@@ -3368,49 +3418,55 @@ const ContextWindowPopover = React.memo(function ContextWindowPopover({
 
   useEffect(() => {
     if (!open) return;
-    const onDown = (e: MouseEvent) => {
+    const onDown = (e: PointerEvent) => {
       const target = e.target as Node;
       if (wrapRef.current?.contains(target) || panelRef.current?.contains(target)) return;
       setPinnedOpen(false);
       setHoverOpen(false);
     };
-    const onResize = () => {
-      setPinnedOpen(false);
-      setHoverOpen(false);
-    };
-    document.addEventListener('mousedown', onDown);
-    window.addEventListener('resize', onResize);
+    document.addEventListener('pointerdown', onDown);
     return () => {
-      document.removeEventListener('mousedown', onDown);
-      window.removeEventListener('resize', onResize);
+      document.removeEventListener('pointerdown', onDown);
     };
   }, [open]);
 
   useLayoutEffect(() => {
     if (!mounted) return;
-    const trigger = wrapRef.current;
-    const panel = panelRef.current;
-    if (!trigger || !panel) return;
-    const tr = trigger.getBoundingClientRect();
-    const panelW = panel.offsetWidth || 284;
-    const panelH = panel.offsetHeight || 210;
-    const gap = 8;
-    const margin = 8;
-    const spaceAbove = tr.top - margin;
-    const spaceBelow = window.innerHeight - tr.bottom - margin;
-    const openedTop = spaceAbove >= Math.min(panelH, 180) || spaceAbove >= spaceBelow;
-    let left = tr.right - panelW;
-    if (left < margin) left = margin;
-    if (left + panelW > window.innerWidth - margin) {
-      left = Math.max(margin, window.innerWidth - panelW - margin);
-    }
-    if (openedTop) {
-      const bottom = Math.max(margin, window.innerHeight - tr.top + gap);
-      setPos({ bottom, left, ready: true, openedTop: true });
-    } else {
-      const top = Math.max(margin, Math.min(tr.bottom + gap, window.innerHeight - panelH - margin));
-      setPos({ top, left, ready: true, openedTop: false });
-    }
+    const updatePos = () => {
+      const trigger = wrapRef.current;
+      const panel = panelRef.current;
+      if (!trigger || !panel) return;
+      const tr = trigger.getBoundingClientRect();
+      const vw = window.visualViewport?.width ?? window.innerWidth;
+      const vh = window.visualViewport?.height ?? window.innerHeight;
+      const panelW = panel.offsetWidth || 284;
+      const panelH = panel.offsetHeight || 210;
+      const gap = 8;
+      const margin = 8;
+      const spaceAbove = tr.top - margin;
+      const spaceBelow = vh - tr.bottom - margin;
+      const openedTop = spaceAbove >= Math.min(panelH, 180) || spaceAbove >= spaceBelow;
+      let left = tr.right - panelW;
+      if (left < margin) left = margin;
+      if (left + panelW > vw - margin) {
+        left = Math.max(margin, vw - panelW - margin);
+      }
+      if (openedTop) {
+        const bottom = Math.max(margin, vh - tr.top + gap);
+        setPos({ bottom, left, ready: true, openedTop: true });
+      } else {
+        const top = Math.max(margin, Math.min(tr.bottom + gap, vh - panelH - margin));
+        setPos({ top, left, ready: true, openedTop: false });
+      }
+    };
+    updatePos();
+    const vv = window.visualViewport;
+    window.addEventListener('resize', updatePos);
+    vv?.addEventListener('resize', updatePos);
+    return () => {
+      window.removeEventListener('resize', updatePos);
+      vv?.removeEventListener('resize', updatePos);
+    };
   }, [mounted, open]);
 
   const barFillClass =
@@ -3628,45 +3684,54 @@ const PlanTodoPopover = React.memo(function PlanTodoPopover({ steps }: { steps: 
 
   useEffect(() => {
     if (!open) return;
-    const onDown = (e: MouseEvent) => {
+    const onDown = (e: PointerEvent) => {
       const target = e.target as Node;
       if (wrapRef.current?.contains(target) || panelRef.current?.contains(target)) return;
       setOpen(false);
     };
-    const onResize = () => setOpen(false);
-    document.addEventListener('mousedown', onDown);
-    window.addEventListener('resize', onResize);
+    document.addEventListener('pointerdown', onDown);
     return () => {
-      document.removeEventListener('mousedown', onDown);
-      window.removeEventListener('resize', onResize);
+      document.removeEventListener('pointerdown', onDown);
     };
   }, [open]);
 
   useLayoutEffect(() => {
     if (!mounted) return;
-    const trigger = wrapRef.current;
-    const panel = panelRef.current;
-    if (!trigger || !panel) return;
-    const tr = trigger.getBoundingClientRect();
-    const panelW = panel.offsetWidth || 320;
-    const panelH = panel.offsetHeight || 220;
-    const gap = 8;
-    const margin = 8;
-    const spaceAbove = tr.top - margin;
-    const spaceBelow = window.innerHeight - tr.bottom - margin;
-    const openedTop = spaceAbove >= Math.min(panelH, 180) || spaceAbove >= spaceBelow;
-    let left = tr.right - panelW;
-    if (left < margin) left = margin;
-    if (left + panelW > window.innerWidth - margin) {
-      left = Math.max(margin, window.innerWidth - panelW - margin);
-    }
-    if (openedTop) {
-      const bottom = Math.max(margin, window.innerHeight - tr.top + gap);
-      setPos({ bottom, left, ready: true, openedTop: true });
-    } else {
-      const top = Math.max(margin, Math.min(tr.bottom + gap, window.innerHeight - panelH - margin));
-      setPos({ top, left, ready: true, openedTop: false });
-    }
+    const updatePos = () => {
+      const trigger = wrapRef.current;
+      const panel = panelRef.current;
+      if (!trigger || !panel) return;
+      const tr = trigger.getBoundingClientRect();
+      const vw = window.visualViewport?.width ?? window.innerWidth;
+      const vh = window.visualViewport?.height ?? window.innerHeight;
+      const panelW = panel.offsetWidth || 320;
+      const panelH = panel.offsetHeight || 220;
+      const gap = 8;
+      const margin = 8;
+      const spaceAbove = tr.top - margin;
+      const spaceBelow = vh - tr.bottom - margin;
+      const openedTop = spaceAbove >= Math.min(panelH, 180) || spaceAbove >= spaceBelow;
+      let left = tr.right - panelW;
+      if (left < margin) left = margin;
+      if (left + panelW > vw - margin) {
+        left = Math.max(margin, vw - panelW - margin);
+      }
+      if (openedTop) {
+        const bottom = Math.max(margin, vh - tr.top + gap);
+        setPos({ bottom, left, ready: true, openedTop: true });
+      } else {
+        const top = Math.max(margin, Math.min(tr.bottom + gap, vh - panelH - margin));
+        setPos({ top, left, ready: true, openedTop: false });
+      }
+    };
+    updatePos();
+    const vv = window.visualViewport;
+    window.addEventListener('resize', updatePos);
+    vv?.addEventListener('resize', updatePos);
+    return () => {
+      window.removeEventListener('resize', updatePos);
+      vv?.removeEventListener('resize', updatePos);
+    };
   }, [mounted, open, steps.length]);
 
   if (steps.length === 0) return null;
@@ -3864,6 +3929,7 @@ const HistoryMessageBlock = React.memo(function HistoryMessageBlock({
   onPreviewAttachment?: (subpath: string) => void;
 }) {
   const { t } = useI18n();
+  const [mobileStatsOpen, setMobileStatsOpen] = useState(false);
   if (msg.role === 'compaction') {
     return <CompactionDividerCard msg={msg} />;
   }
@@ -4101,7 +4167,6 @@ const HistoryMessageBlock = React.memo(function HistoryMessageBlock({
   const hasVisibleBody = Boolean(displayContent.trim() || hasGoalDoneTag || goalBlockedMatch);
   const thinkingOnly = Boolean(effectiveThinking && !hasVisibleBody);
   const assistantMsgId = String(msg.id || '').trim();
-  const [mobileStatsOpen, setMobileStatsOpen] = useState(false);
   const mobileTokS =
     msg.metrics && typeof msg.metrics.tok_s === 'number' && Number.isFinite(msg.metrics.tok_s) && msg.metrics.tok_s > 0
       ? msg.metrics.tok_s
@@ -4498,19 +4563,20 @@ function createLiveStreamStore(onActiveChange: (active: boolean) => void): LiveS
 const LiveStreamingBubble = React.memo(function LiveStreamingBubble({
   store,
   displayModel,
-  scrollContainerRef,
-  stickBottomRef,
-  programmaticScrollRef,
+  isRunning,
+  runningToolName,
+  runningToolElapsedS,
+  onPinBottom,
 }: {
   store: LiveStreamStore;
   displayModel: string;
-  scrollContainerRef: React.RefObject<HTMLDivElement | null>;
-  stickBottomRef: React.MutableRefObject<boolean>;
-  programmaticScrollRef: React.MutableRefObject<boolean>;
+  isRunning: boolean;
+  runningToolName: string;
+  runningToolElapsedS: number;
+  onPinBottom: () => void;
 }) {
   const { t, isEn } = useI18n();
   const snap = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
-  const rafRef = useRef<number | null>(null);
   const parsedLive = useMemo(
     () => extractInlineThinking(snap.text, snap.thinking, true),
     [snap.text, snap.thinking]
@@ -4519,69 +4585,73 @@ const LiveStreamingBubble = React.memo(function LiveStreamingBubble({
   const liveText = parsedLive.content;
   const hasContent = Boolean(liveThinking || liveText || snap.toolCall);
 
-  const hasThinking = Boolean(liveThinking);
-  useEffect(() => {
-    if (!hasContent || !stickBottomRef.current) return;
-    if (rafRef.current !== null) return;
-    rafRef.current = window.requestAnimationFrame(() => {
-      rafRef.current = null;
-      const el = scrollContainerRef.current;
-      if (!el || !stickBottomRef.current) return;
-      programmaticScrollRef.current = true;
-      el.scrollTop = el.scrollHeight;
-      window.requestAnimationFrame(() => {
-        programmaticScrollRef.current = false;
-      });
-    });
-  }, [hasContent, hasThinking, liveText.length, snap.toolCall?.chars, scrollContainerRef, stickBottomRef, programmaticScrollRef]);
+  const hasLiveThinking = Boolean(liveThinking);
 
-  useEffect(() => {
-    return () => {
-      if (rafRef.current !== null) {
-        window.cancelAnimationFrame(rafRef.current);
-        rafRef.current = null;
-      }
-    };
-  }, []);
+  // 绘制前同步贴底，消除流式吐字与工具参数生成时的 1 帧滞后跳动（折叠思考文本增长不改高度，仅在显隐切换时同步）
+  useLayoutEffect(() => {
+    if (!hasContent && !isRunning) return;
+    onPinBottom();
+  }, [
+    hasContent,
+    isRunning,
+    hasLiveThinking,
+    liveText.length,
+    snap.toolCall?.chars,
+    snap.toolCall?.preview,
+    onPinBottom,
+  ]);
 
-  if (!hasContent) return null;
+  if (!hasContent && !isRunning) return null;
 
   return (
-    <div className="min-w-0 overflow-hidden rounded-xl bg-[var(--assistant-bubble-bg)] px-4 py-3 ring-1 ring-[var(--accent-border)]/35">
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px]">
-        <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[var(--text-secondary)]">
-          <span className="inline-flex items-center gap-0.5" aria-hidden="true">
+    <div
+      className={cn(
+        'min-w-0 overflow-hidden rounded-xl px-3.5 py-2.5 ring-1 transition-colors',
+        hasContent
+          ? 'bg-[var(--assistant-bubble-bg)] ring-[var(--accent-border)]/35'
+          : 'bg-[var(--bg-mantle)]/55 ring-[var(--border-hairline)]'
+      )}
+    >
+      <div className="flex h-6 flex-nowrap items-center justify-between gap-2 text-[11px]">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-[var(--text-secondary)]">
+          <span className="inline-flex shrink-0 items-center gap-0.5" aria-hidden="true">
             <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent-bar)] [animation-delay:-0.3s]" />
             <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent-bar)] [animation-delay:-0.15s]" />
             <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent-bar)]" />
           </span>
-          <span className="font-medium">
+          {displayModel && displayModel !== '未绑定模型' && displayModel !== 'No model' && (
+            <span
+              title={displayModel}
+              className="max-w-[148px] shrink-0 truncate rounded bg-zinc-200/70 px-1.5 py-0.5 text-[10.5px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300"
+            >
+              {shortenModelName(displayModel)}
+            </span>
+          )}
+          <span className="min-w-0 truncate font-medium">
             {snap.toolCall
               ? isEn
                 ? `Streaming tool args · ${snap.toolCall.name}...`
                 : `正在流式生成工具参数 · ${snap.toolCall.name}…`
-              : (snap.metrics?.stalledSec ?? 0) >= 5
+              : hasContent && (snap.metrics?.stalledSec ?? 0) >= 5
                 ? isEn
                   ? `Waiting for model / tool args... (${snap.metrics!.stalledSec}s)`
                   : `等待模型继续 / 生成工具参数中…（已等待 ${snap.metrics!.stalledSec}s）`
                 : liveText
                   ? t('正在实时输出…', 'Streaming output...')
-                  : t('正在思考…', 'Thinking...')}
+                  : liveThinking
+                    ? t('正在思考…', 'Thinking...')
+                    : runningToolName
+                      ? isEn
+                        ? `Running tool: ${runningToolName}${runningToolElapsedS >= 1 ? ` (${Math.round(runningToolElapsedS)}s)` : ''}...`
+                        : `正在执行工具：${runningToolName}${runningToolElapsedS >= 1 ? `（已耗时 ${Math.round(runningToolElapsedS)}s）` : ''}…`
+                      : t('Agent 正在思考并调度工具…', 'Agent is thinking and calling tools...')}
           </span>
-          {displayModel && displayModel !== '未绑定模型' && displayModel !== 'No model' && (
-            <span
-              title={displayModel}
-              className="max-w-[160px] truncate rounded bg-zinc-200/70 px-1.5 py-0.5 text-[10.5px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300"
-            >
-              {shortenModelName(displayModel)}
-            </span>
-          )}
         </div>
-        <div className="flex shrink-0 items-center gap-1.5 font-sans text-[11px] tabular-nums">
+        <div className="flex h-5 shrink-0 items-center gap-1.5 font-sans text-[11px] tabular-nums">
           {snap.metrics?.estTokS !== null && snap.metrics?.estTokS !== undefined && (
             <span
               title={t('实时流式估算吞吐速率', 'Estimated live throughput')}
-              className="inline-flex items-baseline gap-0.5 rounded-md border border-zinc-200/85 bg-zinc-100/80 px-1.5 py-0.5 tabular-nums dark:border-zinc-800 dark:bg-zinc-900/90"
+              className="inline-flex h-5 items-center gap-0.5 rounded-md border border-zinc-200/85 bg-zinc-100/80 px-1.5 tabular-nums dark:border-zinc-800 dark:bg-zinc-900/90"
             >
               <span className="font-semibold text-zinc-800 dark:text-zinc-100">
                 ~{snap.metrics.estTokS.toFixed(1)}
@@ -4604,9 +4674,13 @@ const LiveStreamingBubble = React.memo(function LiveStreamingBubble({
         </div>
       </div>
       {liveThinking && (
-        <ThinkingBlock text={liveThinking} live className={liveText || snap.toolCall ? 'mb-2' : undefined} />
+        <ThinkingBlock text={liveThinking} live className={cn('mt-1.5', (liveText || snap.toolCall) && 'mb-2')} />
       )}
-      {liveText && <MarkdownRenderer text={liveText} streaming />}
+      {liveText && (
+        <div className={cn(!liveThinking && 'mt-2')}>
+          <MarkdownRenderer text={liveText} streaming />
+        </div>
+      )}
       {snap.toolCall && (
         <div className="mt-2 overflow-hidden rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-mantle)] px-2.5 py-2">
           <div className="flex items-center justify-between gap-2 text-[11px]">
@@ -4660,11 +4734,15 @@ const LiveTokSReadout = React.memo(function LiveTokSReadout({
               ? `Last turn speed${lastTtftMs > 0 ? ` · TTFT ${formatDurationBrief(lastTtftMs)}` : ''}`
               : `最近一轮速率${lastTtftMs > 0 ? ` · 首字 ${formatDurationBrief(lastTtftMs)}` : ''}`
         }
-        className="inline-flex items-baseline gap-0.5 text-zinc-600 dark:text-zinc-300"
+        className="inline-flex min-w-[76px] items-baseline justify-end gap-0.5 text-zinc-600 tabular-nums dark:text-zinc-300"
       >
-        {liveEst !== null && (
-          <span className="mr-0.5 inline-block h-1.5 w-1.5 self-center animate-pulse rounded-full bg-zinc-500 dark:bg-zinc-400" />
-        )}
+        <span
+          aria-hidden="true"
+          className={cn(
+            'mr-0.5 inline-block h-1.5 w-1.5 shrink-0 self-center rounded-full bg-zinc-500 dark:bg-zinc-400',
+            liveEst !== null ? 'animate-pulse opacity-100' : 'opacity-0'
+          )}
+        />
         <span className="font-medium">
           {liveEst !== null ? '~' : ''}
           {activeTokS.toFixed(1)}
@@ -5030,18 +5108,27 @@ export const AgentChatPage = React.memo(function AgentChatPage({
   const [activeLlmId, setActiveLlmId] = useState(() => getViewCache<string>('agent:activeLlmId') || '');
   const [promotingProfile, setPromotingProfile] = useState(false);
   const [switchingPinnedModel, setSwitchingPinnedModel] = useState(false);
+  const switchingPinnedModelCountRef = useRef(0);
   const [refreshingProfileModels, setRefreshingProfileModels] = useState(false);
   const [selectedModelOverride, setSelectedModelOverride] = useState('');
   const [selectedReasoningEffort, setSelectedReasoningEffort] = useState<SessionReasoningEffort>('');
   const [savingReasoningEffort, setSavingReasoningEffort] = useState(false);
+  const savingReasoningEffortCountRef = useRef(0);
   const [probingReasoningKey, setProbingReasoningKey] = useState<string | null>(null);
   const autoProbedReasoningRef = useRef<Set<string>>(new Set());
 
   // Sessions & active session detail
   const [sessions, setSessions] = useState<AgentSessionSummary[]>(() => cachedSessions || []);
+  const sessionsRef = useRef<AgentSessionSummary[]>(sessions);
+  sessionsRef.current = sessions;
+  const purgeDeletedSessionLocallyRef = useRef<
+    ((sid: string, opts?: { notifyRemote?: boolean; fallbackSessions?: AgentSessionSummary[] }) => void) | null
+  >(null);
   const [sessionsLoading, setSessionsLoading] = useState<boolean>(() => !cachedSessions);
   const [sessionSearch, setSessionSearch] = useState('');
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
+  const renamingSessionIdRef = useRef<string | null>(null);
+  renamingSessionIdRef.current = renamingSessionId;
   const [renameDraft, setRenameDraft] = useState('');
   const [renameSaving, setRenameSaving] = useState(false);
   const initialSessionId = initBoot.initialSessionId;
@@ -5153,10 +5240,11 @@ export const AgentChatPage = React.memo(function AgentChatPage({
   const [slashActiveIdx, setSlashActiveIdx] = useState(0);
   const slashItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const composerAnchorRef = useRef<HTMLDivElement>(null);
-  const [slashPos, setSlashPos] = useState<{ left: number; bottom: number; width: number }>({
+  const [slashPos, setSlashPos] = useState<{ left: number; bottom: number; width: number; maxHeight: number }>({
     left: 16,
     bottom: 84,
     width: 560,
+    maxHeight: 320,
   });
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
@@ -5184,6 +5272,8 @@ export const AgentChatPage = React.memo(function AgentChatPage({
   const [failedDraftsBySession, setFailedDraftsBySession] = useState<Record<string, ComposerDraft[]>>(
     () => initBoot.drafts.saved || {}
   );
+  const failedDraftsBySessionRef = useRef(failedDraftsBySession);
+  failedDraftsBySessionRef.current = failedDraftsBySession;
   const deletedSessionIdsRef = useRef(new Set<string>());
   const uploadOwnerRef = useRef('');
   const [uploadOwner, setUploadOwner] = useState('');
@@ -5323,6 +5413,9 @@ export const AgentChatPage = React.memo(function AgentChatPage({
   const btwTextareaRef = useRef<HTMLTextAreaElement>(null);
   const btwStickBottomRef = useRef(true);
   const btwProgrammaticScrollRef = useRef(false);
+  const btwProgrammaticScrollTokenRef = useRef(0);
+  const btwProgrammaticScrollRafRef = useRef<number | null>(null);
+  const btwLastScrollTopRef = useRef(0);
   const btwSmoothTimerRef = useRef<number | null>(null);
   const [btwShowJumpBottom, setBtwShowJumpBottom] = useState(false);
   // Phase 1: per-session permission mode, live tool tail & pending-approval jump
@@ -5437,19 +5530,16 @@ export const AgentChatPage = React.memo(function AgentChatPage({
   }, [rewindArmedId]);
   useEffect(() => {
     if (!outlineOpen) return;
-    const onDown = (e: MouseEvent) => {
+    const onDown = (e: PointerEvent) => {
       const target = e.target as Node;
       if (outlineRef.current?.contains(target) || outlineMenuRef.current?.contains(target)) {
         return;
       }
       setOutlineOpen(false);
     };
-    const onResize = () => setOutlineOpen(false);
-    document.addEventListener('mousedown', onDown);
-    window.addEventListener('resize', onResize);
+    document.addEventListener('pointerdown', onDown);
     return () => {
-      document.removeEventListener('mousedown', onDown);
-      window.removeEventListener('resize', onResize);
+      document.removeEventListener('pointerdown', onDown);
     };
   }, [outlineOpen]);
   useLayoutEffect(() => {
@@ -5457,37 +5547,46 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       setOutlinePos((p) => (p.ready ? { ...p, ready: false } : p));
       return;
     }
-    const trigger = outlineRef.current;
-    const menu = outlineMenuRef.current;
-    if (!trigger) return;
-    const tr = trigger.getBoundingClientRect();
-    const menuW = menu?.offsetWidth || 300;
-    const menuH = menu?.offsetHeight || 320;
-    const margin = 8;
-    const gap = 6;
-    const left = Math.max(margin, Math.min(tr.right - menuW, window.innerWidth - menuW - margin));
-    const spaceBelow = window.innerHeight - tr.bottom - margin;
-    const top =
-      spaceBelow >= menuH + gap
-        ? tr.bottom + gap
-        : Math.max(margin, tr.top - menuH - gap);
-    setOutlinePos({ top, left, ready: true });
+    const updatePos = () => {
+      const trigger = outlineRef.current;
+      const menu = outlineMenuRef.current;
+      if (!trigger) return;
+      const tr = trigger.getBoundingClientRect();
+      const vw = window.visualViewport?.width ?? window.innerWidth;
+      const vh = window.visualViewport?.height ?? window.innerHeight;
+      const menuW = menu?.offsetWidth || 300;
+      const menuH = menu?.offsetHeight || 320;
+      const margin = 8;
+      const gap = 6;
+      const left = Math.max(margin, Math.min(tr.right - menuW, vw - menuW - margin));
+      const spaceBelow = vh - tr.bottom - margin;
+      const top =
+        spaceBelow >= menuH + gap
+          ? tr.bottom + gap
+          : Math.max(margin, tr.top - menuH - gap);
+      setOutlinePos({ top, left, ready: true });
+    };
+    updatePos();
+    const vv = window.visualViewport;
+    window.addEventListener('resize', updatePos);
+    vv?.addEventListener('resize', updatePos);
+    return () => {
+      window.removeEventListener('resize', updatePos);
+      vv?.removeEventListener('resize', updatePos);
+    };
   }, [outlineOpen]);
   useEffect(() => {
     if (!headerMoreOpen) return;
-    const onDown = (e: MouseEvent) => {
+    const onDown = (e: PointerEvent) => {
       const target = e.target as Node;
       if (headerMoreRef.current?.contains(target) || headerMoreMenuRef.current?.contains(target)) {
         return;
       }
       setHeaderMoreOpen(false);
     };
-    const onResize = () => setHeaderMoreOpen(false);
-    document.addEventListener('mousedown', onDown);
-    window.addEventListener('resize', onResize);
+    document.addEventListener('pointerdown', onDown);
     return () => {
-      document.removeEventListener('mousedown', onDown);
-      window.removeEventListener('resize', onResize);
+      document.removeEventListener('pointerdown', onDown);
     };
   }, [headerMoreOpen]);
 
@@ -5496,21 +5595,33 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       setHeaderMorePos((p) => (p.ready ? { ...p, ready: false } : p));
       return;
     }
-    const trigger = headerMoreRef.current;
-    const menu = headerMoreMenuRef.current;
-    if (!trigger) return;
-    const tr = trigger.getBoundingClientRect();
-    const menuW = menu?.offsetWidth || 240;
-    const menuH = menu?.offsetHeight || 260;
-    const margin = 8;
-    const gap = 6;
-    const left = Math.max(margin, Math.min(tr.right - menuW, window.innerWidth - menuW - margin));
-    const spaceBelow = window.innerHeight - tr.bottom - margin;
-    const top =
-      spaceBelow >= menuH + gap
-        ? tr.bottom + gap
-        : Math.max(margin, tr.top - menuH - gap);
-    setHeaderMorePos({ top, left, ready: true });
+    const updatePos = () => {
+      const trigger = headerMoreRef.current;
+      const menu = headerMoreMenuRef.current;
+      if (!trigger) return;
+      const tr = trigger.getBoundingClientRect();
+      const vw = window.visualViewport?.width ?? window.innerWidth;
+      const vh = window.visualViewport?.height ?? window.innerHeight;
+      const menuW = menu?.offsetWidth || 240;
+      const menuH = menu?.offsetHeight || 260;
+      const margin = 8;
+      const gap = 6;
+      const left = Math.max(margin, Math.min(tr.right - menuW, vw - menuW - margin));
+      const spaceBelow = vh - tr.bottom - margin;
+      const top =
+        spaceBelow >= menuH + gap
+          ? tr.bottom + gap
+          : Math.max(margin, tr.top - menuH - gap);
+      setHeaderMorePos({ top, left, ready: true });
+    };
+    updatePos();
+    const vv = window.visualViewport;
+    window.addEventListener('resize', updatePos);
+    vv?.addEventListener('resize', updatePos);
+    return () => {
+      window.removeEventListener('resize', updatePos);
+      vv?.removeEventListener('resize', updatePos);
+    };
   }, [headerMoreOpen]);
 
   const clearBtwFlushTimerForSession = useCallback((sid: string) => {
@@ -5636,6 +5747,10 @@ export const AgentChatPage = React.memo(function AgentChatPage({
         window.clearTimeout(btwSmoothTimerRef.current);
         btwSmoothTimerRef.current = null;
       }
+      if (btwProgrammaticScrollRafRef.current !== null) {
+        window.cancelAnimationFrame(btwProgrammaticScrollRafRef.current);
+        btwProgrammaticScrollRafRef.current = null;
+      }
       if (copiedMdTimerRef.current !== null) {
         window.clearTimeout(copiedMdTimerRef.current);
       }
@@ -5653,18 +5768,6 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     setBtwShowJumpBottom(false);
   }, [activeSessionId]);
 
-  // 旁路输入框自适应增高（最大约 120px）
-  useEffect(() => {
-    const el = btwTextareaRef.current;
-    if (!el) return;
-    if (!btwInput) {
-      el.style.height = '44px';
-      return;
-    }
-    el.style.height = 'auto';
-    el.style.height = `${Math.min(120, Math.max(44, el.scrollHeight))}px`;
-  }, [btwInput, btwOpen]);
-
   const scrollBtwToBottom = useCallback((instant = false) => {
     const el = btwScrollRef.current;
     if (!el || !btwStickBottomRef.current) return;
@@ -5672,19 +5775,42 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       window.clearTimeout(btwSmoothTimerRef.current);
       btwSmoothTimerRef.current = null;
     }
-    btwProgrammaticScrollRef.current = true;
+    if (btwProgrammaticScrollRafRef.current !== null) {
+      window.cancelAnimationFrame(btwProgrammaticScrollRafRef.current);
+      btwProgrammaticScrollRafRef.current = null;
+    }
     setBtwShowJumpBottom(false);
     if (instant) {
+      if (el.scrollHeight - el.scrollTop - el.clientHeight <= 1) return;
+      const token = ++btwProgrammaticScrollTokenRef.current;
+      btwProgrammaticScrollRef.current = true;
       el.scrollTop = el.scrollHeight;
-      window.requestAnimationFrame(() => {
-        btwProgrammaticScrollRef.current = false;
+      btwLastScrollTopRef.current = el.scrollTop;
+      btwProgrammaticScrollRafRef.current = window.requestAnimationFrame(() => {
+        btwProgrammaticScrollRafRef.current = window.requestAnimationFrame(() => {
+          btwProgrammaticScrollRafRef.current = null;
+          if (btwProgrammaticScrollTokenRef.current === token) {
+            btwProgrammaticScrollRef.current = false;
+          }
+        });
       });
     } else {
+      const token = ++btwProgrammaticScrollTokenRef.current;
+      btwProgrammaticScrollRef.current = true;
+      const finish = () => {
+        if (btwSmoothTimerRef.current !== null) {
+          window.clearTimeout(btwSmoothTimerRef.current);
+          btwSmoothTimerRef.current = null;
+        }
+        el.removeEventListener('scrollend', finish);
+        if (btwProgrammaticScrollTokenRef.current === token) {
+          btwLastScrollTopRef.current = el.scrollTop;
+          btwProgrammaticScrollRef.current = false;
+        }
+      };
+      el.addEventListener('scrollend', finish, { once: true });
       el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-      btwSmoothTimerRef.current = window.setTimeout(() => {
-        btwSmoothTimerRef.current = null;
-        btwProgrammaticScrollRef.current = false;
-      }, 240);
+      btwSmoothTimerRef.current = window.setTimeout(finish, 900);
     }
   }, []);
 
@@ -5715,6 +5841,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const scrollContentRef = useRef<HTMLDivElement>(null);
   const touchStartYRef = useRef<number | null>(null);
   const stickBottomRef = useRef(true);
   const renameInputRef = useRef<HTMLInputElement>(null);
@@ -5729,8 +5856,6 @@ export const AgentChatPage = React.memo(function AgentChatPage({
         const el = composerRef.current;
         if (!el) return;
         el.focus();
-        el.style.height = 'auto';
-        el.style.height = `${Math.min(el.scrollHeight, 136)}px`;
         const endPos = el.value.length;
         el.setSelectionRange(endPos, endPos);
       });
@@ -5740,6 +5865,10 @@ export const AgentChatPage = React.memo(function AgentChatPage({
   const renameCancelledRef = useRef(false);
   const renameSavingRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const pendingPathConvertRef = useRef<{ key: string; path: string; basename: string } | null>(null);
+  const sideClearGenBySessionRef = useRef<Map<string, number>>(new Map());
+  const sideClearedEventCountBySessionRef = useRef<Map<string, number>>(new Map());
+  const verifyingMissingSessionRef = useRef<Set<string>>(new Set());
   const sseStateRef = useRef<'idle' | 'connected' | 'reconnecting'>('idle');
   const activeSessionIdRef = useRef(initialSessionId);
   const selectedProfileIdRef = useRef(selectedProfileId);
@@ -5748,22 +5877,50 @@ export const AgentChatPage = React.memo(function AgentChatPage({
   selectedModelOverrideRef.current = selectedModelOverride;
   const selectedReasoningEffortRef = useRef(selectedReasoningEffort);
   selectedReasoningEffortRef.current = selectedReasoningEffort;
+  const sessionLlmPatchQueueRef = useRef<ReturnType<
+    typeof createSessionLlmPatchQueue<
+      { profileId: string; model: string; reasoningEffort: SessionReasoningEffort },
+      { llm_profile_id?: string; llm_model?: string; llm_reasoning_effort?: string }
+    >
+  > | null>(null);
+  if (!sessionLlmPatchQueueRef.current) {
+    sessionLlmPatchQueueRef.current = createSessionLlmPatchQueue(
+      (sid, payload) =>
+        apiFetch(`/api/agent/sessions/${encodeURIComponent(sid)}`, {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        })
+    );
+  }
   const sessionDetailRef = useRef(sessionDetail);
   sessionDetailRef.current = sessionDetail;
   const detailCacheRef = useRef<Record<string, AgentSessionDetail>>(
     initialSessionDetail?.id ? { [initialSessionDetail.id]: initialSessionDetail } : {}
   );
   const detailFetchSeqRef = useRef(0);
+  const inFlightDetailReqRef = useRef<{ sid: string; reqId: number } | null>(null);
   const rewindFloorRef = useRef(getViewCache<Map<string, number>>('agent:rewindFloors') ?? new Map<string, number>());
   const listFetchSeqRef = useRef(0);
   const prefetchInFlightRef = useRef(new Map<string, {
     startedAt: number;
     lastSend: number | undefined;
+    llmEpoch?: number;
     request: Promise<AgentSessionDetail | { session: AgentSessionDetail }>;
   }>());
   const prevScrolledSessionRef = useRef('');
   const instantScrollPendingRef = useRef(true);
   const programmaticScrollRef = useRef(false);
+  const programmaticScrollTokenRef = useRef(0);
+  const programmaticScrollRafRef = useRef<number | null>(null);
+  const lastScrollTopRef = useRef(0);
+  const lastComposerClientHRef = useRef<number | null>(null);
+  const smoothScrollCleanupRef = useRef<(() => void) | null>(null);
+  const scrollWindowStartRef = useRef<{ key: string; start: number; pinned: boolean }>({
+    key: '',
+    start: 0,
+    pinned: false,
+  });
+  const [, setWindowReclaimTick] = useState(0);
   const prependAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
   const skipNextDetailLoadRef = useRef('');
   const suppressAutoSelectRef = useRef<boolean>(initBoot.initialSuppressAutoSelect);
@@ -5809,12 +5966,22 @@ export const AgentChatPage = React.memo(function AgentChatPage({
 
   const scheduleReclaimIfAtBottom = useCallback(() => {
     cancelReclaimTimer();
-    if (!stickBottomRef.current || visibleBlockLimitRef.current <= RECLAIM_VISIBLE_BLOCKS) return;
+    if (!stickBottomRef.current) return;
+    if (visibleBlockLimitRef.current <= RECLAIM_VISIBLE_BLOCKS && !scrollWindowStartRef.current.pinned) return;
     reclaimTimerRef.current = window.setTimeout(() => {
       reclaimTimerRef.current = null;
-      if (stickBottomRef.current && visibleBlockLimitRef.current > RECLAIM_VISIBLE_BLOCKS) {
+      const el = scrollContainerRef.current;
+      const trulyAtBottom = el ? el.scrollHeight - el.scrollTop - el.clientHeight <= 12 : false;
+      const needTrimLimit = visibleBlockLimitRef.current > RECLAIM_VISIBLE_BLOCKS;
+      const needReleasePin = scrollWindowStartRef.current.pinned;
+      if (stickBottomRef.current && trulyAtBottom && (needTrimLimit || needReleasePin)) {
+        scrollWindowStartRef.current = { ...scrollWindowStartRef.current, pinned: false };
         instantScrollPendingRef.current = true;
-        setVisibleBlockLimit(RECLAIM_VISIBLE_BLOCKS);
+        if (needTrimLimit) {
+          setVisibleBlockLimit(RECLAIM_VISIBLE_BLOCKS);
+        } else {
+          setWindowReclaimTick((v) => v + 1);
+        }
       }
     }, 2200);
   }, [cancelReclaimTimer]);
@@ -5822,9 +5989,15 @@ export const AgentChatPage = React.memo(function AgentChatPage({
   useEffect(() => {
     return () => {
       cancelReclaimTimer();
+      smoothScrollCleanupRef.current?.();
+      smoothScrollCleanupRef.current = null;
       if (smoothScrollTimerRef.current !== null) {
         window.clearTimeout(smoothScrollTimerRef.current);
         smoothScrollTimerRef.current = null;
+      }
+      if (programmaticScrollRafRef.current !== null) {
+        window.cancelAnimationFrame(programmaticScrollRafRef.current);
+        programmaticScrollRafRef.current = null;
       }
       liveStreamStore.dispose();
     };
@@ -5837,6 +6010,15 @@ export const AgentChatPage = React.memo(function AgentChatPage({
   useOverlayEscape(btwOpen, () => setBtwOpen(false));
 
   // 持久保存每会话草稿（主输入框、/btw 旁路输入框、快速直跑栏）及待发附件缓存，切页与刷新均不丢失
+  // 持久保存每会话草稿（250ms 防抖避免每次按键同步序列化落盘，卸载时立即 flush 保证不丢稿）
+  const draftPersistPayloadRef = useRef<{
+    composer: Record<string, string>;
+    btw: Record<string, string>;
+    meta: Record<string, { targetUrl?: string; instruction?: string }>;
+    saved: Record<string, ComposerDraft[]>;
+    uploads: Record<string, AgentSessionUpload[]>;
+    autofix: Record<string, AgentAutofixPayload | null>;
+  } | null>(null);
   useEffect(() => {
     const metaToPersist: Record<string, { targetUrl?: string; instruction?: string }> = {};
     const autofixMap: Record<string, AgentAutofixPayload | null> = {};
@@ -5851,15 +6033,53 @@ export const AgentChatPage = React.memo(function AgentChatPage({
         autofixMap[k] = v.autofix;
       }
     }
-    saveAgentDrafts({
+    const payload = {
       composer: composerBySession,
       btw: btwDraftBySession,
       meta: metaToPersist,
       saved: failedDraftsBySession,
       uploads: pendingUploadsBySession,
-    });
-    setViewCache('agent:autofixBySession', autofixMap);
+      autofix: autofixMap,
+    };
+    draftPersistPayloadRef.current = payload;
+    const timer = window.setTimeout(() => {
+      draftPersistPayloadRef.current = null;
+      saveAgentDrafts({
+        composer: payload.composer,
+        btw: payload.btw,
+        meta: payload.meta,
+        saved: payload.saved,
+        uploads: payload.uploads,
+      });
+      setViewCache('agent:autofixBySession', payload.autofix);
+    }, 250);
+    return () => {
+      window.clearTimeout(timer);
+    };
   }, [composerBySession, btwDraftBySession, draftMetaBySession, failedDraftsBySession, pendingUploadsBySession]);
+
+  useEffect(() => {
+    const flushPendingDrafts = () => {
+      const pending = draftPersistPayloadRef.current;
+      if (!pending) return;
+      draftPersistPayloadRef.current = null;
+      saveAgentDrafts({
+        composer: pending.composer,
+        btw: pending.btw,
+        meta: pending.meta,
+        saved: pending.saved,
+        uploads: pending.uploads,
+      });
+      setViewCache('agent:autofixBySession', pending.autofix);
+    };
+    window.addEventListener('pagehide', flushPendingDrafts);
+    window.addEventListener('beforeunload', flushPendingDrafts);
+    return () => {
+      window.removeEventListener('pagehide', flushPendingDrafts);
+      window.removeEventListener('beforeunload', flushPendingDrafts);
+      flushPendingDrafts();
+    };
+  }, []);
 
   useEffect(() => {
     setViewCache('agent:btwPendingImages', btwPendingImagesBySession);
@@ -5879,25 +6099,26 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     setSlashDismissed(true);
     setPastedLocalPath(null);
     setDismissedPathHint('');
+    pendingPathConvertRef.current = null;
   }, [activeSessionId]);
+
+  useEffect(() => {
+    const inputEl = fileInputRef.current;
+    if (!inputEl) return;
+    const onCancel = () => {
+      pendingPathConvertRef.current = null;
+    };
+    inputEl.addEventListener('cancel', onCancel);
+    return () => {
+      inputEl.removeEventListener('cancel', onCancel);
+    };
+  }, []);
 
   useEffect(() => {
     if (pastedLocalPath && !composerText.includes(pastedLocalPath.path)) {
       setPastedLocalPath(null);
     }
   }, [composerText, pastedLocalPath]);
-
-  // Auto-grow unified composer textarea smoothly up to 136px (单行短文本跳过强制回流)
-  useEffect(() => {
-    const el = composerRef.current;
-    if (!el) return;
-    if (!composerText || (!composerText.includes('\n') && composerText.length < 30)) {
-      if (el.style.height !== '32px') el.style.height = '32px';
-      return;
-    }
-    el.style.height = 'auto';
-    el.style.height = `${Math.min(136, Math.max(32, el.scrollHeight))}px`;
-  }, [composerText]);
 
   useEffect(() => {
     if (renamingSessionId) {
@@ -5923,13 +6144,43 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     }
   }, []);
 
+  const verifySessionStillExists = useCallback(async (sid: string) => {
+    if (!sid || deletedSessionIdsRef.current.has(sid) || verifyingMissingSessionRef.current.has(sid)) return;
+    if (activeSessionIdRef.current !== sid) return;
+    verifyingMissingSessionRef.current.add(sid);
+    try {
+      await apiFetch<AgentSessionDetail | { session: AgentSessionDetail }>(
+        `/api/agent/sessions/${encodeURIComponent(sid)}`,
+        { skipAuthRedirect: true }
+      );
+    } catch (err) {
+      // 仅单会话查询明确 404 且用户仍停留在同一会话时才执行破坏性清理；200 / 网络错误 / 5xx / 已切走均保留草稿
+      if (
+        err instanceof ApiError &&
+        err.status === 404 &&
+        activeSessionIdRef.current === sid &&
+        !deletedSessionIdsRef.current.has(sid)
+      ) {
+        purgeDeletedSessionLocallyRef.current?.(sid, { notifyRemote: true });
+      }
+    } finally {
+      verifyingMissingSessionRef.current.delete(sid);
+    }
+  }, []);
+
   const loadSessions = useCallback(async (selectFirstIfEmpty = false) => {
     const reqStartedAt = Date.now();
     const requestSeq = ++listFetchSeqRef.current;
     try {
       const res = await apiFetch<AgentSessionSummary[] | { sessions: AgentSessionSummary[] }>('/api/agent/sessions');
       if (requestSeq !== listFetchSeqRef.current) return;
-      const list = Array.isArray(res) ? res : res.sessions || [];
+      const rawList = Array.isArray(res)
+        ? res
+        : res && typeof res === 'object' && Array.isArray(res.sessions)
+          ? res.sessions
+          : null;
+      if (!rawList) return;
+      const list = rawList.filter((row) => row?.id && !deletedSessionIdsRef.current.has(row.id));
       const staleIds = new Set<string>();
       for (const row of list) {
         const stopTs = stoppedIdsGuardRef.current.get(row.id) ?? 0;
@@ -5937,33 +6188,43 @@ export const AgentChatPage = React.memo(function AgentChatPage({
           staleIds.add(row.id);
         } else if (stopTs) stoppedIdsGuardRef.current.delete(row.id);
       }
+      const existingBefore = new Map(sessionsRef.current.map((s) => [s.id, s]));
+      const mergedList = list.map((s) => {
+        const previous = existingBefore.get(s.id);
+        return previous && staleIds.has(s.id) ? previous : mergeSessionListItem(previous, s);
+      });
+      sessionsRef.current = mergedList;
+      setViewCache('agent:sessions', mergedList);
       setSessions((prev) => {
         const existing = new Map(prev.map((s) => [s.id, s]));
         const merged = list.map((s) => {
           const previous = existing.get(s.id);
           return previous && staleIds.has(s.id) ? previous : mergeSessionListItem(previous, s);
         });
+        sessionsRef.current = merged;
         setViewCache('agent:sessions', merged);
         return merged;
       });
-      if (!suppressAutoSelectRef.current) {
-        const curSid = activeSessionIdRef.current;
-        const keepCurrent =
-          (curSid && list.some((s) => s.id === curSid)) ||
-          (curSid && lastSessionCreateTsRef.current > reqStartedAt) ||
-          (!selectFirstIfEmpty && !curSid);
-        if (!keepCurrent) {
-          const nextId = list[0]?.id || '';
-          activeSessionIdRef.current = nextId;
-          setActiveSessionId(nextId);
+      const curSid = activeSessionIdRef.current;
+      if (!curSid) {
+        if (!suppressAutoSelectRef.current && selectFirstIfEmpty && list[0]?.id) {
+          activeSessionIdRef.current = list[0].id;
+          setActiveSessionId(list[0].id);
         }
+      } else if (
+        !list.some((s) => s.id === curSid) &&
+        reqStartedAt >= lastSessionCreateTsRef.current &&
+        !deletedSessionIdsRef.current.has(curSid)
+      ) {
+        // /api/agent/sessions 有 LIMIT 200 截断，缺席不等于已删除；先发单会话探活确认 404 再清理
+        void verifySessionStillExists(curSid);
       }
     } catch {
       // ignore initial load error
     } finally {
       if (requestSeq === listFetchSeqRef.current) setSessionsLoading(false);
     }
-  }, []);
+  }, [verifySessionStillExists]);
 
   const getCachedDetail = useCallback((sid: string): AgentSessionDetail | null => {
     if (!sid) return null;
@@ -5984,6 +6245,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       const pending = {
         startedAt: Date.now(),
         lastSend: lastUserSendTsRef.current.get(sid),
+        llmEpoch: sessionLlmPatchQueueRef.current?.currentEpoch?.(sid) ?? 0,
         request: apiFetch<AgentSessionDetail | { session: AgentSessionDetail }>(
           `/api/agent/sessions/${encodeURIComponent(sid)}`
         ),
@@ -5995,7 +6257,17 @@ export const AgentChatPage = React.memo(function AgentChatPage({
           const detail = ('session' in res && res.session ? res.session : res) as AgentSessionDetail;
           if (detail?.id === sid && activeSessionIdRef.current !== sid && !rewindFloorRef.current.has(sid) &&
               !deletedSessionIdsRef.current.has(sid) && !detailCacheRef.current[sid]) {
-            cacheDetail(detail);
+            const llmOverride = sessionLlmPatchQueueRef.current?.getStaleDetailOverride?.(sid, pending.llmEpoch);
+            cacheDetail(
+              llmOverride
+                ? {
+                    ...detail,
+                    llm_profile_id: llmOverride.profileId,
+                    llm_model: llmOverride.model,
+                    llm_reasoning_effort: llmOverride.reasoningEffort,
+                  }
+                : detail
+            );
           }
         })
         .catch(() => {})
@@ -6013,6 +6285,9 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       return;
     }
     const reqId = ++detailFetchSeqRef.current;
+    if (!silent) {
+      inFlightDetailReqRef.current = { sid, reqId };
+    }
     // 点击接手同一份在途响应；回溯、发送、停止和后台刷新必须使用新快照。
     const pending = prefetchInFlightRef.current.get(sid);
     prefetchInFlightRef.current.delete(sid);
@@ -6020,6 +6295,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       !deletedSessionIdsRef.current.has(sid) && pending.lastSend === lastUserSendTsRef.current.get(sid)
       ? pending : null;
     const reqStartedAt = shared?.startedAt ?? Date.now();
+    const llmEpochAtStart = shared?.llmEpoch ?? sessionLlmPatchQueueRef.current?.currentEpoch?.(sid) ?? 0;
     const seqAtStart = lastSeqRef.current;
     if (!silent) setDetailLoading(true);
     try {
@@ -6101,66 +6377,90 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       if (!silent) {
         prevNotifyStatusRef.current = { sid, status: String(detail?.status || '') };
       }
+      const sameSession = sessionDetailRef.current?.id === detail.id;
+      const prevMsgs = sameSession ? sessionDetailRef.current?.messages || [] : [];
+      const detailMsgs = detail?.messages || [];
+      // 过时详情返回时保留合法新消息与统计，但不得把同会话较新的渠道/模型/思考档位配置回滚成旧值
+      const llmOverride = sessionLlmPatchQueueRef.current?.getStaleDetailOverride?.(detail.id, llmEpochAtStart) ?? null;
+      const effectiveDetail: AgentSessionDetail = llmOverride
+        ? {
+            ...detail,
+            llm_profile_id: llmOverride.profileId,
+            llm_model: llmOverride.model,
+            llm_reasoning_effort: llmOverride.reasoningEffort,
+          }
+        : detail;
       setSessionDetail((prev) => {
-        const merged = mergeSessionDetailSnapshot(prev, detail, hasNewerSseEvents);
+        const merged = mergeSessionDetailSnapshot(prev, effectiveDetail, hasNewerSseEvents);
         cacheDetail(merged);
         return merged;
       });
-      const liveSnap = liveStreamStore.getSnapshot();
-      const liveTextTrim = liveSnap.text.trim();
-      const hasCommittedLiveBubble =
-        Boolean(liveTextTrim) &&
-        (detail?.messages || []).slice(-6).some((m) => {
-          if (m.role !== 'assistant' || !m.content) return false;
-          const mc = m.content.trim();
-          return mc === liveTextTrim || (liveTextTrim.length >= 24 && mc.startsWith(liveTextTrim.slice(0, 80)));
+      if (!llmOverride) {
+        sessionLlmPatchQueueRef.current?.syncConfirmed(detail.id, {
+          profileId: detail.llm_profile_id || '',
+          model: detail.llm_model || '',
+          reasoningEffort: normalizeSessionReasoningEffort(detail.llm_reasoning_effort),
         });
-      const advancedSeqOnServer =
-        typeof detail?.last_seq === 'number' && seqAtStart > 0 && detail.last_seq > seqAtStart;
+      }
+      const liveSnap = liveStreamStore.getSnapshot();
       if (hasNewerSseEvents) return;
-      if (!silent || detail?.status !== 'running' || hasCommittedLiveBubble || advancedSeqOnServer) {
+      if (
+        shouldResetLiveStreamOnDetailRefresh({
+          sameSession,
+          status: detail?.status,
+          prevMessages: prevMsgs,
+          detailMessages: detailMsgs,
+          liveText: liveSnap.text,
+        })
+      ) {
         resetLiveStreamTracking();
       }
       // Sync session list status/steps/telemetry smoothly
       setSessions((prev) =>
         prev.map((s) =>
-          s.id === detail.id && (s.last_seq ?? 0) <= (detail.last_seq ?? 0)
+          s.id === effectiveDetail.id && (s.last_seq ?? 0) <= (effectiveDetail.last_seq ?? 0)
             ? {
                 ...s,
-                title: detail.title || s.title,
-                title_source: detail.title_source ?? s.title_source,
-                status: detail.status || s.status,
-                last_seq: detail.last_seq ?? s.last_seq,
-                goal_status: detail.status === 'done' ? detail.goal_status ?? detail.goal_state?.status : undefined,
-                goal_active: detail.goal_active,
-                stop_code: detail.stop_code,
-                llm_profile_id: detail.llm_profile_id ?? s.llm_profile_id,
-                llm_model: detail.llm_model ?? s.llm_model,
-                steps_count: detail.steps_count ?? detail.step_count ?? detail.steps ?? s.steps_count,
-                input_tokens: detail.input_tokens ?? detail.usage?.input_tokens ?? s.input_tokens,
-                output_tokens: detail.output_tokens ?? detail.usage?.output_tokens ?? s.output_tokens,
-                cache_read_tokens: detail.cache_read_tokens ?? detail.usage?.cache_read_tokens ?? s.cache_read_tokens,
-                cache_write_tokens: detail.cache_write_tokens ?? detail.usage?.cache_write_tokens ?? s.cache_write_tokens,
-                context_tokens: detail.context_tokens ?? detail.usage?.context_tokens ?? s.context_tokens,
-                last_tok_s: detail.last_tok_s ?? detail.usage?.last_tok_s ?? s.last_tok_s,
-                last_ttft_ms: detail.last_ttft_ms ?? detail.usage?.last_ttft_ms ?? s.last_ttft_ms,
-                queued_count: Array.isArray(detail.queued_messages) ? detail.queued_messages.length : s.queued_count,
-                permission_mode: detail.permission_mode ?? s.permission_mode,
-                live_activity: detail.live_activity ?? s.live_activity,
-                live_tool_started_at: detail.live_tool_started_at ?? s.live_tool_started_at,
-                pending_approval_tool: detail.pending_approval_tool ?? s.pending_approval_tool,
-                side_question_queue: detail.side_question_queue ?? s.side_question_queue,
-                updated_at: detail.updated_at || s.updated_at,
+                title: effectiveDetail.title || s.title,
+                title_source: effectiveDetail.title_source ?? s.title_source,
+                status: effectiveDetail.status || s.status,
+                last_seq: effectiveDetail.last_seq ?? s.last_seq,
+                goal_status: effectiveDetail.status === 'done' ? effectiveDetail.goal_status ?? effectiveDetail.goal_state?.status : undefined,
+                goal_active: effectiveDetail.goal_active,
+                stop_code: effectiveDetail.stop_code,
+                llm_profile_id: effectiveDetail.llm_profile_id ?? s.llm_profile_id,
+                llm_model: effectiveDetail.llm_model ?? s.llm_model,
+                steps_count: effectiveDetail.steps_count ?? effectiveDetail.step_count ?? effectiveDetail.steps ?? s.steps_count,
+                input_tokens: effectiveDetail.input_tokens ?? effectiveDetail.usage?.input_tokens ?? s.input_tokens,
+                output_tokens: effectiveDetail.output_tokens ?? effectiveDetail.usage?.output_tokens ?? s.output_tokens,
+                cache_read_tokens: effectiveDetail.cache_read_tokens ?? effectiveDetail.usage?.cache_read_tokens ?? s.cache_read_tokens,
+                cache_write_tokens: effectiveDetail.cache_write_tokens ?? effectiveDetail.usage?.cache_write_tokens ?? s.cache_write_tokens,
+                context_tokens: effectiveDetail.context_tokens ?? effectiveDetail.usage?.context_tokens ?? s.context_tokens,
+                last_tok_s: effectiveDetail.last_tok_s ?? effectiveDetail.usage?.last_tok_s ?? s.last_tok_s,
+                last_ttft_ms: effectiveDetail.last_ttft_ms ?? effectiveDetail.usage?.last_ttft_ms ?? s.last_ttft_ms,
+                queued_count: Array.isArray(effectiveDetail.queued_messages) ? effectiveDetail.queued_messages.length : s.queued_count,
+                permission_mode: effectiveDetail.permission_mode ?? s.permission_mode,
+                live_activity: effectiveDetail.live_activity ?? s.live_activity,
+                live_tool_started_at: effectiveDetail.live_tool_started_at ?? s.live_tool_started_at,
+                pending_approval_tool: effectiveDetail.pending_approval_tool ?? s.pending_approval_tool,
+                side_question_queue: effectiveDetail.side_question_queue ?? s.side_question_queue,
+                updated_at: effectiveDetail.updated_at || s.updated_at,
               }
             : s
         )
       );
     } catch (e) {
-      if (!silent && activeSessionIdRef.current === sid && reqId === detailFetchSeqRef.current) {
+      if (e instanceof ApiError && e.status === 404 && activeSessionIdRef.current === sid && reqId === detailFetchSeqRef.current) {
+        purgeDeletedSessionLocallyRef.current?.(sid, { notifyRemote: true });
+      } else if (!silent && activeSessionIdRef.current === sid && reqId === detailFetchSeqRef.current) {
         push(e instanceof Error ? e.message : tr('加载会话详情失败', 'Failed to load session details'), 'error');
       }
     } finally {
-      if (activeSessionIdRef.current === sid && reqId === detailFetchSeqRef.current) {
+      const wasLatestDetailLoad = inFlightDetailReqRef.current?.reqId === reqId;
+      if (wasLatestDetailLoad) {
+        inFlightDetailReqRef.current = null;
+      }
+      if (activeSessionIdRef.current === sid && (reqId === detailFetchSeqRef.current || wasLatestDetailLoad)) {
         setDetailLoading(false);
         window.requestAnimationFrame(() => {
           if (activeSessionIdRef.current === sid) {
@@ -6187,16 +6487,135 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       .catch(() => {});
   }, [loadProfiles, loadSessions]);
 
+  const purgeDeletedSessionLocally = useCallback(
+    (sid: string, opts?: { notifyRemote?: boolean; fallbackSessions?: AgentSessionSummary[] }) => {
+      if (!sid) return;
+      const alreadyDeleted = deletedSessionIdsRef.current.has(sid);
+      deletedSessionIdsRef.current.add(sid);
+      rewindFloorRef.current.delete(sid);
+      prefetchInFlightRef.current.delete(sid);
+      sideClearGenBySessionRef.current?.delete(sid);
+      sideClearedEventCountBySessionRef.current?.delete(sid);
+      verifyingMissingSessionRef.current?.delete(sid);
+      sessionLlmPatchQueueRef.current?.clear(sid);
+      closeHistoryPreview(sid);
+      if (renamingSessionIdRef.current === sid) {
+        setRenamingSessionId(null);
+        setRenameDraft('');
+        setRenameSaving(false);
+      }
+      const activeBtwSlot = btwStreamsRef.current.get(sid);
+      if (activeBtwSlot) {
+        activeBtwSlot.clearing = true;
+        activeBtwSlot.manualStop = true;
+        activeBtwSlot.abort.abort();
+        clearBtwFlushTimerForSession(sid);
+        btwStreamsRef.current.delete(sid);
+        setBtwStreamingSlot(sid, null);
+      }
+      clearToolTail(sid);
+      setToolTailCollapsedBySession((prev) => {
+        if (!(sid in prev)) return prev;
+        const next = { ...prev };
+        delete next[sid];
+        return next;
+      });
+      const removedPaths = [
+        ...(pendingUploadsBySessionRef.current[sid] || []).map((item) => item.path),
+        ...(failedDraftsBySessionRef.current[sid] || []).flatMap((draft) => draft.uploads.map((item) => item.path)),
+        ...(btwPendingImagesBySessionRef.current[sid] || []).map((item) => `btw::${item.path}`),
+      ];
+      revokePreviewPaths(removedPaths);
+      setFailedDraftsBySession((prev) => {
+        if (!(sid in prev)) return prev;
+        const rest = { ...prev };
+        delete rest[sid];
+        return rest;
+      });
+      setComposerBySession((prev) => {
+        if (!(sid in prev)) return prev;
+        const rest = { ...prev };
+        delete rest[sid];
+        return rest;
+      });
+      setDraftMetaBySession((prev) => {
+        if (!(sid in prev)) return prev;
+        const rest = { ...prev };
+        delete rest[sid];
+        return rest;
+      });
+      setPendingUploadsBySession((prev) => {
+        if (!(sid in prev)) return prev;
+        const rest = { ...prev };
+        delete rest[sid];
+        return rest;
+      });
+      setBtwDraftBySession((prev) => {
+        if (!(sid in prev)) return prev;
+        const rest = { ...prev };
+        delete rest[sid];
+        return rest;
+      });
+      setBtwPendingImagesBySession((prev) => {
+        if (!(sid in prev)) return prev;
+        const rest = { ...prev };
+        delete rest[sid];
+        return rest;
+      });
+      delete detailCacheRef.current[sid];
+      deleteCachedSessionDetail(sid);
+
+      const basePool = opts?.fallbackSessions ?? sessionsRef.current;
+      const nextFallback = basePool.filter((s) => s.id !== sid && !deletedSessionIdsRef.current.has(s.id))[0]?.id || '';
+      setSessions((prev) => {
+        const nextList = prev.filter((s) => s.id !== sid);
+        sessionsRef.current = nextList;
+        setViewCache('agent:sessions', nextList);
+        return nextList.length === prev.length ? prev : nextList;
+      });
+
+      const wasActive = activeSessionIdRef.current === sid;
+      if (wasActive) {
+        detailFetchSeqRef.current += 1;
+        inFlightDetailReqRef.current = null;
+        resetLiveStreamTracking();
+        setDetailLoading(false);
+        sessionDetailRef.current = null;
+        setSessionDetail(null);
+        activeSessionIdRef.current = nextFallback;
+        setActiveSessionId(nextFallback);
+        if (opts?.notifyRemote && !alreadyDeleted) {
+          push(tr('当前会话已在其他设备删除', 'Current session was deleted on another device'), 'info');
+        }
+      }
+      if (lastRealSessionIdRef.current === sid) {
+        lastRealSessionIdRef.current = nextFallback;
+        if (!activeSessionIdRef.current) {
+          saveLastActiveSession({
+            mode: 'new',
+            fallbackId: nextFallback || undefined,
+          });
+        }
+      }
+    },
+    [
+      clearBtwFlushTimerForSession,
+      clearToolTail,
+      closeHistoryPreview,
+      push,
+      resetLiveStreamTracking,
+      revokePreviewPaths,
+      setBtwStreamingSlot,
+    ]
+  );
+  purgeDeletedSessionLocallyRef.current = purgeDeletedSessionLocally;
+
   // 订阅全局 /api/agent/sessions/events SSE 实时状态更新并同步到侧栏与当前详情元数据
   useEffect(() => {
     return onGlobalSessionEvent((ev) => {
       const now = Date.now();
       if (ev.type === 'session_deleted') {
-        const sid = ev.session_id;
-        setSessions((prev) => {
-          const next = prev.filter((s) => s.id !== sid);
-          return next.length === prev.length ? prev : next;
-        });
+        purgeDeletedSessionLocally(ev.session_id, { notifyRemote: true });
         return;
       }
       if (ev.type === 'session_update') {
@@ -6268,18 +6687,43 @@ export const AgentChatPage = React.memo(function AgentChatPage({
         return;
       }
       if (ev.type === 'sessions_replaced') {
+        if (!Array.isArray(ev.sessions)) return;
+        const filteredRows = ev.sessions.filter((row) => row?.id && !deletedSessionIdsRef.current.has(row.id));
+        const existingBefore = new Map(sessionsRef.current.map((s) => [s.id, s]));
+        const nextSnapshot = filteredRows.map((row) => {
+          const prior = existingBefore.get(row.id);
+          const stopTs = stoppedIdsGuardRef.current.get(row.id) ?? 0;
+          if (prior && stopTs && now - stopTs < 4000) return prior;
+          return mergeSessionListItem(prior, row);
+        });
+        sessionsRef.current = nextSnapshot;
+        setViewCache('agent:sessions', nextSnapshot);
         setSessions((prev) => {
           const existing = new Map(prev.map((s) => [s.id, s]));
-          return ev.sessions.map((row) => {
+          const merged = filteredRows.map((row) => {
             const prior = existing.get(row.id);
             const stopTs = stoppedIdsGuardRef.current.get(row.id) ?? 0;
             if (prior && stopTs && now - stopTs < 4000) return prior;
             return mergeSessionListItem(prior, row);
           });
+          sessionsRef.current = merged;
+          setViewCache('agent:sessions', merged);
+          return merged;
         });
+        const curSid = activeSessionIdRef.current;
+        const fetchedAt = typeof ev.fetchedAt === 'number' ? ev.fetchedAt : now;
+        if (
+          curSid &&
+          !filteredRows.some((row) => row.id === curSid) &&
+          fetchedAt >= lastSessionCreateTsRef.current &&
+          !deletedSessionIdsRef.current.has(curSid)
+        ) {
+          // 列表响应最多 200 条，不能仅凭缺席判定已删；先做单会话探活确认 404 再执行清理
+          void verifySessionStillExists(curSid);
+        }
       }
     });
-  }, [cacheDetail, loadSessionDetail]);
+  }, [cacheDetail, loadSessionDetail, purgeDeletedSessionLocally, verifySessionStillExists]);
 
   // 本地会话列表改动即时回流到全局状态存储（驱动 AppShell 角标与浏览器标题同步）
   useEffect(() => {
@@ -6375,6 +6819,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       stickBottomRef.current = true;
       instantScrollPendingRef.current = true;
       prependAnchorRef.current = null;
+      scrollWindowStartRef.current = { key: '', start: 0, pinned: false };
       setUserScrolledUp(false);
       setChatViewFilter('all');
       setMobileFilterOpen(false);
@@ -6409,6 +6854,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     stickBottomRef.current = true;
     instantScrollPendingRef.current = true;
     prependAnchorRef.current = null;
+    scrollWindowStartRef.current = { key: '', start: 0, pinned: false };
     setUserScrolledUp(false);
     setChatViewFilter('all');
     setMobileFilterOpen(false);
@@ -6440,36 +6886,84 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     }
   }, [activeSessionId, cancelReclaimTimer, getCachedDetail, loadSessionDetail, resetLiveStreamTracking]);
 
+  // 原子置位程序滚动保护（双 RAF + 单调令牌），杜绝并发滚动互清标志触发 onScroll 误判脱底
+  const markProgrammaticScroll = useCallback((el: HTMLDivElement, targetTop: number) => {
+    smoothScrollCleanupRef.current?.();
+    smoothScrollCleanupRef.current = null;
+    const token = ++programmaticScrollTokenRef.current;
+    programmaticScrollRef.current = true;
+    el.scrollTop = targetTop;
+    lastScrollTopRef.current = el.scrollTop;
+    if (programmaticScrollRafRef.current !== null) {
+      window.cancelAnimationFrame(programmaticScrollRafRef.current);
+    }
+    programmaticScrollRafRef.current = window.requestAnimationFrame(() => {
+      programmaticScrollRafRef.current = window.requestAnimationFrame(() => {
+        programmaticScrollRafRef.current = null;
+        if (programmaticScrollTokenRef.current === token) {
+          lastScrollTopRef.current = el.scrollTop;
+          programmaticScrollRef.current = false;
+        }
+      });
+    });
+  }, []);
+
   // 仅滚动消息容器自身（绝不调用 scrollIntoView 扰动外层视口）；切换会话、首帧与尾部窗口回收均在绘制前瞬时定位到底部，消除跳动
   const scrollToBottom = useCallback((instant = false) => {
     const el = scrollContainerRef.current;
     if (!el || !stickBottomRef.current) return;
+    smoothScrollCleanupRef.current?.();
+    smoothScrollCleanupRef.current = null;
     if (smoothScrollTimerRef.current !== null) {
       window.clearTimeout(smoothScrollTimerRef.current);
       smoothScrollTimerRef.current = null;
     }
-    programmaticScrollRef.current = true;
     setUserScrolledUp(false);
     if (instant) {
-      el.scrollTop = el.scrollHeight;
-      window.requestAnimationFrame(() => {
-        programmaticScrollRef.current = false;
-      });
+      markProgrammaticScroll(el, el.scrollHeight);
     } else {
+      const token = ++programmaticScrollTokenRef.current;
+      programmaticScrollRef.current = true;
+      const finish = () => {
+        if (smoothScrollTimerRef.current !== null) {
+          window.clearTimeout(smoothScrollTimerRef.current);
+          smoothScrollTimerRef.current = null;
+        }
+        el.removeEventListener('scrollend', finish);
+        smoothScrollCleanupRef.current = null;
+        if (programmaticScrollTokenRef.current === token) {
+          lastScrollTopRef.current = el.scrollTop;
+          programmaticScrollRef.current = false;
+        }
+      };
+      smoothScrollCleanupRef.current = () => {
+        el.removeEventListener('scrollend', finish);
+      };
+      el.addEventListener('scrollend', finish, { once: true });
       el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-      smoothScrollTimerRef.current = window.setTimeout(() => {
-        smoothScrollTimerRef.current = null;
-        programmaticScrollRef.current = false;
-      }, 240);
+      smoothScrollTimerRef.current = window.setTimeout(finish, 900);
     }
-  }, []);
+  }, [markProgrammaticScroll]);
+
+  const pinBottomInstant = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el || !stickBottomRef.current) return;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight <= 1) return;
+    markProgrammaticScroll(el, el.scrollHeight);
+  }, [markProgrammaticScroll]);
 
   useLayoutEffect(() => {
     const curId = sessionDetail?.id === activeSessionId ? sessionDetail.id : '';
     if (!curId) return;
     const switched = prevScrolledSessionRef.current !== curId;
     prevScrolledSessionRef.current = curId;
-    const shouldInstant = switched || instantScrollPendingRef.current || hasLiveStream;
+    const isRunning = sessionDetail?.status === 'running';
+    const shouldInstant =
+      switched ||
+      instantScrollPendingRef.current ||
+      hasLiveStream ||
+      isRunning ||
+      (sessionDetail?.messages?.length ?? 0) > visibleBlockLimit;
     scrollToBottom(shouldInstant);
   }, [
     activeSessionId,
@@ -6585,11 +7079,13 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       let latestGoalActive: boolean | null = null;
       let latestPermissionMode: AgentPermissionMode | null = null;
       let latestSideQuestionQueue: AgentSideQuestionQueueItem[] | null = null;
+      const appliedClears = new Set<object>();
       const outcomePatch: Pick<AgentSessionSummary, 'goal_status' | 'stop_code'> = {};
       let latestRenamedTitle: string | null = null;
       let latestStatus: string | null = null;
       let batchUnlockedRunning = false;
       const errorMessages: string[] = [];
+      const sideErrorMessages: string[] = [];
 
       for (const item of batch) {
         const { evType, ev } = item;
@@ -6656,6 +7152,11 @@ export const AgentChatPage = React.memo(function AgentChatPage({
           const pm = ev.permission_mode === 'full_access' ? 'full_access' : ev.permission_mode === 'standard' ? 'standard' : null;
           if (pm) latestPermissionMode = pm;
         } else if (evType === 'side_question_queue') {
+          const evClearGen = typeof ev.clear_gen === 'number' && Number.isFinite(ev.clear_gen) ? ev.clear_gen : null;
+          const floorGen = sideClearGenBySessionRef?.current?.get(streamSid) ?? 0;
+          if (evClearGen !== null && evClearGen < floorGen) {
+            continue;
+          }
           const rawQ = Array.isArray(ev.queue)
             ? ev.queue
             : Array.isArray(ev.items)
@@ -6665,15 +7166,56 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                 : [];
           latestSideQuestionQueue = typeof normalizeBtwQueue === 'function' ? normalizeBtwQueue(rawQ) : [];
         } else if (evType === 'side_questions_cleared') {
+          const clearedGen = typeof ev.clear_gen === 'number' && Number.isFinite(ev.clear_gen) ? ev.clear_gen : null;
+          if (clearedGen !== null && sideClearGenBySessionRef?.current) {
+            const prevGen = sideClearGenBySessionRef.current.get(streamSid) ?? 0;
+            if (clearedGen <= prevGen) continue;
+            sideClearGenBySessionRef.current.set(streamSid, clearedGen);
+          }
+          // 流槽和详情共用一次判定，已由 DELETE 确认的事件不能再中断新回答。
+          appliedClears.add(ev);
           latestSideQuestionQueue = [];
+          if (typeof sideClearedEventCountBySessionRef !== 'undefined' && sideClearedEventCountBySessionRef?.current) {
+            sideClearedEventCountBySessionRef.current.set(
+              streamSid,
+              (sideClearedEventCountBySessionRef.current.get(streamSid) ?? 0) + 1
+            );
+          }
           if (typeof handleBtwClearedEvent === 'function') {
             handleBtwClearedEvent(streamSid);
           }
         } else if (evType === 'side_question_status') {
+          const evClearGen = typeof ev.clear_gen === 'number' && Number.isFinite(ev.clear_gen) ? ev.clear_gen : null;
+          const floorGen = sideClearGenBySessionRef?.current?.get(streamSid) ?? 0;
+          if (evClearGen !== null && evClearGen < floorGen) {
+            continue;
+          }
           if (typeof handleBtwStatusEvent === 'function') {
             handleBtwStatusEvent(streamSid, Boolean(ev.running), ev);
           }
+        } else if (evType === 'side_question_error') {
+          const evClearGen = typeof ev.clear_gen === 'number' && Number.isFinite(ev.clear_gen) ? ev.clear_gen : null;
+          const floorGen = sideClearGenBySessionRef?.current?.get(streamSid) ?? 0;
+          if (evClearGen !== null && evClearGen < floorGen) {
+            continue;
+          }
+          const sq = (ev.item && typeof ev.item === 'object' ? ev.item : ev) as Partial<AgentSideQuestion> & {
+            item_id?: string;
+          };
+          const sqId = String(sq.id || sq.item_id || ev.item_id || '');
+          const sqQuestion = String(sq.question || ev.question || '').trim();
+          const sqImgSig = imageListSignature(normalizeMessageImages(sq.images, streamSid));
+          if (typeof reconcileBtwStreamOnServerItem === 'function') {
+            reconcileBtwStreamOnServerItem(streamSid, sqId, sqQuestion, sqImgSig);
+          }
+          const errTxt = String(ev.error || sq.error || '').trim();
+          if (errTxt) sideErrorMessages.push(errTxt);
         } else if (evType === 'side_question' || evType === 'btw') {
+          const evClearGen = typeof ev.clear_gen === 'number' && Number.isFinite(ev.clear_gen) ? ev.clear_gen : null;
+          const floorGen = sideClearGenBySessionRef?.current?.get(streamSid) ?? 0;
+          if (evClearGen !== null && evClearGen < floorGen) {
+            continue;
+          }
           const sq = (ev.item && typeof ev.item === 'object'
             ? ev.item
             : ev.side_question && typeof ev.side_question === 'object'
@@ -7076,28 +7618,50 @@ export const AgentChatPage = React.memo(function AgentChatPage({
             continue;
           }
 
-          if (evType === 'side_question' || evType === 'btw') {
+          if (evType === 'side_question' || evType === 'btw' || evType === 'side_question_error') {
+            const evClearGen = typeof ev.clear_gen === 'number' && Number.isFinite(ev.clear_gen) ? ev.clear_gen : null;
+            const floorGen = sideClearGenBySessionRef?.current?.get(streamSid) ?? 0;
+            if (evClearGen !== null && evClearGen < floorGen) {
+              continue;
+            }
             const sq = (ev.item && typeof ev.item === 'object'
               ? ev.item
               : ev.side_question && typeof ev.side_question === 'object'
                 ? ev.side_question
                 : ev) as Partial<AgentSideQuestion> & { item_id?: string };
+            const isFailedEv =
+              evType === 'side_question_error' ||
+              String(sq.status || '').toLowerCase() === 'failed' ||
+              Boolean(sq.failed);
             const toolsList = normalizeSideQuestionTools(sq.tools);
             const sqThinking = typeof sq.thinking === 'string' && sq.thinking.trim() ? sq.thinking.trim() : undefined;
-            const sqQuestion = String(sq.question || '').trim();
+            const sqQuestion = String(sq.question || (isFailedEv ? ev.question : '') || '').trim();
+            const sqError =
+              typeof sq.error === 'string' && sq.error.trim()
+                ? sq.error.trim()
+                : typeof ev.error === 'string' && ev.error.trim()
+                  ? ev.error.trim()
+                  : undefined;
             const sqImages = normalizeMessageImages(sq.images, streamSid);
             const sqFiles =
               typeof normalizeBtwFileNames === 'function' ? normalizeBtwFileNames(sq.files) : [];
             const sqImgSig = imageListSignature(sqImages);
             const sqFileSig = sqFiles.join('\0');
-            if ((sqQuestion || sqImages?.length || sqFiles.length > 0) && (sq.answer || toolsList || sqThinking)) {
-              const sqId = String(sq.id || sq.item_id || `sq_${Date.now()}`);
+            if (
+              (sqQuestion || sqImages?.length || sqFiles.length > 0) &&
+              (sq.answer || toolsList || sqThinking || isFailedEv || sqError)
+            ) {
+              const sqId = String(sq.id || sq.item_id || (isFailedEv ? ev.item_id : '') || `sq_${Date.now()}`);
               const normalized: AgentSideQuestion = {
                 id: sqId,
                 question: sqQuestion,
                 ...(sqImages ? { images: sqImages } : {}),
                 ...(sqFiles.length > 0 ? { files: sqFiles } : {}),
                 answer: String(sq.answer || ''),
+                ...(isFailedEv ? { status: 'failed', failed: true } : {}),
+                ...(sqError ? { error: sqError } : {}),
+                ...(typeof sq.stop_code === 'string' && sq.stop_code ? { stop_code: sq.stop_code } : {}),
+                ...(typeof sq.stop_hint === 'string' && sq.stop_hint ? { stop_hint: sq.stop_hint } : {}),
                 thinking: sqThinking,
                 tools: toolsList,
                 model: typeof sq.model === 'string' && sq.model ? sq.model : undefined,
@@ -7156,6 +7720,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
           }
 
           if (evType === 'side_questions_cleared') {
+            if (!appliedClears.has(ev)) continue;
             next = {
               ...next,
               side_questions: [],
@@ -7363,6 +7928,11 @@ export const AgentChatPage = React.memo(function AgentChatPage({
           }
 
           if (evType === 'side_question_queue') {
+            const evClearGen = typeof ev.clear_gen === 'number' && Number.isFinite(ev.clear_gen) ? ev.clear_gen : null;
+            const floorGen = sideClearGenBySessionRef?.current?.get(streamSid) ?? 0;
+            if (evClearGen !== null && evClearGen < floorGen) {
+              continue;
+            }
             const rawQ = Array.isArray(ev.queue)
               ? ev.queue
               : Array.isArray(ev.items)
@@ -7480,6 +8050,10 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       if (errorMessages.length > 0) {
         const lastErr = errorMessages[errorMessages.length - 1];
         push(tr(`Agent 执行异常：${lastErr}`, `Agent execution error: ${lastErr}`), 'error');
+      }
+      if (sideErrorMessages.length > 0) {
+        const lastSideErr = sideErrorMessages[sideErrorMessages.length - 1];
+        push(tr(`旁路提问失败：${lastSideErr}`, `Side Q&A failed: ${lastSideErr}`), 'error');
       }
       if (terminalReload || approvalFallbackReload) {
         scheduleTerminalReload();
@@ -7814,6 +8388,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
         'side_question_queue',
         'side_questions_cleared',
         'side_question_status',
+        'side_question_error',
         'session_renamed',
         'session_rewound',
         'title_updated',
@@ -7971,80 +8546,96 @@ export const AgentChatPage = React.memo(function AgentChatPage({
 
   const resolvedSelectedProfileId = selectedProfileId === FOLLOW_GLOBAL_VALUE ? '' : selectedProfileId;
 
+  const applySessionLlmStateLocal = useCallback(
+    (
+      sid: string,
+      state: { profileId: string; model: string; reasoningEffort: SessionReasoningEffort }
+    ) => {
+      const uiProfile = state.profileId ? state.profileId : FOLLOW_GLOBAL_VALUE;
+      if (activeSessionIdRef.current === sid) {
+        setSelectedProfileId(uiProfile);
+        setSelectedModelOverride(state.model);
+        setSelectedReasoningEffort(state.reasoningEffort);
+      }
+      setSessionDetail((prev) =>
+        prev && prev.id === sid
+          ? {
+              ...prev,
+              llm_profile_id: state.profileId,
+              llm_model: state.model,
+              llm_reasoning_effort: state.reasoningEffort,
+            }
+          : prev
+      );
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === sid
+            ? {
+                ...s,
+                llm_profile_id: state.profileId,
+                llm_model: state.model,
+                llm_reasoning_effort: state.reasoningEffort,
+              }
+            : s
+        )
+      );
+      if (detailCacheRef.current[sid]) {
+        const updated = {
+          ...detailCacheRef.current[sid],
+          llm_profile_id: state.profileId,
+          llm_model: state.model,
+          llm_reasoning_effort: state.reasoningEffort,
+        };
+        cacheDetail(updated);
+      }
+    },
+    [cacheDetail]
+  );
+
   const handleSelectSessionProfile = useCallback(
     (nextVal: string) => {
       const normalized = nextVal || FOLLOW_GLOBAL_VALUE;
+      // 重选当前已激活渠道保持无操作，绝不清空独立模型与思考档位
+      if (normalized === selectedProfileIdRef.current) return;
       const prevProfileId = selectedProfileIdRef.current;
       const prevModelOverride = selectedModelOverrideRef.current;
       const prevReasoningEffort = selectedReasoningEffortRef.current;
       const prevPersistProfileId = prevProfileId === FOLLOW_GLOBAL_VALUE ? '' : prevProfileId;
-
-      setSelectedProfileId(normalized);
-      setSelectedModelOverride('');
-      setSelectedReasoningEffort('');
       const persistId = normalized === FOLLOW_GLOBAL_VALUE ? '' : normalized;
-      if (activeSessionId) {
-        const sid = activeSessionId;
-        const prevCached = detailCacheRef.current[sid];
-        const rollbackProf = prevCached?.llm_profile_id ?? prevPersistProfileId;
-        const rollbackModel = prevCached?.llm_model ?? prevModelOverride;
-        const rollbackEffort = prevCached?.llm_reasoning_effort ?? prevReasoningEffort;
+      const nextState = {
+        profileId: persistId,
+        model: '',
+        reasoningEffort: '' as SessionReasoningEffort,
+      };
 
-        setSessionDetail((prev) =>
-          prev && prev.id === sid
-            ? { ...prev, llm_profile_id: persistId, llm_model: '', llm_reasoning_effort: '' }
-            : prev
-        );
-        setSessions((prev) =>
-          prev.map((s) =>
-            s.id === sid ? { ...s, llm_profile_id: persistId, llm_model: '', llm_reasoning_effort: '' } : s
-          )
-        );
-        if (detailCacheRef.current[sid]) {
-          detailCacheRef.current[sid] = {
-            ...detailCacheRef.current[sid],
-            llm_profile_id: persistId,
-            llm_model: '',
-            llm_reasoning_effort: '',
-          };
-        }
-        void apiFetch(`/api/agent/sessions/${encodeURIComponent(sid)}`, {
-          method: 'PATCH',
-          body: JSON.stringify({ llm_profile_id: persistId, llm_model: '', llm_reasoning_effort: '' }),
-        }).catch((err) => {
+      const sid = activeSessionIdRef.current;
+      if (!sid) {
+        setSelectedProfileId(normalized);
+        setSelectedModelOverride('');
+        setSelectedReasoningEffort('');
+        return;
+      }
+      const prevCached = detailCacheRef.current[sid];
+      const baselineState = {
+        profileId: prevCached?.llm_profile_id ?? prevPersistProfileId,
+        model: prevCached?.llm_model ?? prevModelOverride,
+        reasoningEffort: normalizeSessionReasoningEffort(prevCached?.llm_reasoning_effort ?? prevReasoningEffort),
+      };
+      applySessionLlmStateLocal(sid, nextState);
+      sessionLlmPatchQueueRef.current?.enqueue(sid, {
+        nextState,
+        baselineState,
+        payload: { llm_profile_id: persistId, llm_model: '', llm_reasoning_effort: '' },
+        onRollback: (confirmed, err) => {
           push(
             err instanceof Error ? err.message : tr('切换会话渠道失败，已恢复原配置', 'Failed to switch session provider'),
             'error'
           );
-          if (activeSessionIdRef.current === sid) {
-            setSelectedProfileId(prevProfileId);
-            setSelectedModelOverride(prevModelOverride);
-            setSelectedReasoningEffort(prevReasoningEffort);
-          }
-          setSessionDetail((prev) =>
-            prev && prev.id === sid
-              ? { ...prev, llm_profile_id: rollbackProf, llm_model: rollbackModel, llm_reasoning_effort: rollbackEffort }
-              : prev
-          );
-          setSessions((prev) =>
-            prev.map((s) =>
-              s.id === sid
-                ? { ...s, llm_profile_id: rollbackProf, llm_model: rollbackModel, llm_reasoning_effort: rollbackEffort }
-                : s
-            )
-          );
-          if (detailCacheRef.current[sid]) {
-            detailCacheRef.current[sid] = {
-              ...detailCacheRef.current[sid],
-              llm_profile_id: rollbackProf,
-              llm_model: rollbackModel,
-              llm_reasoning_effort: rollbackEffort,
-            };
-          }
-        });
-      }
+          applySessionLlmStateLocal(sid, confirmed);
+        },
+      });
     },
-    [activeSessionId, push]
+    [applySessionLlmStateLocal, push]
   );
 
   const hasNewSessionDraft = useMemo(() => {
@@ -8490,8 +9081,6 @@ export const AgentChatPage = React.memo(function AgentChatPage({
               const el = composerRef.current;
               if (!el || activeSessionIdRef.current !== sid) return;
               el.focus();
-              el.style.height = 'auto';
-              el.style.height = `${Math.min(el.scrollHeight, 136)}px`;
               const endPos = el.value.length;
               el.setSelectionRange(endPos, endPos);
             });
@@ -8509,7 +9098,11 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     [cacheDetail, closeHistoryPreview, historyEdit, sending, recoverDraft, push, t]
   );
 
-  const handleUploadAttachment = async (filesInput: File | File[] | FileList, pasteText?: string): Promise<boolean> => {
+  const handleUploadAttachment = async (
+    filesInput: File | File[] | FileList,
+    pasteText?: string,
+    onSuccessSid?: (uploadedSid: string, uploadedSourceNames: string[]) => void
+  ): Promise<boolean> => {
     // 在读取文件头之前锁定归属；欢迎页草稿在建会话后跟随新的 ID。
     let sid = activeSessionIdRef.current;
     const restorePaste = () => {
@@ -8590,6 +9183,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       }
 
       const uploadedBatch: AgentSessionUpload[] = [];
+      const uploadedSourceNames: string[] = [];
       for (const file of validFiles) {
         const contentBase64 = await readFileAsBase64(file);
         if (deletedSessionIdsRef.current.has(sid)) return false;
@@ -8652,6 +9246,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
           setUploadPreviews((prev) => ({ ...prev, [uploaded.path]: previewUrl }));
         }
         uploadedBatch.push(uploaded);
+        uploadedSourceNames.push(file.name);
         setPendingUploadsBySession((prev) => ({
           ...prev,
           [sid]: [...(prev[sid] || []).filter((item) => item.path !== uploaded.path), uploaded],
@@ -8676,6 +9271,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
           'success'
         );
       }
+      onSuccessSid?.(sid, uploadedSourceNames);
       return true;
     } catch (e) {
       restorePaste();
@@ -8904,11 +9500,6 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     }
     const prevActive = activeSessionIdRef.current;
     const remaining = sessions.filter((s) => s.id !== sid);
-    const removedPaths = [
-      ...(pendingUploadsBySession[sid] || []).map((item) => item.path),
-      ...(failedDraftsBySession[sid] || []).flatMap((draft) => draft.uploads.map((item) => item.path)),
-      ...(btwPendingImagesBySession[sid] || []).map((item) => `btw::${item.path}`),
-    ];
     if (prevActive === sid) {
       activeSessionIdRef.current = remaining[0]?.id || '';
       setActiveSessionId(remaining[0]?.id || '');
@@ -8916,79 +9507,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     }
     try {
       await apiFetch(`/api/agent/sessions/${encodeURIComponent(sid)}`, { method: 'DELETE' });
-      deletedSessionIdsRef.current.add(sid);
-      rewindFloorRef.current.delete(sid);
-      const activeBtwSlot = btwStreamsRef.current.get(sid);
-      if (activeBtwSlot) {
-        activeBtwSlot.clearing = true;
-        activeBtwSlot.manualStop = true;
-        activeBtwSlot.abort.abort();
-        clearBtwFlushTimerForSession(sid);
-        btwStreamsRef.current.delete(sid);
-        setBtwStreamingSlot(sid, null);
-      }
-      clearToolTail(sid);
-      setToolTailCollapsedBySession((prev) => {
-        if (!(sid in prev)) return prev;
-        const next = { ...prev };
-        delete next[sid];
-        return next;
-      });
-      setFailedDraftsBySession((prev) => {
-        if (!(sid in prev)) return prev;
-        const rest = { ...prev };
-        delete rest[sid];
-        return rest;
-      });
-      delete detailCacheRef.current[sid];
-      deleteCachedSessionDetail(sid);
-      let nextFallback = remaining[0]?.id || '';
-      setSessions((prev) => {
-        const nextList = prev.filter((s) => s.id !== sid);
-        nextFallback = nextList[0]?.id || '';
-        setViewCache('agent:sessions', nextList);
-        return nextList;
-      });
-      if (lastRealSessionIdRef.current === sid) {
-        lastRealSessionIdRef.current = nextFallback;
-        if (!activeSessionIdRef.current) {
-          saveLastActiveSession({
-            mode: 'new',
-            fallbackId: nextFallback || undefined,
-          });
-        }
-      }
-      revokePreviewPaths(removedPaths);
-      setComposerBySession((prev) => {
-        if (!(sid in prev)) return prev;
-        const rest = { ...prev };
-        delete rest[sid];
-        return rest;
-      });
-      setDraftMetaBySession((prev) => {
-        if (!(sid in prev)) return prev;
-        const rest = { ...prev };
-        delete rest[sid];
-        return rest;
-      });
-      setPendingUploadsBySession((prev) => {
-        if (!(sid in prev)) return prev;
-        const rest = { ...prev };
-        delete rest[sid];
-        return rest;
-      });
-      setBtwDraftBySession((prev) => {
-        if (!(sid in prev)) return prev;
-        const rest = { ...prev };
-        delete rest[sid];
-        return rest;
-      });
-      setBtwPendingImagesBySession((prev) => {
-        if (!(sid in prev)) return prev;
-        const rest = { ...prev };
-        delete rest[sid];
-        return rest;
-      });
+      purgeDeletedSessionLocally(sid);
       push(t('会话已删除', 'Session deleted'), 'success');
     } catch (err) {
       if (prevActive === sid) {
@@ -9069,15 +9588,38 @@ export const AgentChatPage = React.memo(function AgentChatPage({
         return { queued: Boolean(res?.queued), steered: Boolean(res?.steered) };
       }
       if (res?.queued) {
-        let nextLen = Array.isArray(res.queued_messages) ? res.queued_messages.length : 1;
-        setSessionDetail((prev) => {
-          if (!prev || prev.id !== sid) return prev;
-          const nextQueue = Array.isArray(res.queued_messages)
-            ? res.queued_messages
-            : [...(prev.queued_messages || []), ...(res.queue_item ? [res.queue_item] : [])];
-          nextLen = nextQueue.length;
-          return { ...prev, queued_messages: nextQueue };
-        });
+        const resolvedQueue = Array.isArray(res.queued_messages)
+          ? res.queued_messages
+          : Array.isArray(res.session?.queued_messages)
+            ? res.session.queued_messages
+            : null;
+        let nextLen = resolvedQueue ? resolvedQueue.length : 1;
+        if (res.session?.id === sid && Array.isArray(res.session.messages)) {
+          const incoming: AgentSessionDetail = resolvedQueue
+            ? { ...res.session, queued_messages: resolvedQueue }
+            : res.session;
+          nextLen = Array.isArray(incoming.queued_messages) ? incoming.queued_messages.length : nextLen;
+          setSessionDetail((prev) => {
+            const merged = mergeSessionDetailSnapshot(prev, incoming, sseStateRef.current === 'connected');
+            cacheDetail(merged);
+            return merged;
+          });
+          setDetailLoading(false);
+        } else {
+          setSessionDetail((prev) => {
+            if (!prev || prev.id !== sid) return prev;
+            const nextQueue = resolvedQueue
+              ? resolvedQueue
+              : [...(prev.queued_messages || []), ...(res.queue_item ? [res.queue_item] : [])];
+            nextLen = nextQueue.length;
+            const updated = { ...prev, queued_messages: nextQueue };
+            cacheDetail(updated);
+            return updated;
+          });
+          if (sessionDetailRef.current?.id !== sid) {
+            void loadSessionDetail(sid, false);
+          }
+        }
         setSessions((prev) => prev.map((s) => (s.id === sid ? { ...s, queued_count: nextLen } : s)));
         push(
           isEn
@@ -9090,9 +9632,14 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       if (res?.steered) {
         if (res.session?.id === sid && Array.isArray(res.session.messages)) {
           const incoming = res.session;
-          setSessionDetail((prev) => mergeSessionDetailSnapshot(prev, incoming, sseStateRef.current === 'connected'));
+          setSessionDetail((prev) => {
+            const merged = mergeSessionDetailSnapshot(prev, incoming, sseStateRef.current === 'connected');
+            cacheDetail(merged);
+            return merged;
+          });
+          setDetailLoading(false);
         } else {
-          void loadSessionDetail(sid, true);
+          void loadSessionDetail(sid, sessionDetailRef.current?.id === sid);
         }
         push(
           t('插队指令已注入，将在当前步骤完成后生效', 'Steer instruction injected; applies after current step'),
@@ -9113,9 +9660,14 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       liveStreamStore.markTurnStart();
       if (res.session?.id === sid && Array.isArray(res.session.messages)) {
         const incoming = res.session;
-        setSessionDetail((prev) => mergeSessionDetailSnapshot(prev, incoming, sseStateRef.current === 'connected'));
+        setSessionDetail((prev) => {
+          const merged = mergeSessionDetailSnapshot(prev, incoming, sseStateRef.current === 'connected');
+          cacheDetail(merged);
+          return merged;
+        });
+        setDetailLoading(false);
       } else {
-        void loadSessionDetail(sid, true);
+        void loadSessionDetail(sid, sessionDetailRef.current?.id === sid);
       }
       void loadSessions(false);
       push(t('当前轮次已结束，已直接开始执行', 'Current turn ended; started execution immediately'), 'info');
@@ -9175,8 +9727,20 @@ export const AgentChatPage = React.memo(function AgentChatPage({
           'success'
         );
       }
-      // Avoid racing disk snapshot against live SSE stream
-      if (sseStateRef.current !== 'connected') {
+      if (sessionDetailRef.current?.id !== sid) {
+        if (res.session?.id === sid && Array.isArray(res.session.messages)) {
+          const incoming = res.session;
+          setSessionDetail((prev) => {
+            const merged = mergeSessionDetailSnapshot(prev, incoming, sseStateRef.current === 'connected');
+            cacheDetail(merged);
+            return merged;
+          });
+          setDetailLoading(false);
+        } else {
+          void loadSessionDetail(sid, false);
+        }
+      } else if (sseStateRef.current !== 'connected') {
+        // Avoid racing disk snapshot against live SSE stream
         void loadSessionDetail(sid, true);
       }
       void loadSessions(false);
@@ -9286,7 +9850,9 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       const answer = String(raw.answer || '').trim();
       const thinking = typeof raw.thinking === 'string' && raw.thinking.trim() ? raw.thinking.trim() : undefined;
       const toolsList = normalizeSideQuestionTools(raw.tools);
-      if ((!question && !sqImages?.length && !sqFiles.length) || (!answer && !toolsList && !thinking)) return;
+      const isFailed = String(raw.status || '').toLowerCase() === 'failed' || Boolean(raw.failed);
+      const errText = typeof raw.error === 'string' && raw.error.trim() ? raw.error.trim() : undefined;
+      if ((!question && !sqImages?.length && !sqFiles.length) || (!answer && !toolsList && !thinking && !isFailed && !errText)) return;
       const resolvedId = String(raw.id || raw.item_id || `btw_${Date.now()}`);
       const normalized: AgentSideQuestion = {
         id: resolvedId,
@@ -9294,6 +9860,8 @@ export const AgentChatPage = React.memo(function AgentChatPage({
         ...(sqImages ? { images: sqImages } : {}),
         ...(sqFiles.length ? { files: sqFiles } : {}),
         answer,
+        ...(isFailed ? { status: 'failed', failed: true } : {}),
+        ...(errText ? { error: errText } : {}),
         thinking,
         tools: toolsList,
         model: typeof raw.model === 'string' && raw.model ? raw.model : undefined,
@@ -9395,6 +9963,15 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     if (!q && stagedUploads.length === 0) return;
 
     const { images: stagedImgs, files: stagedFiles } = splitBtwUploads(stagedUploads);
+    if (stagedFiles.length > BTW_MAX_TEXT_FILES) {
+      push(
+        isEn
+          ? `Side Q&A supports at most ${BTW_MAX_TEXT_FILES} text attachments (currently ${stagedFiles.length}). Remove extra files first.`
+          : `旁白文本附件最多 ${BTW_MAX_TEXT_FILES} 个（当前已选 ${stagedFiles.length} 个），请先移除多余附件后再发送`,
+        'error'
+      );
+      return;
+    }
     const imagesToSend: AgentMessageImage[] = stagedImgs.map((f) => uploadToMessageImage(sid, f));
     const filesToSend: string[] = stagedFiles.map((f) => f.name);
 
@@ -9548,25 +10125,42 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       btwStreamsRef.current.delete(sid);
     }
     setBtwStreamingSlot(sid, null);
+    const sseClearsBefore = sideClearedEventCountBySessionRef.current.get(sid) ?? 0;
     try {
       await apiFetch(`/api/agent/sessions/${encodeURIComponent(sid)}/side-question/stop`, {
         method: 'POST',
         body: JSON.stringify(stopItemId ? { item_id: stopItemId, id: stopItemId } : {}),
         skipAuthRedirect: true,
       }).catch(() => {});
-      await apiFetch(`/api/agent/sessions/${encodeURIComponent(sid)}/side-questions`, {
-        method: 'DELETE',
-      });
-      setSessionDetail((prev) => {
-        if (!prev || prev.id !== sid) return prev;
-        const next = { ...prev, side_questions: [], side_question_queue: [] };
-        cacheDetail(next);
-        return next;
-      });
-      if (detailCacheRef.current[sid]) {
-        cacheDetail({ ...detailCacheRef.current[sid], side_questions: [], side_question_queue: [] });
+      const clearRes = await apiFetch<{ ok?: boolean; clear_gen?: number }>(
+        `/api/agent/sessions/${encodeURIComponent(sid)}/side-questions`,
+        {
+          method: 'DELETE',
+        }
+      );
+      const prevGen = sideClearGenBySessionRef.current.get(sid) ?? 0;
+      const resGen =
+        typeof clearRes?.clear_gen === 'number' && Number.isFinite(clearRes.clear_gen) ? clearRes.clear_gen : null;
+      // 一次清空只能生效一次：若 SSE side_questions_cleared 已先切到同代次或更新代次，绝不二次清空后到的新回答与新排队
+      const alreadyAppliedBySse =
+        resGen !== null
+          ? resGen <= prevGen
+          : (sideClearedEventCountBySessionRef.current.get(sid) ?? 0) > sseClearsBefore;
+      if (resGen !== null && resGen > prevGen) {
+        sideClearGenBySessionRef.current.set(sid, resGen);
       }
-      setSessions((prev) => prev.map((s) => (s.id === sid ? { ...s, side_question_queue: [] } : s)));
+      if (!alreadyAppliedBySse) {
+        setSessionDetail((prev) => {
+          if (!prev || prev.id !== sid) return prev;
+          const next = { ...prev, side_questions: [], side_question_queue: [] };
+          cacheDetail(next);
+          return next;
+        });
+        if (detailCacheRef.current[sid]) {
+          cacheDetail({ ...detailCacheRef.current[sid], side_questions: [], side_question_queue: [] });
+        }
+        setSessions((prev) => prev.map((s) => (s.id === sid ? { ...s, side_question_queue: [] } : s)));
+      }
       push(t('已清空旁路提问历史', 'Cleared side Q&A history'), 'success');
     } catch (e) {
       push(e instanceof Error ? e.message : t('清空旁路记录失败', 'Failed to clear side Q&A history'), 'error');
@@ -9615,6 +10209,16 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     const stagedBtwUploads =
       overrideQuestion === undefined ? btwPendingImagesBySessionRef.current[originDraftKey] || [] : [];
     if ((!q && stagedBtwUploads.length === 0) || btwUploadingImage) return;
+    if (splitBtwUploads(stagedBtwUploads).files.length > BTW_MAX_TEXT_FILES) {
+      const cnt = splitBtwUploads(stagedBtwUploads).files.length;
+      push(
+        isEn
+          ? `Side Q&A supports at most ${BTW_MAX_TEXT_FILES} text attachments (currently ${cnt}). Remove extra files first.`
+          : `旁白文本附件最多 ${BTW_MAX_TEXT_FILES} 个（当前已选 ${cnt} 个），请先移除多余附件后再发送`,
+        'error'
+      );
+      return;
+    }
     if (originSid && (btwStreamsRef.current.has(originSid) || Boolean(btwStreamingBySessionRef.current[originSid]))) {
       await handleEnqueueSideQuestion(btwBusyMode, overrideQuestion);
       return;
@@ -10123,51 +10727,31 @@ export const AgentChatPage = React.memo(function AgentChatPage({
 
   const handleQuickSwitchPinnedModel = async (targetProfile: LlmProfile, nextModel: string) => {
     const cleanNext = (nextModel || '').trim();
-    if (!cleanNext || switchingPinnedModel) return;
-    const currentEffective = (selectedModelOverride || sessionDetail?.llm_model || targetProfile.model || '').trim();
+    if (!cleanNext) return;
+    const currentEffective = (
+      selectedModelOverrideRef.current ||
+      sessionDetailRef.current?.llm_model ||
+      targetProfile.model ||
+      ''
+    ).trim();
     if (cleanNext === currentEffective) return;
-    setSwitchingPinnedModel(true);
     const detectedCtx = resolveModelContextK(cleanNext, targetProfile.model_context_windows);
-    setSelectedModelOverride(cleanNext);
-    setSelectedReasoningEffort('');
-    // 选定会话独立模型时，同步固化该会话所用渠道（绝不篡改全局渠道默认模型，各会话互不干扰）
-    const sid = activeSessionId;
+    const sid = activeSessionIdRef.current;
+    const curProfSel = selectedProfileIdRef.current;
+    const curResolvedProf = curProfSel === FOLLOW_GLOBAL_VALUE ? '' : curProfSel;
     const persistProfId =
-      selectedProfileId === FOLLOW_GLOBAL_VALUE ? targetProfile.id : resolvedSelectedProfileId || targetProfile.id;
-    if (persistProfId && selectedProfileId === FOLLOW_GLOBAL_VALUE) {
-      setSelectedProfileId(persistProfId);
-    }
-    try {
-      if (sid) {
-        setSessionDetail((prev) =>
-          prev && prev.id === sid
-            ? { ...prev, llm_profile_id: persistProfId, llm_model: cleanNext, llm_reasoning_effort: '' }
-            : prev
-        );
-        setSessions((prev) =>
-          prev.map((s) =>
-            s.id === sid
-              ? { ...s, llm_profile_id: persistProfId, llm_model: cleanNext, llm_reasoning_effort: '' }
-              : s
-          )
-        );
-        if (detailCacheRef.current[sid]) {
-          detailCacheRef.current[sid] = {
-            ...detailCacheRef.current[sid],
-            llm_profile_id: persistProfId,
-            llm_model: cleanNext,
-            llm_reasoning_effort: '',
-          };
-        }
-        await apiFetch(`/api/agent/sessions/${encodeURIComponent(sid)}`, {
-          method: 'PATCH',
-          body: JSON.stringify({
-            llm_profile_id: persistProfId,
-            llm_model: cleanNext,
-            llm_reasoning_effort: '',
-          }),
-        });
+      curProfSel === FOLLOW_GLOBAL_VALUE ? targetProfile.id : curResolvedProf || targetProfile.id;
+    const nextState = {
+      profileId: persistProfId,
+      model: cleanNext,
+      reasoningEffort: '' as SessionReasoningEffort,
+    };
+    if (!sid) {
+      if (persistProfId && curProfSel === FOLLOW_GLOBAL_VALUE) {
+        setSelectedProfileId(persistProfId);
       }
+      setSelectedModelOverride(cleanNext);
+      setSelectedReasoningEffort('');
       push(
         detectedCtx
           ? isEn
@@ -10178,80 +10762,144 @@ export const AgentChatPage = React.memo(function AgentChatPage({
             : `当前会话已单独切换为 ${cleanNext}（不影响其他会话）`,
         'success'
       );
-    } catch (e) {
-      push(e instanceof Error ? e.message : t('设置当前会话模型失败', 'Failed to set session model'), 'error');
-      if (sid) void loadSessionDetail(sid, true);
-    } finally {
-      setSwitchingPinnedModel(false);
+      return;
     }
+    const prevCached = detailCacheRef.current[sid];
+    const baselineState = {
+      profileId: prevCached?.llm_profile_id ?? curResolvedProf,
+      model: prevCached?.llm_model ?? selectedModelOverrideRef.current,
+      reasoningEffort: normalizeSessionReasoningEffort(
+        prevCached?.llm_reasoning_effort ?? selectedReasoningEffortRef.current
+      ),
+    };
+    applySessionLlmStateLocal(sid, nextState);
+    switchingPinnedModelCountRef.current += 1;
+    setSwitchingPinnedModel(true);
+    sessionLlmPatchQueueRef.current?.enqueue(sid, {
+      nextState,
+      baselineState,
+      payload: {
+        llm_profile_id: persistProfId,
+        llm_model: cleanNext,
+        llm_reasoning_effort: '',
+      },
+      onApplied: () => {
+        push(
+          detectedCtx
+            ? isEn
+              ? `Session switched to ${cleanNext} (context ${formatContextWindowLabel(detectedCtx)}, session only)`
+              : `当前会话已单独切换为 ${cleanNext}（上下文 ${formatContextWindowLabel(detectedCtx)}，不影响其他会话）`
+            : isEn
+              ? `Session switched to ${cleanNext} (session only)`
+              : `当前会话已单独切换为 ${cleanNext}（不影响其他会话）`,
+          'success'
+        );
+      },
+      onRollback: (confirmed, e) => {
+        applySessionLlmStateLocal(sid, confirmed);
+        push(e instanceof Error ? e.message : t('设置当前会话模型失败', 'Failed to set session model'), 'error');
+      },
+      onSettled: () => {
+        switchingPinnedModelCountRef.current = Math.max(0, switchingPinnedModelCountRef.current - 1);
+        setSwitchingPinnedModel(switchingPinnedModelCountRef.current > 0);
+      },
+    });
   };
 
   const handleResetSessionModel = async () => {
-    if (switchingPinnedModel) return;
-    setSwitchingPinnedModel(true);
-    setSelectedModelOverride('');
-    setSelectedReasoningEffort('');
-    const sid = activeSessionId;
-    try {
-      if (sid) {
-        setSessionDetail((prev) =>
-          prev && prev.id === sid ? { ...prev, llm_model: '', llm_reasoning_effort: '' } : prev
-        );
-        setSessions((prev) =>
-          prev.map((s) => (s.id === sid ? { ...s, llm_model: '', llm_reasoning_effort: '' } : s))
-        );
-        if (detailCacheRef.current[sid]) {
-          detailCacheRef.current[sid] = {
-            ...detailCacheRef.current[sid],
-            llm_model: '',
-            llm_reasoning_effort: '',
-          };
-        }
-        await apiFetch(`/api/agent/sessions/${encodeURIComponent(sid)}`, {
-          method: 'PATCH',
-          body: JSON.stringify({ llm_model: '__follow_profile__', llm_reasoning_effort: '' }),
-        });
-      }
+    const sid = activeSessionIdRef.current;
+    const curProfSel = selectedProfileIdRef.current;
+    const curResolvedProf = curProfSel === FOLLOW_GLOBAL_VALUE ? '' : curProfSel;
+    if (!sid) {
+      setSelectedModelOverride('');
+      setSelectedReasoningEffort('');
       push(t('当前会话已恢复跟随渠道默认模型', 'Session reset to provider default model'), 'info');
-    } catch (e) {
-      push(e instanceof Error ? e.message : t('恢复渠道默认模型失败', 'Failed to reset to provider default'), 'error');
-    } finally {
-      setSwitchingPinnedModel(false);
+      return;
     }
+    const prevCached = detailCacheRef.current[sid];
+    const baselineState = {
+      profileId: prevCached?.llm_profile_id ?? curResolvedProf,
+      model: prevCached?.llm_model ?? selectedModelOverrideRef.current,
+      reasoningEffort: normalizeSessionReasoningEffort(
+        prevCached?.llm_reasoning_effort ?? selectedReasoningEffortRef.current
+      ),
+    };
+    const nextState = {
+      profileId: curResolvedProf,
+      model: '',
+      reasoningEffort: '' as SessionReasoningEffort,
+    };
+    applySessionLlmStateLocal(sid, nextState);
+    switchingPinnedModelCountRef.current += 1;
+    setSwitchingPinnedModel(true);
+    sessionLlmPatchQueueRef.current?.enqueue(sid, {
+      nextState,
+      baselineState,
+      payload: {
+        llm_profile_id: curResolvedProf,
+        llm_model: '__follow_profile__',
+        llm_reasoning_effort: '',
+      },
+      onApplied: () => {
+        push(t('当前会话已恢复跟随渠道默认模型', 'Session reset to provider default model'), 'info');
+      },
+      onRollback: (confirmed, e) => {
+        applySessionLlmStateLocal(sid, confirmed);
+        push(e instanceof Error ? e.message : t('恢复渠道默认模型失败', 'Failed to reset to provider default'), 'error');
+      },
+      onSettled: () => {
+        switchingPinnedModelCountRef.current = Math.max(0, switchingPinnedModelCountRef.current - 1);
+        setSwitchingPinnedModel(switchingPinnedModelCountRef.current > 0);
+      },
+    });
   };
 
   const handleChangeSessionReasoningEffort = useCallback(
     async (nextEffort: SessionReasoningEffort) => {
       const normalized = normalizeSessionReasoningEffort(nextEffort);
-      setSelectedReasoningEffort(normalized);
-      const sid = activeSessionId;
-      if (!sid) return;
-      setSavingReasoningEffort(true);
-      try {
-        setSessionDetail((prev) =>
-          prev && prev.id === sid ? { ...prev, llm_reasoning_effort: normalized } : prev
-        );
-        setSessions((prev) =>
-          prev.map((s) => (s.id === sid ? { ...s, llm_reasoning_effort: normalized } : s))
-        );
-        if (detailCacheRef.current[sid]) {
-          detailCacheRef.current[sid] = {
-            ...detailCacheRef.current[sid],
-            llm_reasoning_effort: normalized,
-          };
-        }
-        await apiFetch(`/api/agent/sessions/${encodeURIComponent(sid)}`, {
-          method: 'PATCH',
-          body: JSON.stringify({ llm_reasoning_effort: normalized }),
-        });
-      } catch (e) {
-        push(e instanceof Error ? e.message : tr('保存会话思考强度失败', 'Failed to save reasoning effort'), 'error');
-        void loadSessionDetail(sid, true);
-      } finally {
-        setSavingReasoningEffort(false);
+      const sid = activeSessionIdRef.current;
+      if (!sid) {
+        setSelectedReasoningEffort(normalized);
+        return;
       }
+      const curProfSel = selectedProfileIdRef.current;
+      const curResolvedProf = curProfSel === FOLLOW_GLOBAL_VALUE ? '' : curProfSel;
+      const curModel = selectedModelOverrideRef.current;
+      const prevCached = detailCacheRef.current[sid];
+      const baselineState = {
+        profileId: prevCached?.llm_profile_id ?? curResolvedProf,
+        model: prevCached?.llm_model ?? curModel,
+        reasoningEffort: normalizeSessionReasoningEffort(
+          prevCached?.llm_reasoning_effort ?? selectedReasoningEffortRef.current
+        ),
+      };
+      const nextState = {
+        profileId: curResolvedProf,
+        model: curModel,
+        reasoningEffort: normalized,
+      };
+      applySessionLlmStateLocal(sid, nextState);
+      savingReasoningEffortCountRef.current += 1;
+      setSavingReasoningEffort(true);
+      sessionLlmPatchQueueRef.current?.enqueue(sid, {
+        nextState,
+        baselineState,
+        payload: {
+          llm_profile_id: curResolvedProf,
+          llm_model: curModel || '__follow_profile__',
+          llm_reasoning_effort: normalized,
+        },
+        onRollback: (confirmed, e) => {
+          applySessionLlmStateLocal(sid, confirmed);
+          push(e instanceof Error ? e.message : tr('保存会话思考强度失败', 'Failed to save reasoning effort'), 'error');
+        },
+        onSettled: () => {
+          savingReasoningEffortCountRef.current = Math.max(0, savingReasoningEffortCountRef.current - 1);
+          setSavingReasoningEffort(savingReasoningEffortCountRef.current > 0);
+        },
+      });
     },
-    [activeSessionId, loadSessionDetail, push]
+    [applySessionLlmStateLocal, push]
   );
 
   const handleProbeSessionReasoning = useCallback(
@@ -10616,16 +11264,17 @@ export const AgentChatPage = React.memo(function AgentChatPage({
   const handleSendComposer = async (
     overrideRawText?: string,
     modeOverride?: 'queue' | 'steer',
-    opts?: { alreadyLocked?: boolean }
+    opts?: { alreadyLocked?: boolean; preserveDraft?: boolean }
   ) => {
     const sendLock = typeof sendingRef !== 'undefined' ? sendingRef : null;
     const acquiredLock = !opts?.alreadyLocked && sendLock !== null;
+    const preserveDraft = Boolean(opts?.preserveDraft);
     const sourceSid = activeSessionIdRef.current;
     const sourceKey = sourceSid || NEW_SESSION_DRAFT_KEY;
     const rawInput =
       overrideRawText !== undefined ? overrideRawText : composerBySessionRef.current[sourceKey] || '';
     const text = rawInput.trim();
-    const stagedUploads = sourceSid ? pendingUploadsBySession[sourceSid] || [] : [];
+    const stagedUploads = !preserveDraft && sourceSid ? pendingUploadsBySessionRef.current[sourceSid] || [] : [];
     if ((!text && stagedUploads.length === 0) || sending || (acquiredLock && sendLock.current)) return;
     if (acquiredLock) sendLock.current = true;
     try {
@@ -10741,21 +11390,23 @@ export const AgentChatPage = React.memo(function AgentChatPage({
           ? `${attachmentPrefix}${t('请读取并分析以上已上传的附件内容。', 'Please read and analyze the uploaded attachment(s) above.')}`
           : '';
 
-      const sourceMeta = draftMetaBySessionRef.current[sourceKey] || {};
-      const activeAutofix = sourceMeta.autofix || null;
-      const activeTargetUrl = (activeAutofix?.targetUrl || sourceMeta.targetUrl || '').trim();
+      const sourceMeta = preserveDraft ? {} : draftMetaBySessionRef.current[sourceKey] || {};
+      const activeAutofix = preserveDraft ? null : sourceMeta.autofix || null;
+      const activeTargetUrl = preserveDraft ? '' : (activeAutofix?.targetUrl || sourceMeta.targetUrl || '').trim();
       let targetSid = sourceSid;
 
       setSending(true);
-      setComposerText('', sourceKey);
-      if (typeof setPastedLocalPath === 'function') setPastedLocalPath(null);
-      if (sourceSid && stagedUploads.length > 0) {
-        setPendingUploadsBySession((prev) => {
-          if (!(sourceSid in prev)) return prev;
-          const rest = { ...prev };
-          delete rest[sourceSid];
-          return rest;
-        });
+      if (!preserveDraft) {
+        setComposerText('', sourceKey);
+        if (typeof setPastedLocalPath === 'function') setPastedLocalPath(null);
+        if (sourceSid && stagedUploads.length > 0) {
+          setPendingUploadsBySession((prev) => {
+            if (!(sourceSid in prev)) return prev;
+            const rest = { ...prev };
+            delete rest[sourceSid];
+            return rest;
+          });
+        }
       }
       try {
         if (!targetSid) {
@@ -10798,23 +11449,27 @@ export const AgentChatPage = React.memo(function AgentChatPage({
           mode: isBusy ? (modeOverride ?? busySendMode) : 'steer',
           goal_mode: effectiveGoalMode,
         });
-        setDraftMetaBySession((prev) => {
-          const dropTarget = targetSid in prev;
-          const dropNew = sourceKey === NEW_SESSION_DRAFT_KEY && NEW_SESSION_DRAFT_KEY in prev;
-          if (!dropTarget && !dropNew) return prev;
-          const rest = { ...prev };
-          if (dropTarget) delete rest[targetSid];
-          if (dropNew) delete rest[NEW_SESSION_DRAFT_KEY];
-          return rest;
-        });
-        if (stagedUploads.length > 0) {
-          revokePreviewPaths(stagedUploads.map((item) => item.path));
+        if (!preserveDraft) {
+          setDraftMetaBySession((prev) => {
+            const dropTarget = targetSid in prev;
+            const dropNew = sourceKey === NEW_SESSION_DRAFT_KEY && NEW_SESSION_DRAFT_KEY in prev;
+            if (!dropTarget && !dropNew) return prev;
+            const rest = { ...prev };
+            if (dropTarget) delete rest[targetSid];
+            if (dropNew) delete rest[NEW_SESSION_DRAFT_KEY];
+            return rest;
+          });
+          if (stagedUploads.length > 0) {
+            revokePreviewPaths(stagedUploads.map((item) => item.path));
+          }
         }
       } catch (e) {
         const restoreKey = targetSid || sourceKey;
         const restoreSid = targetSid || sourceSid;
         if (deletedSessionIdsRef.current.has(restoreSid)) return;
-        recoverDraft(restoreKey, { text: rawInput, uploads: stagedUploads });
+        if (!preserveDraft) {
+          recoverDraft(restoreKey, { text: rawInput, uploads: stagedUploads });
+        }
         if (activeSessionIdRef.current === restoreSid) {
           push(e instanceof Error ? e.message : t('发送消息失败', 'Failed to send message'), 'error');
         }
@@ -11446,6 +12101,18 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     void handleApprovalDecisionRef.current(id, decision);
   }, []);
 
+  const handleForkSessionRef = useRef(handleForkSession);
+  handleForkSessionRef.current = handleForkSession;
+  const handleForkFromMessageStable = useCallback((mid: string) => {
+    void handleForkSessionRef.current(mid);
+  }, []);
+
+  const handleRewindFromMessageRef = useRef(handleRewindFromMessage);
+  handleRewindFromMessageRef.current = handleRewindFromMessage;
+  const handleRewindFromMessageStable = useCallback((mid: string) => {
+    void handleRewindFromMessageRef.current(mid);
+  }, []);
+
   const handleRestoreCheckpoint = useCallback(
     async (checkpointId: string, label: string) => {
       const sid = activeSessionId;
@@ -11782,11 +12449,37 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     return indices;
   }, [renderBlocks]);
 
-  const hiddenBlocksCount = Math.max(0, renderBlocks.length - visibleBlockLimit);
+  const rawHiddenBlocksCount = Math.max(0, renderBlocks.length - visibleBlockLimit);
+  const curWindowKey = `${activeDetail?.id || activeSessionId}::${chatViewFilter}`;
+  const pinnedWindow = scrollWindowStartRef.current;
+  // 用户向上翻阅历史时锁死顶部起始下标，且保持锁定直至在底部静置回收，避免滚回底部途经 120px 线时骤删顶部块造成视口瞬移
+  const shouldHoldWindowPin =
+    pinnedWindow.key === curWindowKey &&
+    pinnedWindow.start >= 0 &&
+    rawHiddenBlocksCount > pinnedWindow.start &&
+    (!stickBottomRef.current || pinnedWindow.pinned);
+  const hiddenBlocksCount = shouldHoldWindowPin ? pinnedWindow.start : rawHiddenBlocksCount;
   const displayedBlocks = useMemo(
     () => (hiddenBlocksCount > 0 ? renderBlocks.slice(hiddenBlocksCount) : renderBlocks),
     [renderBlocks, hiddenBlocksCount]
   );
+
+  useLayoutEffect(() => {
+    scrollWindowStartRef.current = {
+      key: curWindowKey,
+      start: hiddenBlocksCount,
+      pinned: shouldHoldWindowPin,
+    };
+  }, [curWindowKey, hiddenBlocksCount, shouldHoldWindowPin]);
+
+  // 尾部窗口回收减少 hiddenBlocksCount / 增加 hiddenBlocksCount 且贴底时，在绘制前同步重锚底部防跳屏
+  useLayoutEffect(() => {
+    if (!instantScrollPendingRef.current || !stickBottomRef.current) return;
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    instantScrollPendingRef.current = false;
+    markProgrammaticScroll(el, el.scrollHeight);
+  }, [hiddenBlocksCount, markProgrammaticScroll]);
 
   const revealEarlierBlocks = useCallback(
     (mode: 'more' | 'all') => {
@@ -11816,13 +12509,9 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     if (!el) return;
     const deltaH = el.scrollHeight - anchor.scrollHeight;
     if (deltaH > 0) {
-      programmaticScrollRef.current = true;
-      el.scrollTop = anchor.scrollTop + deltaH;
-      window.requestAnimationFrame(() => {
-        programmaticScrollRef.current = false;
-      });
+      markProgrammaticScroll(el, anchor.scrollTop + deltaH);
     }
-  }, [displayedBlocks.length]);
+  }, [displayedBlocks.length, markProgrammaticScroll]);
 
   const pendingApprovalId = useMemo(
     () =>
@@ -11891,14 +12580,24 @@ export const AgentChatPage = React.memo(function AgentChatPage({
       const el = composerAnchorRef.current;
       if (!el) return;
       const rect = el.getBoundingClientRect();
+      const vw = window.visualViewport?.width ?? window.innerWidth;
+      const vh = window.visualViewport?.height ?? window.innerHeight;
       const width = Math.min(640, Math.max(280, rect.width));
-      const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
-      const bottom = Math.max(8, window.innerHeight - rect.top + 8);
-      setSlashPos({ left, bottom, width });
+      const left = Math.max(8, Math.min(rect.left, vw - width - 8));
+      const bottom = Math.max(8, vh - rect.top + 8);
+      const maxHeight = Math.max(140, Math.min(320, Math.floor(rect.top - 52)));
+      setSlashPos({ left, bottom, width, maxHeight });
     };
     updateSlashPos();
+    const vv = window.visualViewport;
     window.addEventListener('resize', updateSlashPos);
-    return () => window.removeEventListener('resize', updateSlashPos);
+    vv?.addEventListener('resize', updateSlashPos);
+    vv?.addEventListener('scroll', updateSlashPos);
+    return () => {
+      window.removeEventListener('resize', updateSlashPos);
+      vv?.removeEventListener('resize', updateSlashPos);
+      vv?.removeEventListener('scroll', updateSlashPos);
+    };
   }, [visibleSlashOpen, visibleSlashItems.length]);
   useEffect(() => {
     setSlashActiveIdx(0);
@@ -12282,27 +12981,6 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     localPathHint && dismissedPathHint !== localPathHint.path && !isWaitingApprovalStatus
   );
 
-  const stripLocalPathFromText = (text: string, path: string): string => {
-    const trimmed = text.trim();
-    const unquoted =
-      (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-      (trimmed.startsWith("'") && trimmed.endsWith("'"))
-        ? trimmed.slice(1, -1).trim()
-        : trimmed;
-    if (unquoted === path) return '';
-    let next = text;
-    for (const variant of [`"${path}"`, `'${path}'`, path]) {
-      const idx = next.indexOf(variant);
-      if (idx >= 0) {
-        const before = next.slice(0, idx);
-        const after = next.slice(idx + variant.length);
-        next = before.endsWith(' ') && after.startsWith(' ') ? `${before}${after.slice(1)}` : `${before}${after}`;
-        break;
-      }
-    }
-    return next.trim();
-  };
-
   const handleQuickCommand = (preset: QuickCommandPreset) => {
     if (isWaitingApprovalStatus || activeStatusRef.current === 'waiting_approval' || isAwaitingApprovalRef.current) {
       return;
@@ -12349,12 +13027,12 @@ export const AgentChatPage = React.memo(function AgentChatPage({
           activeStatusRef.current !== 'waiting_approval' &&
           !isAwaitingApprovalRef.current
         ) {
-          await handleSendComposer(act.prompt, undefined, { alreadyLocked: true });
+          await handleSendComposer(act.prompt, undefined, { alreadyLocked: true, preserveDraft: true });
         }
         return;
       }
       if (act.prompt) {
-        await handleSendComposer(act.prompt, undefined, { alreadyLocked: true });
+        await handleSendComposer(act.prompt, undefined, { alreadyLocked: true, preserveDraft: true });
       }
     } finally {
       sendingRef.current = false;
@@ -12363,10 +13041,11 @@ export const AgentChatPage = React.memo(function AgentChatPage({
 
   const handleConvertLocalPathToAttachment = () => {
     if (!localPathHint || uploadingAttachment || sending) return;
-    const stripped = stripLocalPathFromText(composerText, localPathHint.path);
-    setComposerText(stripped);
-    setPastedLocalPath(null);
-    setDismissedPathHint(localPathHint.path);
+    pendingPathConvertRef.current = {
+      key: draftSessionKey,
+      path: localPathHint.path,
+      basename: localPathHint.basename,
+    };
     fileInputRef.current?.click();
   };
 
@@ -12529,8 +13208,104 @@ export const AgentChatPage = React.memo(function AgentChatPage({
     !activeDetail ||
     (visibleMessages.length === 0 &&
       !hasLiveStream &&
+      activeStatus !== 'running' &&
       !orphanPendingApproval &&
       !sessionError);
+
+  // 工具实时日志尾窗挂载/增长时，绘制前同步贴底，消除 1 帧滞后与 distBot 尖峰
+  useLayoutEffect(() => {
+    if (!stickBottomRef.current) return;
+    pinBottomInstant();
+  }, [activeToolTail?.tool_name, activeToolTail?.lines.length, pinBottomInstant]);
+
+  // 仅当输入框真实换行引起滚动容器 clientHeight 变化时才绘制前贴底；同行打字零 scrollTop 读写、零 RAF 锁
+  useLayoutEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const nextH = el.clientHeight;
+    const prevH = lastComposerClientHRef.current;
+    lastComposerClientHRef.current = nextH;
+    if (prevH !== null && prevH !== nextH && stickBottomRef.current) {
+      pinBottomInstant();
+    }
+  }, [composerText, pinBottomInstant]);
+
+  // 同步监听滚动视口与内部消息流内容高度变化（含输入框折行、ToolLiveTailBox、展开 ThinkingBlock、折叠卡片动画）；
+  // 仅在变动前确实处于贴底区（<=48px）且 stickBottomRef 为真时才跟底，绝不把上翻历史的用户强行拉回底部
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    let lastClientH = el.clientHeight;
+    let lastScrollH = el.scrollHeight;
+    lastComposerClientHRef.current = lastClientH;
+    const ro = new ResizeObserver(() => {
+      const nextClientH = el.clientHeight;
+      const nextScrollH = el.scrollHeight;
+      if (nextClientH === lastClientH && nextScrollH === lastScrollH) return;
+      const prevDistFromBottom = Math.max(0, lastScrollH - el.scrollTop - lastClientH);
+      lastClientH = nextClientH;
+      lastScrollH = nextScrollH;
+      lastComposerClientHRef.current = nextClientH;
+      if (!stickBottomRef.current || prevDistFromBottom > 48) return;
+      if (nextScrollH - el.scrollTop - nextClientH <= 1) return;
+      markProgrammaticScroll(el, el.scrollHeight);
+    });
+    ro.observe(el);
+    const contentEl = scrollContentRef.current;
+    if (contentEl) ro.observe(contentEl);
+    return () => ro.disconnect();
+  }, [activeSessionId, activeDetail?.id, isWelcomeEmpty, markProgrammaticScroll]);
+
+  // 稳定化底部选择器与工具日志折叠回调，避免每次打字重建内联箭头函数击穿 React.memo
+  const pickerActionRefs = useRef({
+    boundProfile,
+    effectiveSessionModel,
+    handleQuickSwitchPinnedModel,
+    handleResetSessionModel,
+    handleRefreshProfileModels,
+    handleChangeSessionReasoningEffort,
+    handleProbeSessionReasoning,
+    handleCompactSession,
+  });
+  pickerActionRefs.current = {
+    boundProfile,
+    effectiveSessionModel,
+    handleQuickSwitchPinnedModel,
+    handleResetSessionModel,
+    handleRefreshProfileModels,
+    handleChangeSessionReasoningEffort,
+    handleProbeSessionReasoning,
+    handleCompactSession,
+  };
+  const handleSelectModelStable = useCallback((m: string) => {
+    const cur = pickerActionRefs.current;
+    if (cur.boundProfile) void cur.handleQuickSwitchPinnedModel(cur.boundProfile, m);
+  }, []);
+  const handleResetSessionModelStable = useCallback(() => {
+    void pickerActionRefs.current.handleResetSessionModel();
+  }, []);
+  const handleRefreshProfileModelsStable = useCallback(() => {
+    const cur = pickerActionRefs.current;
+    return cur.boundProfile ? cur.handleRefreshProfileModels(cur.boundProfile) : Promise.resolve();
+  }, []);
+  const handleChangeReasoningStable = useCallback((next: SessionReasoningEffort) => {
+    void pickerActionRefs.current.handleChangeSessionReasoningEffort(next);
+  }, []);
+  const handleProbeReasoningStable = useCallback((force: boolean) => {
+    const cur = pickerActionRefs.current;
+    if (cur.boundProfile) void cur.handleProbeSessionReasoning(cur.boundProfile, cur.effectiveSessionModel, force);
+  }, []);
+  const handleCompactSessionStable = useCallback(() => {
+    void pickerActionRefs.current.handleCompactSession();
+  }, []);
+  const handleToggleToolTailCollapseStable = useCallback(() => {
+    const sid = activeSessionIdRef.current;
+    if (!sid) return;
+    setToolTailCollapsedBySession((prev) => ({
+      ...prev,
+      [sid]: !prev[sid],
+    }));
+  }, []);
 
   const boundKeyStats = useMemo(() => {
     if (!boundProfile) return { total: 0, healthy: 0, resting: 0 };
@@ -13905,6 +14680,8 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                 stickBottomRef.current = false;
                 instantScrollPendingRef.current = false;
                 programmaticScrollRef.current = false;
+                smoothScrollCleanupRef.current?.();
+                smoothScrollCleanupRef.current = null;
                 if (smoothScrollTimerRef.current !== null) {
                   window.clearTimeout(smoothScrollTimerRef.current);
                   smoothScrollTimerRef.current = null;
@@ -13928,6 +14705,8 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                 stickBottomRef.current = false;
                 instantScrollPendingRef.current = false;
                 programmaticScrollRef.current = false;
+                smoothScrollCleanupRef.current?.();
+                smoothScrollCleanupRef.current = null;
                 if (smoothScrollTimerRef.current !== null) {
                   window.clearTimeout(smoothScrollTimerRef.current);
                   smoothScrollTimerRef.current = null;
@@ -13942,17 +14721,34 @@ export const AgentChatPage = React.memo(function AgentChatPage({
               touchStartYRef.current = null;
             }}
             onScroll={() => {
-              if (programmaticScrollRef.current) return;
               const el = scrollContainerRef.current;
               if (!el) return;
+              if (programmaticScrollRef.current) {
+                lastScrollTopRef.current = el.scrollTop;
+                return;
+              }
               const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+              const scrollingUp = el.scrollTop < lastScrollTopRef.current - 2;
+              lastScrollTopRef.current = el.scrollTop;
+              // 方向滞回：向上微滚（即使 <120px）即刻解绑粘底，仅真正回到底部 <=24px 时重新吸底，避免滚 1 格被下一帧流式拽回
+              if (scrollingUp && distFromBottom > 12) {
+                stickBottomRef.current = false;
+                instantScrollPendingRef.current = false;
+                cancelReclaimTimer();
+              } else if (distFromBottom <= 24) {
+                stickBottomRef.current = true;
+              } else if (distFromBottom > 120) {
+                stickBottomRef.current = false;
+              }
               const scrolledUp = distFromBottom > 120;
-              stickBottomRef.current = !scrolledUp;
               setUserScrolledUp((prev) => (prev === scrolledUp ? prev : scrolledUp));
               if (scrolledUp) {
                 instantScrollPendingRef.current = false;
                 cancelReclaimTimer();
-              } else if (visibleBlockLimitRef.current > RECLAIM_VISIBLE_BLOCKS) {
+              } else if (
+                distFromBottom <= 12 &&
+                (visibleBlockLimitRef.current > RECLAIM_VISIBLE_BLOCKS || scrollWindowStartRef.current.pinned)
+              ) {
                 scheduleReclaimIfAtBottom();
               }
               if (hiddenBlocksCount > 0 && el.scrollTop < 260 && !prependAnchorRef.current) {
@@ -14132,7 +14928,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                 </div>
               </div>
             ) : (
-              <div key={activeDetail?.id || 'stream'} className="w-full min-w-0 space-y-2.5 pb-10 sm:pb-4">
+              <div ref={scrollContentRef} key={activeDetail?.id || 'stream'} className="w-full min-w-0 space-y-2.5 pb-10 sm:pb-4">
                 {hiddenBlocksCount > 0 && (
                   <div className="flex items-center justify-center gap-2 py-1 text-[11px]">
                     <span className="text-[var(--text-muted)]">
@@ -14183,8 +14979,8 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                   onPreviewShot={handleHistoryPreviewShot}
                   onApprovalDecision={handleApprovalDecisionStable}
                   onEditUserMessage={handleEditUserMessage}
-                  onForkFromMessage={(mid) => void handleForkSession(mid)}
-                  onRewindFromMessage={(mid) => void handleRewindFromMessage(mid)}
+                  onForkFromMessage={handleForkFromMessageStable}
+                  onRewindFromMessage={handleRewindFromMessageStable}
                   canRewind={!isBusy && !historyEdit && !sending && !uploadingHere}
                   rewindArmedId={rewindArmedId}
                   onArmRewind={setRewindArmedId}
@@ -14194,13 +14990,14 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                 />
                 )}
 
-                {/* 流式增量思考 + 正文 + 工具参数生成输出（独立订阅子树，高频流式期间主页面 0 次重渲染） */}
+                {/* 统一运行态与流式思考/正文/工具参数卡片（独立订阅子树 + 固定壳体，思考↔调工具零高度骤降） */}
                 <LiveStreamingBubble
                   store={liveStreamStore}
                   displayModel={rawDisplayModel}
-                  scrollContainerRef={scrollContainerRef}
-                  stickBottomRef={stickBottomRef}
-                  programmaticScrollRef={programmaticScrollRef}
+                  isRunning={activeStatus === 'running'}
+                  runningToolName={runningToolName}
+                  runningToolElapsedS={runningToolInfo.elapsed_s}
+                  onPinBottom={pinBottomInstant}
                 />
 
                 {/* 兜底挂起的待审批卡 */}
@@ -14238,38 +15035,14 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                   </div>
                 )}
 
-                {/* 运行中脉冲条 + 长耗时工具实时日志尾部窗口 */}
-                {activeStatus === 'running' && (
+                {/* 长耗时工具实时日志尾部窗口 */}
+                {activeStatus === 'running' && activeToolTail && activeToolTail.lines.length > 0 && (
                   <div className="min-w-0">
-                    {!hasLiveStream && (
-                      <div className="flex items-center gap-2 px-2 py-1 text-xs text-[var(--text-secondary)]">
-                        <span className="inline-flex items-center gap-1" aria-hidden="true">
-                          <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[var(--accent-bar)] [animation-delay:-0.3s]" />
-                          <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[var(--accent-bar)] [animation-delay:-0.15s]" />
-                          <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[var(--accent-bar)]" />
-                        </span>
-                        <span>
-                          {runningToolName
-                            ? isEn
-                              ? `Running tool: ${runningToolName}${runningToolInfo.elapsed_s >= 1 ? ` (${Math.round(runningToolInfo.elapsed_s)}s)` : ''}...`
-                              : `正在执行工具：${runningToolName}${runningToolInfo.elapsed_s >= 1 ? `（已耗时 ${Math.round(runningToolInfo.elapsed_s)}s）` : ''}…`
-                            : t('Agent 正在思考并调度工具…', 'Agent is thinking and calling tools...')}
-                        </span>
-                      </div>
-                    )}
-                    {activeToolTail && activeToolTail.lines.length > 0 && (
-                      <ToolLiveTailBox
-                        tail={activeToolTail}
-                        collapsed={Boolean(activeSessionId && toolTailCollapsedBySession[activeSessionId])}
-                        onToggleCollapse={() => {
-                          if (!activeSessionId) return;
-                          setToolTailCollapsedBySession((prev) => ({
-                            ...prev,
-                            [activeSessionId]: !prev[activeSessionId],
-                          }));
-                        }}
-                      />
-                    )}
+                    <ToolLiveTailBox
+                      tail={activeToolTail}
+                      collapsed={Boolean(activeSessionId && toolTailCollapsedBySession[activeSessionId])}
+                      onToggleCollapse={handleToggleToolTailCollapseStable}
+                    />
                   </div>
                 )}
 
@@ -14348,7 +15121,24 @@ export const AgentChatPage = React.memo(function AgentChatPage({
               onChange={(e) => {
                 const files = Array.from(e.target.files || []);
                 e.target.value = '';
-                if (files.length > 0) void handleUploadAttachment(files);
+                const pendingConvert = pendingPathConvertRef.current;
+                pendingPathConvertRef.current = null;
+                if (files.length === 0) return;
+                void handleUploadAttachment(files, undefined, (uploadedSid, uploadedSourceNames) => {
+                  if (!pendingConvert) return;
+                  if (!matchesConvertedLocalFile(uploadedSourceNames, pendingConvert.basename)) {
+                    return;
+                  }
+                  const targetKey =
+                    pendingConvert.key === NEW_SESSION_DRAFT_KEY ? uploadedSid : pendingConvert.key;
+                  if (deletedSessionIdsRef.current.has(targetKey)) return;
+                  const curDraftText = composerBySessionRef.current[targetKey] || '';
+                  const wouldStrip = stripLocalPathFromText(curDraftText, pendingConvert.path) !== curDraftText;
+                  if (!wouldStrip) return;
+                  setComposerText((curr) => stripLocalPathFromText(curr, pendingConvert.path), targetKey);
+                  setPastedLocalPath((cur) => (cur?.path === pendingConvert.path ? null : cur));
+                  setDismissedPathHint(pendingConvert.path);
+                });
               }}
             />
 
@@ -14741,7 +15531,10 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                     </span>
                   </div>
 
-                  <div className="stream-scroller max-h-[320px] overflow-y-auto p-1.5">
+                  <div
+                    style={{ maxHeight: slashPos.maxHeight }}
+                    className="stream-scroller overflow-y-auto p-1.5"
+                  >
                     {(slashMatchState.query
                       ? [
                           {
@@ -14855,8 +15648,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
 
               <div
                 className={cn(
-                  'flex items-end gap-2 rounded-xl border bg-[var(--bg-mantle)] px-2 py-1.5 shadow-xs transition-all',
-                  isBusy && 'flex-wrap sm:flex-nowrap',
+                  'flex flex-wrap items-end gap-2 rounded-xl border bg-[var(--bg-mantle)] px-2 py-1.5 shadow-xs transition-colors sm:flex-nowrap',
                   composerDragOver
                     ? 'border-[var(--accent-border)] ring-2 ring-[var(--accent-border)]/20'
                     : isBusy
@@ -14867,7 +15659,10 @@ export const AgentChatPage = React.memo(function AgentChatPage({
               <button
                 type="button"
                 disabled={uploadingAttachment || sending}
-                onClick={() => fileInputRef.current?.click()}
+                onClick={() => {
+                  pendingPathConvertRef.current = null;
+                  fileInputRef.current?.click();
+                }}
                 title={t('上传图片 / HAR / 日志附件（也支持 Ctrl+V 贴图或拖拽）', 'Upload image / HAR / log attachment (or paste/drop)')}
                 aria-label={t('上传图片 / HAR / 日志附件', 'Upload attachment')}
                 className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900 focus:outline-none disabled:pointer-events-none disabled:opacity-45 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100 cursor-pointer"
@@ -14881,6 +15676,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
 
               <InstantTooltip
                 side="top"
+                className="shrink-0"
                 label={
                   goalModeArmed
                     ? t('关闭目标直通模式', 'Disable goal mode')
@@ -14908,6 +15704,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
 
               <InstantTooltip
                 side="top"
+                className="shrink-0"
                 label={
                   activePermissionMode === 'full_access'
                     ? t(
@@ -14952,103 +15749,114 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                 </button>
               </InstantTooltip>
 
-              <textarea
-                ref={composerRef}
-                rows={1}
-                value={composerText}
-                onChange={(e) => {
-                  setComposerText(e.target.value);
-                  if (slashDismissed) setSlashDismissed(false);
-                }}
-                onPaste={handlePasteAttachment}
-                onKeyDown={(e) => {
-                  if (
-                    visibleSlashOpen &&
-                    visibleSlashItems.length > 0 &&
-                    !e.nativeEvent.isComposing &&
-                    e.keyCode !== 229
-                  ) {
-                    if (e.key === 'ArrowDown') {
-                      e.preventDefault();
-                      const next = (slashActiveIdx + 1) % visibleSlashItems.length;
-                      setSlashActiveIdx(next);
-                      slashItemRefs.current[next]?.scrollIntoView({ block: 'nearest' });
-                      return;
-                    }
-                    if (e.key === 'ArrowUp') {
-                      e.preventDefault();
-                      const next = (slashActiveIdx - 1 + visibleSlashItems.length) % visibleSlashItems.length;
-                      setSlashActiveIdx(next);
-                      slashItemRefs.current[next]?.scrollIntoView({ block: 'nearest' });
-                      return;
-                    }
-                    if (e.key === 'Tab') {
-                      e.preventDefault();
-                      const picked = visibleSlashItems[slashActiveIdx] || visibleSlashItems[0];
-                      if (picked) handlePickSlashCommand(picked, true);
-                      return;
-                    }
-                    if (e.key === 'Escape') {
-                      e.preventDefault();
-                      setSlashDismissed(true);
-                      return;
+              <div className="order-first grid min-w-0 w-full basis-full sm:order-none sm:w-0 sm:basis-0 sm:flex-1">
+                <div
+                  aria-hidden="true"
+                  className={cn(
+                    'invisible pointer-events-none col-start-1 row-start-1 min-h-[28px] max-h-[136px] min-w-0 px-1 py-0.5 font-sans text-[16px] leading-5 whitespace-pre-wrap break-words [overflow-wrap:anywhere] sm:min-h-[32px] sm:px-0 sm:py-1 sm:text-[13.5px] sm:leading-6',
+                    composerText ? 'overflow-y-auto' : 'overflow-hidden'
+                  )}
+                >
+                  {composerText ? `${composerText}\u200b` : '\u200b'}
+                </div>
+                <textarea
+                  ref={composerRef}
+                  rows={1}
+                  value={composerText}
+                  onChange={(e) => {
+                    setComposerText(e.target.value);
+                    if (slashDismissed) setSlashDismissed(false);
+                  }}
+                  onPaste={handlePasteAttachment}
+                  onKeyDown={(e) => {
+                    if (
+                      visibleSlashOpen &&
+                      visibleSlashItems.length > 0 &&
+                      !e.nativeEvent.isComposing &&
+                      e.keyCode !== 229
+                    ) {
+                      if (e.key === 'ArrowDown') {
+                        e.preventDefault();
+                        const next = (slashActiveIdx + 1) % visibleSlashItems.length;
+                        setSlashActiveIdx(next);
+                        slashItemRefs.current[next]?.scrollIntoView({ block: 'nearest' });
+                        return;
+                      }
+                      if (e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        const next = (slashActiveIdx - 1 + visibleSlashItems.length) % visibleSlashItems.length;
+                        setSlashActiveIdx(next);
+                        slashItemRefs.current[next]?.scrollIntoView({ block: 'nearest' });
+                        return;
+                      }
+                      if (e.key === 'Tab') {
+                        e.preventDefault();
+                        const picked = visibleSlashItems[slashActiveIdx] || visibleSlashItems[0];
+                        if (picked) handlePickSlashCommand(picked, true);
+                        return;
+                      }
+                      if (e.key === 'Escape') {
+                        e.preventDefault();
+                        setSlashDismissed(true);
+                        return;
+                      }
+                      if (isImeSafeEnter(e)) {
+                        e.preventDefault();
+                        const picked = visibleSlashItems[slashActiveIdx] || visibleSlashItems[0];
+                        if (picked) {
+                          handlePickSlashCommand(picked);
+                          return;
+                        }
+                      }
                     }
                     if (isImeSafeEnter(e)) {
                       e.preventDefault();
-                      const picked = visibleSlashItems[slashActiveIdx] || visibleSlashItems[0];
-                      if (picked) {
-                        handlePickSlashCommand(picked);
-                        return;
-                      }
+                      const altMode =
+                        isBusy && (e.ctrlKey || e.metaKey || e.altKey)
+                          ? busySendMode === 'queue'
+                            ? 'steer'
+                            : 'queue'
+                          : undefined;
+                      void handleComposerSubmit(altMode);
                     }
-                  }
-                  if (isImeSafeEnter(e)) {
-                    e.preventDefault();
-                    const altMode =
-                      isBusy && (e.ctrlKey || e.metaKey || e.altKey)
-                        ? busySendMode === 'queue'
-                          ? 'steer'
-                          : 'queue'
-                        : undefined;
-                    void handleComposerSubmit(altMode);
-                  }
-                }}
-                placeholder={
-                  isCompactMobile
-                    ? isAwaitingApproval
-                      ? t('待审批：输入意见拒绝并改向…', 'Awaiting approval: type note to redirect...')
-                      : isBusy
-                        ? busySendMode === 'queue'
-                          ? t('运行中：输入排队指令…', 'Running: type message to queue...')
-                          : t('运行中：输入插队改方向…', 'Running: type message to steer...')
-                        : t('发消息或输 /…', 'Message or /...')
-                    : isAwaitingApproval
-                      ? t(
-                          '当前等待审批：直接输入意见按 Enter 将拒绝本次调用并按新方向重做…',
-                          'Awaiting approval: type feedback and press Enter to reject this call and redirect...'
-                        )
-                      : isBusy
-                        ? busySendMode === 'queue'
-                          ? t(
-                              '运行中：Enter 排队等本轮完成，点「插队」下一步立刻注入（Ctrl+Enter 直接插队，支持 /btw、Ctrl+V 贴图）…',
-                              'Running: Enter to queue after turn, Steer to inject next step (Ctrl+Enter to steer; /btw & paste supported)...'
-                            )
-                          : t(
-                              '运行中：Enter 立刻插队改方向，点「排队」等本轮完成后执行（Ctrl+Enter 改为排队，支持 /btw、Ctrl+V 贴图）…',
-                              'Running: Enter to steer next step, Queue to run after turn (Ctrl+Enter to queue; /btw & paste supported)...'
-                            )
-                        : t(
-                            '输入任务要求、目标站点或输入 / 呼出快捷命令（Enter 发送，Ctrl+V 贴图）…',
-                            'Describe a task, paste a URL, or type / for commands (Enter to send, Ctrl+V to paste image)...'
+                  }}
+                  placeholder={
+                    isCompactMobile
+                      ? isAwaitingApproval
+                        ? t('待审批：输入意见拒绝并改向…', 'Awaiting approval: type note to redirect...')
+                        : isBusy
+                          ? busySendMode === 'queue'
+                            ? t('运行中：输入排队指令…', 'Running: type message to queue...')
+                            : t('运行中：输入插队改方向…', 'Running: type message to steer...')
+                          : t('发消息或输 /…', 'Message or /...')
+                      : isAwaitingApproval
+                        ? t(
+                            '等待审批：输入意见按 Enter 拒绝并改向…',
+                            'Awaiting approval: type note & Enter to redirect...'
                           )
-                }
-                className={cn(
-                  'min-h-[28px] max-h-[136px] min-w-0 flex-1 resize-none bg-transparent py-0.5 text-[16px] leading-5 text-zinc-900 placeholder:text-zinc-400 focus:outline-none sm:min-h-[32px] sm:py-1 sm:text-[13.5px] sm:leading-6 dark:text-zinc-100 dark:placeholder:text-zinc-500',
-                  isBusy && 'order-first w-full basis-full px-1 sm:order-none sm:w-auto sm:basis-auto sm:px-0'
-                )}
-              />
+                        : isBusy
+                          ? busySendMode === 'queue'
+                            ? t(
+                                '运行中：Enter 排队，Ctrl+Enter 插队（支持 /btw、贴图）…',
+                                'Running: Enter queue, Ctrl+Enter steer (/btw & paste)...'
+                              )
+                            : t(
+                                '运行中：Enter 插队，Ctrl+Enter 排队（支持 /btw、贴图）…',
+                                'Running: Enter steer, Ctrl+Enter queue (/btw & paste)...'
+                              )
+                          : t(
+                              '输入任务、目标网址或 / 命令（Enter 发送，Ctrl+V 贴图）…',
+                              'Describe a task, URL, or / command (Enter to send)...'
+                            )
+                  }
+                  className={cn(
+                    'col-start-1 row-start-1 h-full min-h-[28px] max-h-[136px] min-w-0 w-full resize-none border-0 bg-transparent px-1 py-0.5 font-sans text-[16px] leading-5 whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-zinc-900 placeholder:text-zinc-400 focus:outline-none sm:min-h-[32px] sm:px-0 sm:py-1 sm:text-[13.5px] sm:leading-6 dark:text-zinc-100 dark:placeholder:text-zinc-500',
+                    composerText ? 'overflow-y-auto' : 'overflow-y-hidden'
+                  )}
+                />
+              </div>
 
-              <div className={cn('flex shrink-0 items-center gap-1.5', isBusy && 'ml-auto sm:ml-0')}>
+              <div className="ml-auto flex shrink-0 items-center gap-1.5 sm:ml-0">
                 {!isBusy ? (
                   <button
                     type="button"
@@ -15059,18 +15867,6 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                     className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-solid)] text-[var(--accent-fg)] shadow-xs transition-colors hover:bg-[var(--accent-solid-hover)] disabled:pointer-events-none disabled:opacity-40 cursor-pointer"
                   >
                     {sending ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowUp className="h-4 w-4" />}
-                  </button>
-                ) : !composerText.trim() && pendingUploads.length === 0 ? (
-                  <button
-                    type="button"
-                    disabled={stopping}
-                    onClick={() => void handleStopSession()}
-                    title={t('停止本次执行', 'Stop current run')}
-                    aria-label={t('停止本次执行', 'Stop current run')}
-                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-rose-600 px-2.5 text-xs font-medium text-white shadow-xs transition-colors hover:bg-rose-700 disabled:pointer-events-none disabled:opacity-50 dark:bg-rose-400 dark:text-zinc-950 dark:hover:bg-rose-300 cursor-pointer"
-                  >
-                    {stopping ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Square className="h-3 w-3 fill-current" />}
-                    <span>{t('停止', 'Stop')}</span>
                   </button>
                 ) : isAwaitingApproval ? (
                   <>
@@ -15113,7 +15909,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                     </button>
                     <button
                       type="button"
-                      disabled={sending || uploadingHere}
+                      disabled={sending || uploadingHere || (!composerText.trim() && pendingUploads.length === 0)}
                       onClick={() => {
                         setBusySendMode('queue');
                         void handleSendComposer(undefined, 'queue');
@@ -15146,7 +15942,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                     </button>
                     <button
                       type="button"
-                      disabled={sending || uploadingHere}
+                      disabled={sending || uploadingHere || (!composerText.trim() && pendingUploads.length === 0)}
                       onClick={() => {
                         setBusySendMode('steer');
                         void handleSendComposer(undefined, 'steer');
@@ -15208,9 +16004,9 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                           isSessionOverride={Boolean(selectedModelOverride)}
                           switching={switchingPinnedModel}
                           refreshing={refreshingProfileModels}
-                          onSelectModel={(m) => void handleQuickSwitchPinnedModel(boundProfile, m)}
-                          onResetToProfileDefault={() => void handleResetSessionModel()}
-                          onRefreshModels={() => handleRefreshProfileModels(boundProfile)}
+                          onSelectModel={handleSelectModelStable}
+                          onResetToProfileDefault={handleResetSessionModelStable}
+                          onRefreshModels={handleRefreshProfileModelsStable}
                           profileOptions={profileOptions}
                           selectedProfileId={selectedProfileId || FOLLOW_GLOBAL_VALUE}
                           onSelectProfile={handleSelectSessionProfile}
@@ -15221,8 +16017,8 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                           value={selectedReasoningEffort}
                           probing={probingReasoningKey === `${boundProfile.id}::${effectiveSessionModel}`}
                           saving={savingReasoningEffort}
-                          onChange={(next) => void handleChangeSessionReasoningEffort(next)}
-                          onProbe={(force) => void handleProbeSessionReasoning(boundProfile, effectiveSessionModel, force)}
+                          onChange={handleChangeReasoningStable}
+                          onProbe={handleProbeReasoningStable}
                         />
                       </>
                     )}
@@ -15271,7 +16067,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                       compacting={compacting}
                       isBusy={isBusy}
                       canCompact={Boolean(activeSessionId)}
-                      onCompact={() => void handleCompactSession()}
+                      onCompact={handleCompactSessionStable}
                     />
                     <span className="hidden sm:inline-flex">
                       <LiveTokSReadout
@@ -15421,11 +16217,22 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                     }
                   }}
                   onScroll={() => {
-                    if (btwProgrammaticScrollRef.current) return;
                     const el = btwScrollRef.current;
                     if (!el) return;
+                    if (btwProgrammaticScrollRef.current) {
+                      btwLastScrollTopRef.current = el.scrollTop;
+                      return;
+                    }
                     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-                    btwStickBottomRef.current = distFromBottom < 48;
+                    const scrollingUp = el.scrollTop < btwLastScrollTopRef.current - 2;
+                    btwLastScrollTopRef.current = el.scrollTop;
+                    if (scrollingUp && distFromBottom > 12) {
+                      btwStickBottomRef.current = false;
+                    } else if (distFromBottom <= 16) {
+                      btwStickBottomRef.current = true;
+                    } else if (distFromBottom > 48) {
+                      btwStickBottomRef.current = false;
+                    }
                     const farFromBottom = distFromBottom > 140;
                     setBtwShowJumpBottom((prev) => (prev === farFromBottom ? prev : farFromBottom));
                   }}
@@ -15512,10 +16319,20 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                           ? `In ${sqInTok.toLocaleString()} · Cache read ${sqCacheRead.toLocaleString()} · Out ${sqOutTok.toLocaleString()}`
                           : `输入 ${sqInTok.toLocaleString()} · 缓存读 ${sqCacheRead.toLocaleString()} · 输出 ${sqOutTok.toLocaleString()}`;
                         const sqImages = normalizeMessageImages(sq.images, activeDetail?.id || activeSessionId) || [];
+                        const isFailedSq =
+                          String(sq.status || '').toLowerCase() === 'failed' ||
+                          Boolean(sq.failed) ||
+                          (!sqParsed.content && !sqHasTools && Boolean(sq.error));
                         return (
                           <div
                             key={sq.id || idx}
-                            className="min-w-0 overflow-hidden rounded-xl border border-zinc-200 bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900"
+                            data-btw-failed={isFailedSq ? 'true' : undefined}
+                            className={cn(
+                              'min-w-0 overflow-hidden rounded-xl border',
+                              isFailedSq
+                                ? 'border-rose-300/80 bg-rose-50/50 dark:border-rose-900/70 dark:bg-rose-950/25'
+                                : 'border-zinc-200 bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900'
+                            )}
                           >
                             <div className="border-b border-zinc-200/80 bg-zinc-100/90 px-3 py-2 dark:border-zinc-800 dark:bg-zinc-800/70">
                               <div className="flex items-start gap-2">
@@ -15568,6 +16385,91 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                                     onRestoreCheckpoint={handleRestoreCheckpoint}
                                     restoringCheckpointId={restoringCheckpointId}
                                   />
+                                </div>
+                              )}
+                              {isFailedSq && (
+                                <div className="space-y-2">
+                                  <div className="flex items-start gap-2 rounded-lg border border-rose-200/80 bg-rose-50/80 px-2.5 py-2 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
+                                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-500" />
+                                    <div className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">
+                                      <div className="font-medium">
+                                        {t('旁路提问失败（未计入回答历史）', 'Side Q&A failed (excluded from answer history)')}
+                                      </div>
+                                      <div className="mt-0.5 text-[11.5px] opacity-90">
+                                        {sq.error || t('请求未完成，请恢复到输入框后重试', 'Request failed; restore to input to retry')}
+                                      </div>
+                                    </div>
+                                  </div>
+                                  <div className="flex flex-wrap items-center justify-end gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const sidKey = activeSessionIdRef.current || NEW_SESSION_DRAFT_KEY;
+                                        const restoreQ = String(sq.question || '').trim();
+                                        const fileNames = normalizeBtwFileNames(sq.files);
+                                        const restored: AgentSessionUpload[] = [];
+                                        if (fileNames.length > 0 || sqImages.length > 0) {
+                                          const uploadsPool = activeDetail?.uploads || [];
+                                          for (const img of sqImages) {
+                                            const sub = img.subpath || `uploads/${img.name}`;
+                                            const hit = uploadsPool.find((u) => u.subpath === sub || u.name === img.name);
+                                            restored.push(
+                                              hit || {
+                                                name: img.name,
+                                                path: sub,
+                                                subpath: sub,
+                                                url: img.url,
+                                                mime: img.mime,
+                                                is_image: true,
+                                                size_bytes: img.size_bytes || 0,
+                                              }
+                                            );
+                                          }
+                                          for (const fn of fileNames) {
+                                            const sub = fn.includes('/') ? fn : `uploads/${fn}`;
+                                            const hit = uploadsPool.find((u) => u.subpath === sub || u.name === fn);
+                                            restored.push(
+                                              hit || {
+                                                name: fn.split('/').pop() || fn,
+                                                path: sub,
+                                                subpath: sub,
+                                                is_image: false,
+                                                size_bytes: 0,
+                                              }
+                                            );
+                                          }
+                                        }
+                                        const currentStaged = btwPendingImagesBySessionRef.current[sidKey] || [];
+                                        const plan = planBtwRestoreAttachments(currentStaged, restored, BTW_MAX_TEXT_FILES);
+                                        if (!plan.ok) {
+                                          push(
+                                            isEn
+                                              ? `Cannot restore: side Q&A allows at most ${plan.maxTextFiles} text attachments (current ${plan.currentTextCount}, merged ${plan.totalTextCount}). Remove extra files first.`
+                                              : `无法恢复：旁白文本附件最多 ${plan.maxTextFiles} 个（当前 ${plan.currentTextCount} 个，合并后 ${plan.totalTextCount} 个），请先移除部分附件后再恢复`,
+                                            'error'
+                                          );
+                                          return;
+                                        }
+                                        if (restoreQ) {
+                                          setBtwInput(
+                                            (curr) => (curr.trim() ? `${curr.trimEnd()}\n${restoreQ}` : restoreQ),
+                                            sidKey
+                                          );
+                                        }
+                                        if (restored.length > 0) {
+                                          setBtwPendingImagesBySession((prev) => ({
+                                            ...prev,
+                                            [sidKey]: plan.merged,
+                                          }));
+                                        }
+                                        push(t('已恢复到旁路输入框（未覆盖现有草稿）', 'Restored to side Q&A input without overwriting draft'), 'info');
+                                      }}
+                                      className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-[10.5px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-muted)] cursor-pointer"
+                                    >
+                                      <RotateCcw className="h-3 w-3" />
+                                      <span>{t('恢复到输入框', 'Restore to input')}</span>
+                                    </button>
+                                  </div>
                                 </div>
                               )}
                               {sqParsed.content && (
@@ -15635,7 +16537,7 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                                   <CopyButton text={sqCopyText} label={t('复制', 'Copy')} />
                                 </div>
                               </div>
-                              {activeSessionId && (sqParsed.content || sq.answer) && (
+                              {activeSessionId && !isFailedSq && (sqParsed.content || sq.answer) && (
                                 <div className="flex flex-wrap items-center justify-end gap-1.5 pt-0.5">
                                   <button
                                     type="button"
@@ -15944,37 +16846,51 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                     </div>
                   )}
                   <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] transition-colors focus-within:border-[var(--border-strong)]">
-                    <textarea
-                      ref={btwTextareaRef}
-                      rows={2}
-                      value={btwInput}
-                      onChange={(e) => setBtwInput(e.target.value)}
-                      onPaste={handleBtwPaste}
-                      onKeyDown={(e) => {
-                        if (isImeSafeEnter(e)) {
-                          e.preventDefault();
-                          if (btwSending && activeSessionId) {
-                            const mode: 'queue' | 'steer' =
-                              e.ctrlKey || e.metaKey ? 'steer' : 'queue';
-                            void handleEnqueueSideQuestion(mode);
-                          } else {
-                            void handleSendSideQuestion();
+                    <div className="grid min-w-0">
+                      <div
+                        aria-hidden="true"
+                        className={cn(
+                          'invisible pointer-events-none col-start-1 row-start-1 min-h-[44px] max-h-[120px] min-w-0 px-3 pt-2 pb-1 font-sans text-[16px] leading-5 whitespace-pre-wrap break-words [overflow-wrap:anywhere] sm:text-xs sm:leading-4.5',
+                          btwInput ? 'overflow-y-auto' : 'overflow-hidden'
+                        )}
+                      >
+                        {btwInput ? `${btwInput}\u200b` : '\u200b'}
+                      </div>
+                      <textarea
+                        ref={btwTextareaRef}
+                        rows={2}
+                        value={btwInput}
+                        onChange={(e) => setBtwInput(e.target.value)}
+                        onPaste={handleBtwPaste}
+                        onKeyDown={(e) => {
+                          if (isImeSafeEnter(e)) {
+                            e.preventDefault();
+                            if (btwSending && activeSessionId) {
+                              const mode: 'queue' | 'steer' =
+                                e.ctrlKey || e.metaKey ? 'steer' : 'queue';
+                              void handleEnqueueSideQuestion(mode);
+                            } else {
+                              void handleSendSideQuestion();
+                            }
                           }
+                        }}
+                        placeholder={
+                          btwSending
+                            ? t(
+                                '旁路回答中：Enter 排队，Ctrl+Enter 插队…',
+                                'Streaming: Enter to queue, Ctrl+Enter to steer...'
+                              )
+                            : t(
+                                '输入旁路问题（Enter 发送，支持图片/代码/HAR/日志）…',
+                                'Ask a side question (Enter to send; images/code/HAR/logs)...'
+                              )
                         }
-                      }}
-                      placeholder={
-                        btwSending
-                          ? t(
-                              '旁路回答中：Enter 加入排队，Ctrl+Enter 插队发送（可传图片/代码/HAR/日志）…',
-                              'Streaming: Enter to queue, Ctrl+Enter to steer (images, code, HAR & logs supported)...'
-                            )
-                          : t(
-                              '输入旁路问题（Enter 发送，支持贴图及 .py/.json/.har/.log/.md 等文本文件）…',
-                              'Ask a side question (Enter to send; images & .py/.json/.har/.log/.md files supported)...'
-                            )
-                      }
-                      className="min-h-[44px] max-h-[120px] w-full resize-none overflow-y-auto bg-transparent px-3 pt-2 pb-1 text-[16px] leading-4.5 text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none sm:text-xs"
-                    />
+                        className={cn(
+                          'col-start-1 row-start-1 h-full min-h-[44px] max-h-[120px] min-w-0 w-full resize-none border-0 bg-transparent px-3 pt-2 pb-1 font-sans text-[16px] leading-5 whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none sm:text-xs sm:leading-4.5',
+                          btwInput ? 'overflow-y-auto' : 'overflow-y-hidden'
+                        )}
+                      />
+                    </div>
                     <div className="flex items-center justify-between gap-1.5 border-t border-[var(--border-hairline)] px-2 py-1.5">
                       <div className="flex min-w-0 items-center gap-1.5">
                         <button
@@ -16001,55 +16917,43 @@ export const AgentChatPage = React.memo(function AgentChatPage({
                         </span>
                       </div>
                       {btwSending ? (
-                        btwInput.trim() || btwPendingImages.length > 0 ? (
-                          <div className="flex shrink-0 items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={handleStopSideQuestion}
-                              title={t('停止旁路流式输出', 'Stop side stream')}
-                              aria-label={t('停止旁路流式输出', 'Stop side stream')}
-                              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-rose-500/35 bg-rose-500/12 text-rose-600 transition-colors hover:bg-rose-500/20 focus:outline-none dark:text-rose-400 cursor-pointer"
-                            >
-                              <Square className="h-2.5 w-2.5 fill-current" />
-                            </button>
-                            <button
-                              type="button"
-                              disabled={btwQueueing || btwUploadingImage}
-                              onClick={() => {
-                                setBtwBusyMode('queue');
-                                void handleEnqueueSideQuestion('queue');
-                              }}
-                              title={t('排队等待当前旁路回答完成后执行 (Enter)', 'Queue after current side answer (Enter)')}
-                              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-[var(--accent-solid)] px-2 text-[11px] font-medium text-[var(--accent-fg)] shadow-xs transition-colors hover:bg-[var(--accent-solid-hover)] disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
-                            >
-                              {btwQueueing ? <Loader2 className="h-3 w-3 animate-spin" /> : <Clock className="h-3 w-3" />}
-                              <span>{t('排队', 'Queue')}</span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={btwQueueing || btwUploadingImage}
-                              onClick={() => {
-                                setBtwBusyMode('steer');
-                                void handleEnqueueSideQuestion('steer');
-                              }}
-                              title={t('插队发给当前旁路通道 (Ctrl+Enter)', 'Steer into current side channel (Ctrl+Enter)')}
-                              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-amber-400/55 bg-amber-500/12 px-2 text-[11px] font-medium text-amber-700 transition-colors hover:bg-amber-500/20 disabled:pointer-events-none disabled:opacity-45 dark:border-amber-500/45 dark:text-amber-300 cursor-pointer"
-                            >
-                              <CornerDownRight className="h-3 w-3" />
-                              <span>{t('插队', 'Steer')}</span>
-                            </button>
-                          </div>
-                        ) : (
+                        <div className="flex shrink-0 items-center gap-1">
                           <button
                             type="button"
                             onClick={handleStopSideQuestion}
                             title={t('停止旁路流式输出', 'Stop side stream')}
-                            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/12 px-2.5 text-xs font-medium text-rose-600 transition-colors hover:bg-rose-500/20 focus:outline-none dark:text-rose-400 cursor-pointer"
+                            aria-label={t('停止旁路流式输出', 'Stop side stream')}
+                            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-rose-500/35 bg-rose-500/12 text-rose-600 transition-colors hover:bg-rose-500/20 focus:outline-none dark:text-rose-400 cursor-pointer"
                           >
                             <Square className="h-2.5 w-2.5 fill-current" />
-                            <span>{t('停止', 'Stop')}</span>
                           </button>
-                        )
+                          <button
+                            type="button"
+                            disabled={btwQueueing || btwUploadingImage || (!btwInput.trim() && btwPendingImages.length === 0)}
+                            onClick={() => {
+                              setBtwBusyMode('queue');
+                              void handleEnqueueSideQuestion('queue');
+                            }}
+                            title={t('排队等待当前旁路回答完成后执行 (Enter)', 'Queue after current side answer (Enter)')}
+                            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-[var(--accent-solid)] px-2 text-[11px] font-medium text-[var(--accent-fg)] shadow-xs transition-colors hover:bg-[var(--accent-solid-hover)] disabled:pointer-events-none disabled:opacity-40 cursor-pointer"
+                          >
+                            {btwQueueing ? <Loader2 className="h-3 w-3 animate-spin" /> : <Clock className="h-3 w-3" />}
+                            <span>{t('排队', 'Queue')}</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={btwQueueing || btwUploadingImage || (!btwInput.trim() && btwPendingImages.length === 0)}
+                            onClick={() => {
+                              setBtwBusyMode('steer');
+                              void handleEnqueueSideQuestion('steer');
+                            }}
+                            title={t('插队发给当前旁路通道 (Ctrl+Enter)', 'Steer into current side channel (Ctrl+Enter)')}
+                            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-amber-400/55 bg-amber-500/12 px-2 text-[11px] font-medium text-amber-700 transition-colors hover:bg-amber-500/20 disabled:pointer-events-none disabled:opacity-40 dark:border-amber-500/45 dark:text-amber-300 cursor-pointer"
+                          >
+                            <CornerDownRight className="h-3 w-3" />
+                            <span>{t('插队', 'Steer')}</span>
+                          </button>
+                        </div>
                       ) : (
                         <button
                           type="button"

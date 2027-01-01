@@ -69,7 +69,9 @@ function lazyWithPreload<T extends ComponentType<any>>(
     return mod;
   });
   const Wrapper = (props: ComponentProps<T>) => {
-    if (resolved) {
+    // 锁定单次挂载的渲染路径：若首挂时已预热则同步直出，否则维持 LazyInner 身份，防止首帧解析后切 elementType 导致整页卸载重挂（失焦/断流/跳屏）
+    const useDirectRef = useRef<boolean>(resolved !== null);
+    if (useDirectRef.current && resolved) {
       const Comp = resolved as ComponentType<ComponentProps<T>>;
       return <Comp {...props} />;
     }
@@ -165,7 +167,7 @@ class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
     if (!error) return this.props.children;
     const isEn = getCurrentLang() === 'en';
     const wrapperCls = this.props.isRoot
-      ? 'flex h-screen w-screen items-center justify-center bg-[var(--bg-canvas)] p-6 text-[var(--text-primary)]'
+      ? 'flex h-[100dvh] w-screen items-center justify-center bg-[var(--bg-canvas)] p-6 text-[var(--text-primary)]'
       : 'flex h-full min-h-0 flex-1 items-center justify-center p-6 text-[var(--text-primary)]';
     return (
       <div className={wrapperCls}>
@@ -1114,11 +1116,27 @@ function StudioRoot() {
     };
   }, [booting, bootError, needsLogin, meta?.features.compound, loadHealth, loadDashboard]);
 
+  const refreshTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const handleRefresh = useCallback(async () => {
     setRefreshing(true);
     setRefreshTick((t) => t + 1);
     await Promise.all([loadHealth(true), loadDashboard()]);
-    setTimeout(() => setRefreshing(false), 300);
+    if (refreshTimerRef.current !== null) {
+      window.clearTimeout(refreshTimerRef.current);
+    }
+    refreshTimerRef.current = window.setTimeout(() => {
+      refreshTimerRef.current = null;
+      setRefreshing(false);
+    }, 300);
   }, [loadHealth, loadDashboard]);
 
   const ensureSidebarExpanded = useCallback(() => {
@@ -1194,7 +1212,7 @@ function StudioRoot() {
 
   if (bootError) {
     return (
-      <div className="flex h-screen w-screen flex-col items-center justify-center gap-3 overflow-hidden bg-[var(--bg-canvas)] px-4 text-center">
+      <div className="flex h-[100dvh] w-screen flex-col items-center justify-center gap-3 overflow-hidden bg-[var(--bg-canvas)] px-4 text-center">
         <div className="text-sm font-semibold text-[var(--text-primary)]">
           {t('无法连接后端控制平面', 'Cannot connect to backend control plane')}
         </div>

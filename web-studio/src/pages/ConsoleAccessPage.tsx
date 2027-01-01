@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { Badge, Button, CopyButton, useConfirm, useToast } from '../components/UiPrimitives';
 import { ApiError, apiFetch, beginAccessChange, getAuthToken, setAuthToken } from '../lib/api';
-import { accessLabel, confirmAccess, type AccessMode, type VerifiedAccess } from '../lib/consoleAccess';
+import { accessLabel, computeQuickCodeDeadline, confirmAccess, type AccessMode, type VerifiedAccess } from '../lib/consoleAccess';
 import { useI18n } from '../lib/i18n';
 import { buildQuickLoginUrl, normalizeQuickLoginCode, renderQrSvg } from '../lib/qrSvg';
 import type { AuthSessionDevice, QuickLoginCodeResponse } from '../types';
@@ -195,31 +195,53 @@ export function ConsoleAccessPage({
     };
   }, [protectedAccess, revision, loadSessions]);
 
-  // 1 秒倒计时：到期后自动停表并标记过期
+  // 1 秒倒计时：到期后自动停表并标记过期；切回前台/聚焦时立刻重算抵御休眠时钟停滞
   useEffect(() => {
     if (!quickTicket) {
       setRemainingSec(0);
       return;
     }
+    let timer: number | null = null;
+    const stopTimer = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
     const tick = () => {
       const left = Math.max(0, Math.ceil((quickTicket.deadlineMs - Date.now()) / 1000));
       setRemainingSec(left);
+      if (left <= 0) stopTimer();
       return left;
     };
+    const onWake = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      tick();
+    };
     const initialLeft = tick();
-    if (initialLeft <= 0) return;
-    const timer = window.setInterval(() => {
-      if (tick() <= 0) {
-        window.clearInterval(timer);
+    if (initialLeft > 0) {
+      timer = window.setInterval(() => {
+        tick();
+      }, 1000);
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onWake);
+    }
+    window.addEventListener('focus', onWake);
+    return () => {
+      stopTimer();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onWake);
       }
-    }, 1000);
-    return () => window.clearInterval(timer);
+      window.removeEventListener('focus', onWake);
+    };
   }, [quickTicket]);
 
   const generateQuickCode = async () => {
     if (!protectedAccess || quickGenerating) return;
     setQuickGenerating(true);
     setQuickError('');
+    const reqStartedAt = Date.now();
     try {
       const res = await apiFetch<QuickLoginCodeResponse>('/api/auth/quick-login-code', {
         method: 'POST',
@@ -227,13 +249,15 @@ export function ConsoleAccessPage({
       if (!res?.ok || !res?.code) {
         throw new Error(t('服务器未返回有效快捷登录码', 'Server did not return a valid quick-login code.'));
       }
+      const timing = computeQuickCodeDeadline(res, reqStartedAt, Date.now());
+      if (timing.kind === 'missing') {
+        throw new Error(
+          t('服务器未返回快捷登录码有效期，请重试', 'Server did not return quick-login code expiry. Please try again.')
+        );
+      }
       const formatted = normalizeQuickLoginCode(res.code) || res.code.trim().toUpperCase();
-      const deadlineMs =
-        Number.isFinite(res.expires_in) && res.expires_in > 0
-          ? Date.now() + Math.round(res.expires_in * 1000)
-          : toEpochMs(res.expires_at);
-      setQuickTicket({ code: formatted, deadlineMs });
-      setRemainingSec(Math.max(0, Math.ceil((deadlineMs - Date.now()) / 1000)));
+      setQuickTicket({ code: formatted, deadlineMs: timing.deadlineMs });
+      setRemainingSec(timing.remainingSec);
     } catch (err) {
       const msg =
         err instanceof Error
@@ -278,6 +302,7 @@ export function ConsoleAccessPage({
 
   const loopbackHint = isLoopbackOrigin(baseOrigin);
   const otherSessionCount = sessions.filter((s) => !s.is_current).length;
+  const revokeBusy = Boolean(revokingId) || revokingAll;
 
   const revokeSession = async (session: AuthSessionDevice) => {
     if (revokingId || revokingAll || session.is_current) return;
@@ -304,7 +329,7 @@ export function ConsoleAccessPage({
   };
 
   const revokeAllOtherSessions = async () => {
-    if (revokingAll || otherSessionCount === 0) return;
+    if (revokingId || revokingAll || otherSessionCount === 0) return;
     const ok = await confirm({
       title: t('踢出其他所有设备', 'Sign out all other devices'),
       description: t(
@@ -649,7 +674,7 @@ export function ConsoleAccessPage({
                   type="button"
                   size="sm"
                   variant="secondary"
-                  disabled={revokingAll || otherSessionCount === 0}
+                  disabled={revokeBusy || otherSessionCount === 0}
                   onClick={() => void revokeAllOtherSessions()}
                   className={otherSessionCount > 0 ? 'text-rose-600 hover:text-rose-700 dark:text-rose-400 dark:hover:text-rose-300' : ''}
                 >
@@ -728,7 +753,7 @@ export function ConsoleAccessPage({
                             type="button"
                             size="sm"
                             variant="ghost"
-                            disabled={isRevoking || revokingAll}
+                            disabled={revokeBusy}
                             onClick={() => void revokeSession(session)}
                             className="text-rose-600 hover:bg-rose-50 hover:text-rose-700 dark:text-rose-400 dark:hover:bg-rose-950/50 dark:hover:text-rose-300"
                           >

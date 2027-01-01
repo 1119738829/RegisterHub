@@ -77,6 +77,7 @@ export interface QuickLoginCodeResponse {
   code: string;
   expires_in: number;
   expires_at: number;
+  server_now?: number;
 }
 
 export interface ServiceItem {
@@ -983,6 +984,11 @@ export interface AgentSideQuestion {
   images?: AgentMessageImage[];
   files?: Array<string | { name?: string; subpath?: string; size_bytes?: number; truncated?: boolean }>;
   answer: string;
+  status?: 'done' | 'failed' | string;
+  failed?: boolean;
+  error?: string;
+  stop_code?: string;
+  stop_hint?: string;
   thinking?: string;
   tools?: AgentSideQuestionTool[];
   model?: string;

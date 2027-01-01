@@ -10,8 +10,8 @@
   <a href="DISCLAIMER.md"><img src="https://img.shields.io/badge/Disclaimer-Legal%20Terms-red.svg?style=flat-square" alt="Disclaimer"></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776ab.svg?style=flat-square&logo=python&logoColor=white" alt="Python Version"></a>
   <a href="https://playwright.dev/"><img src="https://img.shields.io/badge/Playwright-Engine-2EAD33.svg?style=flat-square&logo=playwright&logoColor=white" alt="Playwright"></a>
-  <a href="tests/"><img src="https://img.shields.io/badge/Tests-355%20Passing-brightgreen.svg?style=flat-square" alt="Tests"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v1.9.1-0969da.svg?style=flat-square" alt="Release"></a>
+  <a href="tests/"><img src="https://img.shields.io/badge/Tests-358%20Passing-brightgreen.svg?style=flat-square" alt="Tests"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v1.9.2-0969da.svg?style=flat-square" alt="Release"></a>
   <a href="https://waw666waw666.github.io/registerhub-demo/"><img src="https://img.shields.io/badge/Live%20Demo-Interactive%20Workbench-10b981.svg?style=flat-square" alt="Live Demo"></a>
   <a href="#community--support"><img src="https://img.shields.io/badge/QQ%20Group-1130324020-12B7F5.svg?style=flat-square&logo=tencentqq&logoColor=white" alt="QQ Group"></a>
   <a href="https://discord.gg/6PrcSSQBUr"><img src="https://img.shields.io/badge/Discord-Join%20Community-5865F2.svg?style=flat-square&logo=discord&logoColor=white" alt="Discord"></a>
@@ -260,9 +260,9 @@ RegisterHub/
 
 The open-source Community Edition includes the full zero-dependency Studio UI, autonomous streaming AI Agent, and encrypted built-in Mail & Proxy pools—**100% free for personal research and single-thread workflows**. For high-throughput multi-concurrency, unattended scheduling, and team operations, check **AutoRegister Pro**:
 
-| Capability | RegisterHub Community v1.9.1 (Apache 2.0 Free) | AutoRegister Pro v3.12.1 Edition |
+| Capability | RegisterHub Community v1.9.2 (Apache 2.0 Free) | AutoRegister Pro v3.12.1 Edition |
 | :--- | :--- | :--- |
-| **Studio Workbench, Remote Access & AI Agent** | ✅ Included: 31 tools (`search_github_repos` public repo research + `permission_mode` & AST delete guard + overview SSE + `/btw` queue/files + `--host 0.0.0.0` multi-device auth & 2-min QR quick login + mobile PWA + `/usage` dashboard + DAG concurrency + HAR 1.2 + ResourceVault + 6 skills + primary-site auto-naming & handoff) | ✅ Included + **35 AI tools** + **full route selection & evidence gates** + 3-library `pre_research` + `reuse_hints` + CDP anti-close hardening + multi-site orchestration & failover LLM pool |
+| **Studio Workbench, Remote Access & AI Agent** | ✅ Included: 31 tools (`search_github_repos` public repo research + `permission_mode` & AST delete guard + overview SSE + `/btw` queue/files + `--host 0.0.0.0` multi-device auth & 2-min QR quick login + mobile PWA + `/usage` dashboard + DAG concurrency + HAR 1.2 + ResourceVault + 6 skills + primary-site auto-naming & handoff) | ✅ Included + **36 AI tools** + **full route selection & evidence gates** + 3-library `pre_research` + `reuse_hints` + CDP anti-close hardening + multi-site orchestration & failover LLM pool |
 | **Built-in Mail & Proxy Pools (Zero Docker)** | ✅ Included (Outlook / iCloud / IMAP + Static / **ELEproxy & zhizhuip** residential presets / API + CDP anti-close hardening) | ✅ Included + **Cloudflare Wildcard Catch-all** + **Managed Subscription Kernel** |
 | **Multi-Worker Concurrency (`-c 2 / 4 / 8`)** | ❌ Deterministic single-thread execution only | ✅ **Multi-worker concurrent pool + shared queue** |
 | **Unattended Scheduling & Watermark Refill** | ❌ Manual trigger only | ✅ **Background cron & Key-watermark auto-replenishment scheduler** |

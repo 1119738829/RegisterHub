@@ -451,7 +451,7 @@ test('LoginScreen.tsx 为三端正式版（正式版全系，排除 Demo）开�
     'LoginScreen must gate remember_days payload to managedEdition'
   );
   assert.ok(loginSrc.includes("'/api/auth/exchange-quick-code'"), 'LoginScreen must support manual quick-login code exchange');
-  assert.ok(loginSrc.includes('confirmAccess(res, previous)'), 'LoginScreen must reuse confirmAccess flow');
+  assert.ok(loginSrc.includes('confirmAccess(res, previous'), 'LoginScreen must reuse confirmAccess flow');
   assert.ok(loginSrc.includes('min-h-[100dvh]'), 'LoginScreen must use min-h-[100dvh] for mobile viewports');
   assert.ok(!/\bh-screen\b/.test(loginSrc), 'LoginScreen should not use rigid h-screen');
 });
@@ -484,4 +484,370 @@ test('types.ts 声明 must_change_password、AuthSessionDevice 与 QuickLoginCod
   assert.ok(typesSrc.includes('must_change_password?: boolean'));
   assert.ok(typesSrc.includes('export interface AuthSessionDevice'));
   assert.ok(typesSrc.includes('export interface QuickLoginCodeResponse'));
+  assert.ok(typesSrc.includes('server_now?: number'));
+});
+
+/* ---------- 4. Phase-3 Audit Behavioral Regressions (#10, #15, #16) ---------- */
+
+test('#10 手输快捷码确认中断恢复：瞬时失败内存暂存并重检确认不重放；拒绝/校验失败/改输入/卸载清理；迟到旧确认不覆盖新登录', async () => {
+  // 加载真实 consoleAccess.ts + api.ts 校验 confirmAccess 与 shouldCommit 守卫
+  const storage = new Map();
+  const prevLS = globalThis.localStorage;
+  const prevFetch = globalThis.fetch;
+  globalThis.localStorage = {
+    getItem: (k) => storage.get(k) ?? null,
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: (k) => storage.delete(k),
+  };
+
+  const loadModule = (rel, mocks = {}) => {
+    const { outputText } = ts.transpileModule(readFileSync(new URL(rel, import.meta.url), 'utf8'), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+    });
+    const mod = { exports: {} };
+    new Function('exports', 'module', 'require', outputText)(mod.exports, mod, (spec) => {
+      if (Object.prototype.hasOwnProperty.call(mocks, spec)) return mocks[spec];
+      throw new Error(`Unexpected import: ${spec}`);
+    });
+    return mod.exports;
+  };
+
+  try {
+    const apiMod = loadModule('../src/lib/api.ts', {
+      './i18n': { getCurrentLang: () => 'zh' },
+    });
+    const accessMod = loadModule('../src/lib/consoleAccess.ts', {
+      './api': apiMod,
+    });
+
+    // 1) 提取 LoginScreen 实际 finishAuthResponse / handleRecheckClick / handleSubmit / clearPendingReceipt
+    const loginUrl = new URL('../src/components/LoginScreen.tsx', import.meta.url);
+    const loginSrc = readFileSync(loginUrl, 'utf8');
+    const loginTree = ts.createSourceFile(loginUrl.pathname, loginSrc, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const wanted = ['clearPendingReceipt', 'finishAuthResponse', 'handleRecheckClick', 'handleSubmit'];
+    const decls = new Map();
+    const walk = (n) => {
+      if (ts.isVariableDeclaration(n)) {
+        const nm = n.name.getText(loginTree);
+        if (wanted.includes(nm)) decls.set(nm, n.getText(loginTree));
+      }
+      ts.forEachChild(n, walk);
+    };
+    walk(loginTree);
+    for (const nm of wanted) assert.ok(decls.has(nm), `Missing LoginScreen decl ${nm}`);
+
+    let exchangeCalls = 0;
+    let confirmMode = 'transient_503';
+    let slowGate = null;
+    const okJson = (obj) => new Response(JSON.stringify(obj), { status: 200, headers: { 'content-type': 'application/json' } });
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === '/api/auth/exchange-quick-code') {
+        exchangeCalls += 1;
+        return okJson({ ok: true, token: `tok_quick_${exchangeCalls}` });
+      }
+      if (path === '/api/auth/login') {
+        return okJson({ ok: true, token: 'tok_password_newer' });
+      }
+      if (confirmMode === 'transient_503' && path === '/api/auth/me') {
+        return new Response(JSON.stringify({ detail: 'upstream unavailable' }), {
+          status: 503,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (confirmMode === 'reject_401' && path === '/api/auth/me') {
+        return new Response(JSON.stringify({ detail: 'expired' }), {
+          status: 401,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (confirmMode === 'slow_then_ok' && path === '/api/auth/me' && slowGate) {
+        await slowGate.promise;
+      }
+      if (path === '/api/auth/status') {
+        return okJson({ auth_required: true, initialized: true, env_managed: false });
+      }
+      if (path === '/api/auth/me') {
+        const auth = String(new Headers(init?.headers || {}).get('authorization') || '');
+        return okJson({ authenticated: auth.startsWith('Bearer tok_') });
+      }
+      if (path === '/api/console/meta') {
+        return okJson({ edition: 'mother', features: { demo_mode: false, password_change: true } });
+      }
+      throw new Error(`Unexpected fetch: ${path}`);
+    };
+
+    const makeHarness = () => {
+      const successes = [];
+      let parentRechecks = 0;
+      const st = {
+        managedEdition: true,
+        unavailable: false,
+        isSetup: false,
+        allowQuickCode: true,
+        loginMethod: 'quick',
+        quickCode: 'ABCD-1234-EFGH-5678',
+        password: '',
+        confirmPw: '',
+        rememberDevice: true,
+        loading: false,
+        error: '',
+        pendingReceiptRef: { current: null },
+        authAttemptSeqRef: { current: 0 },
+        mountedRef: { current: true },
+        useCallback: (fn) => fn,
+        t: (zh) => zh,
+        localizeText: (s) => s,
+        resolveManualQuickCode: (s) => qrApi.normalizeQuickLoginCode(s),
+        apiFetch: apiMod.apiFetch,
+        getAuthToken: apiMod.getAuthToken,
+        setAuthToken: apiMod.setAuthToken,
+        confirmAccess: accessMod.confirmAccess,
+        isTransientAccessConfirmError: accessMod.isTransientAccessConfirmError,
+        setLoading: (v) => { st.loading = v; },
+        setError: (v) => { st.error = v; },
+        onSuccess: (v) => { successes.push(v); },
+        onRecheck: () => { parentRechecks += 1; },
+      };
+      const compiled = ts.transpileModule(
+        `${wanted.map((n) => 'const ' + decls.get(n) + ';').join('\n')}\nreturn { ${wanted.join(',')} };`,
+        { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }
+      ).outputText;
+      const fns = new Function('st', `with (st) {\n${compiled}\n}`)(st);
+      return { st, fns, successes, getParentRechecks: () => parentRechecks };
+    };
+
+    // 场景 A：瞬时 503 中断 -> 不持久化、不进入控制台；点「重新检查」只重试确认（不重放码），成功后持久化进入
+    const h1 = makeHarness();
+    await h1.fns.handleSubmit({ preventDefault() {} });
+    assert.equal(exchangeCalls, 1);
+    assert.equal(apiMod.getAuthToken(), '');
+    assert.equal(h1.successes.length, 0);
+    assert.ok(h1.st.pendingReceiptRef.current, 'transient confirm failure must keep receipt in memory');
+
+    confirmMode = 'ok';
+    await h1.fns.handleRecheckClick();
+    assert.equal(exchangeCalls, 1, 'recheck must NOT re-exchange spent quick code');
+    assert.equal(apiMod.getAuthToken(), 'tok_quick_1');
+    assert.equal(h1.successes.length, 1);
+    assert.equal(h1.st.pendingReceiptRef.current, null);
+    assert.equal(h1.getParentRechecks(), 0);
+
+    // 场景 A2：瞬时 503 中断后，原输入不变直接按 Enter / 点主提交按钮 -> 也只重新确认，不重复兑换一次性码
+    apiMod.setAuthToken('');
+    confirmMode = 'transient_503';
+    const h1b = makeHarness();
+    await h1b.fns.handleSubmit({ preventDefault() {} });
+    const exchangeBeforeEnter = exchangeCalls;
+    assert.equal(apiMod.getAuthToken(), '');
+    assert.ok(h1b.st.pendingReceiptRef.current);
+    confirmMode = 'ok';
+    await h1b.fns.handleSubmit({ preventDefault() {} });
+    assert.equal(exchangeCalls, exchangeBeforeEnter, 'Enter / primary submit must NOT re-exchange spent quick code');
+    assert.equal(apiMod.getAuthToken(), `tok_quick_${exchangeBeforeEnter}`);
+    assert.equal(h1b.successes.length, 1);
+    assert.equal(h1b.st.pendingReceiptRef.current, null);
+
+    // 场景 A3：源码守卫确保重复点击已选页签不会清掉待确认回执
+    assert.match(loginSrc, /if\s*\(loginMethod\s*===\s*'quick'\)\s*return;/);
+    assert.match(loginSrc, /if\s*\(loginMethod\s*===\s*'password'\)\s*return;/);
+
+    // 场景 B：401 拒绝 -> 清理待确认回执，不持久化，提示重新获取
+    apiMod.setAuthToken('');
+    confirmMode = 'reject_401';
+    const h2 = makeHarness();
+    await h2.fns.handleSubmit({ preventDefault() {} });
+    assert.equal(apiMod.getAuthToken(), '');
+    assert.equal(h2.st.pendingReceiptRef.current, null);
+    assert.match(h2.st.error, /重新获取/);
+
+    // 场景 C：输入/方式变更与组件卸载清理回执，且迟到的旧确认绝不覆盖新登录
+    apiMod.setAuthToken('');
+    confirmMode = 'slow_then_ok';
+    slowGate = Promise.withResolvers();
+    const h3 = makeHarness();
+    const staleSubmit = h3.fns.handleSubmit({ preventDefault() {} });
+    await Promise.resolve();
+    await Promise.resolve();
+    // 模拟用户在旧确认返回前切换到密码登录并完成新登录
+    h3.fns.clearPendingReceipt();
+    assert.equal(h3.st.pendingReceiptRef.current, null);
+    confirmMode = 'ok';
+    h3.st.loginMethod = 'password';
+    h3.st.password = 'new-valid-pass';
+    await h3.fns.handleSubmit({ preventDefault() {} });
+    assert.equal(apiMod.getAuthToken(), 'tok_password_newer');
+    assert.equal(h3.successes.length, 1);
+
+    // 放行旧的快捷码确认响应 -> 必须被 shouldCommit 拦截，不能覆盖 tok_password_newer，也不能二次 onSuccess
+    slowGate.resolve();
+    await staleSubmit;
+    assert.equal(apiMod.getAuthToken(), 'tok_password_newer');
+    assert.equal(h3.successes.length, 1);
+  } finally {
+    globalThis.localStorage = prevLS;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('#15 computeQuickCodeDeadline 与倒计时：10s 延迟、+-30s 时钟偏移、过期响应、字段缺失、旧响应与休眠恢复', () => {
+  const { outputText } = ts.transpileModule(
+    readFileSync(new URL('../src/lib/consoleAccess.ts', import.meta.url), 'utf8'),
+    { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }
+  );
+  const accessMod = { exports: {} };
+  new Function('exports', 'module', 'require', outputText)(accessMod.exports, accessMod, () => ({
+    ApiError: class extends Error {},
+    apiFetch: async () => ({}),
+    getAuthToken: () => '',
+    setAuthToken: () => {},
+  }));
+  const { computeQuickCodeDeadline } = accessMod.exports;
+
+  // 1) 响应延迟 10 秒：以请求开始时刻起算，120s 码只剩 110s
+  const delayed = computeQuickCodeDeadline(
+    { expires_in: 120, expires_at: 1_700_000_120, server_now: 1_700_000_000 },
+    1_700_000_000_000,
+    1_700_000_010_000
+  );
+  assert.equal(delayed.kind, 'active');
+  assert.equal(delayed.remainingSec, 110);
+
+  // 2) 设备时钟快 30 秒：有 server_now 时不受客户端偏移影响，仍约 120s
+  const ahead30 = computeQuickCodeDeadline(
+    { expires_in: 120, expires_at: 1_700_000_120, server_now: 1_700_000_000 },
+    1_700_000_030_000,
+    1_700_000_030_000
+  );
+  assert.equal(ahead30.kind, 'active');
+  assert.equal(ahead30.remainingSec, 120);
+
+  // 3) 设备时钟慢 30 秒：有 server_now 时仍为 120s
+  const behind30 = computeQuickCodeDeadline(
+    { expires_in: 120, expires_at: 1_700_000_120, server_now: 1_700_000_000 },
+    1_699_999_970_000,
+    1_699_999_970_000
+  );
+  assert.equal(behind30.kind, 'active');
+  assert.equal(behind30.remainingSec, 120);
+
+  // 4) 服务端剩余时长超过 expires_in 上限时，最多计到原有效期 expires_in
+  const capped = computeQuickCodeDeadline(
+    { expires_in: 120, expires_at: 1_700_000_300, server_now: 1_700_000_000 },
+    1_700_000_000_000,
+    1_700_000_000_000
+  );
+  assert.equal(capped.kind, 'active');
+  assert.equal(capped.remainingSec, 120);
+
+  // 5) 已过期响应：下限为 0，明确归类 expired
+  const expiredByServer = computeQuickCodeDeadline(
+    { expires_in: 120, expires_at: 1_700_000_000, server_now: 1_700_000_005 },
+    1_700_000_000_000,
+    1_700_000_000_000
+  );
+  assert.equal(expiredByServer.kind, 'expired');
+  assert.equal(expiredByServer.remainingSec, 0);
+
+  const expiredZeroIn = computeQuickCodeDeadline(
+    { expires_in: 0 },
+    1_700_000_000_000,
+    1_700_000_000_000
+  );
+  assert.equal(expiredZeroIn.kind, 'expired');
+  assert.equal(expiredZeroIn.remainingSec, 0);
+
+  // 6) 字段缺失：与已过期明确区分，返回 missing
+  const missing = computeQuickCodeDeadline({ ok: true, code: 'ABCD-1234-EFGH-5678' }, 1_700_000_000_000, 1_700_000_000_000);
+  assert.equal(missing.kind, 'missing');
+
+  // 7) 兼容旧后端（无 server_now）：10s 延迟同样保守为 110s，且不高于 expires_at
+  const legacyDelayed = computeQuickCodeDeadline(
+    { expires_in: 120, expires_at: 1_700_000_120 },
+    1_700_000_000_000,
+    1_700_000_010_000
+  );
+  assert.equal(legacyDelayed.kind, 'active');
+  assert.equal(legacyDelayed.remainingSec, 110);
+
+  // 8) 休眠 95s 后切回前台重算：剩余立即从 120s 降至 25s；休眠 130s 降至 0s
+  const pageSrc = readFileSync(new URL('../src/pages/ConsoleAccessPage.tsx', import.meta.url), 'utf8');
+  assert.ok(pageSrc.includes('computeQuickCodeDeadline(res, reqStartedAt'), 'ConsoleAccessPage must compute deadline from reqStartedAt');
+  assert.ok(pageSrc.includes("document.addEventListener('visibilitychange', onWake)"), 'Countdown must recalculate on visibilitychange');
+  assert.ok(pageSrc.includes("window.addEventListener('focus', onWake)"), 'Countdown must recalculate on focus');
+  const afterSleep95 = Math.max(0, Math.ceil((ahead30.deadlineMs - (1_700_000_030_000 + 95_000)) / 1000));
+  const afterSleep130 = Math.max(0, Math.ceil((ahead30.deadlineMs - (1_700_000_030_000 + 130_000)) / 1000));
+  assert.equal(afterSleep95, 25);
+  assert.equal(afterSleep130, 0);
+});
+
+test('#16 ConsoleAccessPage 踢出设备 A 进行中时，设备 B 与批量踢出按钮均禁用且结束后恢复', async () => {
+  const pageUrl = new URL('../src/pages/ConsoleAccessPage.tsx', import.meta.url);
+  const pageSrc = readFileSync(pageUrl, 'utf8');
+  assert.ok(pageSrc.includes('const revokeBusy = Boolean(revokingId) || revokingAll;'));
+  assert.ok(pageSrc.includes('disabled={revokeBusy}'), 'All device revoke buttons must disable while revokingId or revokingAll');
+  assert.ok(pageSrc.includes('disabled={revokeBusy || otherSessionCount === 0}'), 'Batch revoke button must also disable during single revoke');
+
+  const tree = ts.createSourceFile(pageUrl.pathname, pageSrc, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const wanted = ['revokeSession', 'revokeAllOtherSessions'];
+  const decls = new Map();
+  const walk = (n) => {
+    if (ts.isVariableDeclaration(n)) {
+      const nm = n.name.getText(tree);
+      if (wanted.includes(nm)) decls.set(nm, n.getText(tree));
+    }
+    ts.forEachChild(n, walk);
+  };
+  walk(tree);
+
+  const reqA = Promise.withResolvers();
+  const reqB = Promise.withResolvers();
+  const deleteCalls = [];
+  const state = {
+    revokingId: null,
+    revokingAll: false,
+    otherSessionCount: 2,
+    ApiError: class extends Error {},
+    t: (zh) => zh,
+    localizeText: (s) => s,
+    push() {},
+    confirm: async () => true,
+    loadSessions: async () => {},
+    setQuickTicket() {},
+    setQuickError() {},
+    setRevokingId(v) { state.revokingId = v; },
+    setRevokingAll(v) { state.revokingAll = v; },
+    apiFetch(url) {
+      deleteCalls.push(url);
+      if (url.includes('dev_a')) return reqA.promise;
+      return reqB.promise;
+    },
+  };
+  const compiledRevoke = ts.transpileModule(
+    `const revokeBusy = Boolean(revokingId) || revokingAll;\n${wanted.map((n) => 'const ' + decls.get(n) + ';').join('\n')}\nreturn { revokeSession, revokeAllOtherSessions, revokeBusy };`,
+    { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }
+  ).outputText;
+  const renderHandlers = () => new Function('state', `with (state) {\n${compiledRevoke}\n}`)(state);
+
+  const h0 = renderHandlers();
+  assert.equal(h0.revokeBusy, false);
+  const pA = h0.revokeSession({ id: 'dev_a', is_current: false });
+  assert.equal(state.revokingId, 'dev_a');
+
+  // A 请求进行中：设备 B 按钮和批量踢出按钮均处于 disabled (revokeBusy=true)，强行调用也不会发第二个请求
+  const hBusy = renderHandlers();
+  assert.equal(hBusy.revokeBusy, true);
+  await hBusy.revokeSession({ id: 'dev_b', is_current: false });
+  await hBusy.revokeAllOtherSessions();
+  assert.deepEqual(deleteCalls, ['/api/auth/sessions/dev_a']);
+
+  // A 完成后恢复可用，再点设备 B 正常发起请求
+  reqA.resolve({ ok: true });
+  await pA;
+  const hAfter = renderHandlers();
+  assert.equal(hAfter.revokeBusy, false);
+  const pB = hAfter.revokeSession({ id: 'dev_b', is_current: false });
+  reqB.resolve({ ok: true });
+  await pB;
+  assert.deepEqual(deleteCalls, ['/api/auth/sessions/dev_a', '/api/auth/sessions/dev_b']);
 });

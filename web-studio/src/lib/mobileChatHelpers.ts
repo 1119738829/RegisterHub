@@ -333,3 +333,301 @@ export function detectInterruptedResumeBanner(
 
   return null;
 }
+
+const PATH_BOUNDARY_BEFORE_RE = /[\s(\[{,;：:「『【"'`]/;
+const PATH_BOUNDARY_AFTER_RE = /[\s)\]},;，。、」』】!?！？"'`]/;
+
+function isStandalonePathOccurrence(text: string, idx: number, len: number, quoted: boolean): boolean {
+  const before = idx > 0 ? text[idx - 1] : '';
+  const after = idx + len < text.length ? text[idx + len] : '';
+  if (quoted) {
+    const okBefore = !before || PATH_BOUNDARY_BEFORE_RE.test(before);
+    const okAfter = !after || PATH_BOUNDARY_AFTER_RE.test(after);
+    return okBefore && okAfter;
+  }
+  const okBefore = !before || PATH_BOUNDARY_BEFORE_RE.test(before);
+  const okAfter = !after || PATH_BOUNDARY_AFTER_RE.test(after);
+  return okBefore && okAfter;
+}
+
+export function stripLocalPathFromText(text: string, path: string): string {
+  const trimmed = text.trim();
+  const unquoted =
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+      ? trimmed.slice(1, -1).trim()
+      : trimmed;
+  if (unquoted === path) return '';
+  const variants: Array<{ token: string; quoted: boolean }> = [
+    { token: `"${path}"`, quoted: true },
+    { token: `'${path}'`, quoted: true },
+    { token: path, quoted: false },
+  ];
+  for (const { token, quoted } of variants) {
+    let searchFrom = 0;
+    while (searchFrom <= text.length - token.length) {
+      const idx = text.indexOf(token, searchFrom);
+      if (idx < 0) break;
+      if (isStandalonePathOccurrence(text, idx, token.length, quoted)) {
+        const before = text.slice(0, idx);
+        const after = text.slice(idx + token.length);
+        const joined =
+          before.endsWith(' ') && after.startsWith(' ') ? `${before}${after.slice(1)}` : `${before}${after}`;
+        return joined.trim();
+      }
+      searchFrom = idx + 1;
+    }
+  }
+  return text;
+}
+
+export function matchesConvertedLocalFile(
+  uploadedFileNames: readonly string[],
+  expectedBasename: string
+): boolean {
+  const target = expectedBasename.trim().toLowerCase();
+  if (!target) return false;
+  return uploadedFileNames.some((nm) => String(nm || '').trim().toLowerCase() === target);
+}
+
+/**
+ * 判断详情刷新后是否需要重置正在展示的流式气泡：
+ * - 跨会话或非 running 态立即重置；
+ * - 同会话 running 态（无论手动刷新还是静默刷新），仅当最新详情已提交本轮新消息时重置；
+ * - 严格限定在最后一个 user/tool 之后的全新 assistant 气泡内匹配，不把旧轮次同前缀误判为本轮已落盘。
+ */
+export function shouldResetLiveStreamOnDetailRefresh(opts: {
+  sameSession: boolean;
+  status?: string;
+  prevMessages?: AgentMessage[];
+  detailMessages?: AgentMessage[];
+  liveText?: string;
+}): boolean {
+  if (!opts.sameSession || opts.status !== 'running') return true;
+  const prevMsgs = opts.prevMessages || [];
+  const detailMsgs = opts.detailMessages || [];
+  const tailIdOf = (m?: AgentMessage | null) =>
+    m ? `${m.role}:${m.call_id || m.tool_call_id || m.id || ''}` : '';
+  const prevTailId = tailIdOf(prevMsgs[prevMsgs.length - 1]);
+  const detailTailMsg = detailMsgs[detailMsgs.length - 1];
+  const detailTailCommittedTurn =
+    Boolean(detailTailMsg) &&
+    (detailMsgs.length > prevMsgs.length || tailIdOf(detailTailMsg) !== prevTailId) &&
+    (detailTailMsg.role === 'assistant' || detailTailMsg.role === 'tool');
+  if (detailTailCommittedTurn) return true;
+
+  const liveTextTrim = (opts.liveText || '').trim();
+  if (!liveTextTrim) return false;
+  let turnBoundaryIdx = -1;
+  for (let i = detailMsgs.length - 1; i >= 0; i -= 1) {
+    const role = detailMsgs[i]?.role;
+    if (role === 'user' || role === 'tool') {
+      turnBoundaryIdx = i;
+      break;
+    }
+  }
+  const prevUnchanged = new Set<string>();
+  for (let i = 0; i < prevMsgs.length; i += 1) {
+    const pm = prevMsgs[i];
+    if (pm?.role !== 'assistant' || !pm.content) continue;
+    prevUnchanged.add(`${pm.id || i}::${pm.content.trim()}`);
+  }
+  const trailingMsgs = detailMsgs.slice(turnBoundaryIdx + 1);
+  return trailingMsgs.some((m, offset) => {
+    if (m.role !== 'assistant' || !m.content) return false;
+    const mc = m.content.trim();
+    const absIdx = turnBoundaryIdx + 1 + offset;
+    if (prevUnchanged.has(`${m.id || absIdx}::${mc}`)) return false;
+    return mc === liveTextTrim || (liveTextTrim.length >= 24 && mc.startsWith(liveTextTrim.slice(0, 80)));
+  });
+}
+
+export function resolveEffectiveModelPrefix(
+  prefix: string,
+  prefixGroups: ReadonlyArray<readonly [string, number]>,
+  pinnedCount: number,
+  totalModels: number
+): string {
+  if (prefix === 'all') return 'all';
+  // 分组栏仅在 prefixGroups.length >= 2 时展示；隐藏分组栏时置顶与具名分组一并回落 all，避免失去退出入口
+  if (prefixGroups.length < 2) return 'all';
+  if (prefix === '__pinned__') {
+    return pinnedCount > 0 && pinnedCount < totalModels ? '__pinned__' : 'all';
+  }
+  if (prefixGroups.some(([p]) => p === prefix)) {
+    return prefix;
+  }
+  return 'all';
+}
+
+export type SessionLlmPatchOutcome = 'applied' | 'rolled_back' | 'superseded' | 'cleared';
+
+export interface SessionLlmPatchJob<TState, TPayload> {
+  nextState: TState;
+  baselineState: TState;
+  payload: TPayload;
+  onApplied?: (confirmed: TState) => void;
+  onRollback?: (confirmed: TState, err: unknown) => void;
+  onSettled?: (outcome: SessionLlmPatchOutcome) => void;
+}
+
+/**
+ * 按会话串行合并 PATCH 队列：
+ * - 同一会话同时最多 1 个在途 PATCH，后续快速/混合切换浅合并 payload 到 pending，保证保留最后完整意图与服务端写入顺序；
+ * - 旧请求失败时若已有更新请求排队，绝不回滚 UI；最新请求失败时回滚至最近一次服务端已确认状态；
+ * - 无论成功、回滚、被取代还是会话清理，每个入队任务的 onSettled 都恰好触发一次，避免忙状态常驻或提前解除。
+ */
+export function createSessionLlmPatchQueue<TState, TPayload extends Record<string, unknown>>(
+  sendPatch: (sid: string, payload: TPayload) => Promise<unknown>
+) {
+  type QueuedJob = {
+    seq: number;
+    nextState: TState;
+    payload: TPayload;
+    onApplied?: (confirmed: TState) => void;
+    onRollback?: (confirmed: TState, err: unknown) => void;
+    onSettled?: (outcome: SessionLlmPatchOutcome) => void;
+    settled: boolean;
+  };
+  type Entry = {
+    seq: number;
+    epoch: number;
+    inFlight: boolean;
+    activeJob: QueuedJob | null;
+    confirmedState: TState;
+    latestState: TState;
+    pending: QueuedJob | null;
+    closed: boolean;
+  };
+  const entries = new Map<string, Entry>();
+
+  const settleOnce = (job: QueuedJob | null | undefined, outcome: SessionLlmPatchOutcome) => {
+    if (!job || job.settled) return;
+    job.settled = true;
+    job.onSettled?.(outcome);
+  };
+
+  const drain = async (sid: string, entry: Entry) => {
+    if (entry.inFlight) return;
+    entry.inFlight = true;
+    try {
+      while (!entry.closed && entry.pending) {
+        const job = entry.pending;
+        entry.pending = null;
+        entry.activeJob = job;
+        try {
+          await sendPatch(sid, job.payload);
+          if (entry.closed) {
+            settleOnce(job, 'cleared');
+            return;
+          }
+          entry.confirmedState = job.nextState;
+          entry.epoch += 1;
+          if (entry.seq === job.seq && !entry.pending) {
+            entry.latestState = job.nextState;
+            job.onApplied?.(job.nextState);
+            settleOnce(job, 'applied');
+          } else {
+            settleOnce(job, 'superseded');
+          }
+        } catch (err) {
+          if (entry.closed) {
+            settleOnce(job, 'cleared');
+            return;
+          }
+          if (entry.seq === job.seq && !entry.pending) {
+            entry.epoch += 1;
+            entry.latestState = entry.confirmedState;
+            job.onRollback?.(entry.confirmedState, err);
+            settleOnce(job, 'rolled_back');
+          } else {
+            settleOnce(job, 'superseded');
+          }
+        } finally {
+          if (entry.activeJob === job) {
+            entry.activeJob = null;
+          }
+        }
+      }
+    } finally {
+      entry.inFlight = false;
+      if (!entry.closed && entry.pending) {
+        void drain(sid, entry);
+      }
+    }
+  };
+
+  return {
+    enqueue(sid: string, job: SessionLlmPatchJob<TState, TPayload>): number {
+      let entry = entries.get(sid);
+      if (!entry || entry.closed) {
+        entry = {
+          seq: 0,
+          epoch: 0,
+          inFlight: false,
+          activeJob: null,
+          confirmedState: job.baselineState,
+          latestState: job.nextState,
+          pending: null,
+          closed: false,
+        };
+        entries.set(sid, entry);
+      } else if (!entry.inFlight && !entry.pending) {
+        entry.confirmedState = job.baselineState;
+      }
+      const prevPending = entry.pending;
+      const mergedPayload = prevPending
+        ? ({ ...prevPending.payload, ...job.payload } as TPayload)
+        : job.payload;
+      if (prevPending) {
+        settleOnce(prevPending, 'superseded');
+      }
+      const mySeq = ++entry.seq;
+      entry.epoch += 1;
+      entry.latestState = job.nextState;
+      entry.pending = {
+        seq: mySeq,
+        nextState: job.nextState,
+        payload: mergedPayload,
+        onApplied: job.onApplied,
+        onRollback: job.onRollback,
+        onSettled: job.onSettled,
+        settled: false,
+      };
+      void drain(sid, entry);
+      return mySeq;
+    },
+    currentEpoch(sid: string): number {
+      const entry = entries.get(sid);
+      return entry && !entry.closed ? entry.epoch : 0;
+    },
+    getStaleDetailOverride(sid: string, epochAtRequestStart: number): TState | null {
+      const entry = entries.get(sid);
+      if (!entry || entry.closed) return null;
+      if (entry.inFlight || entry.pending !== null || entry.epoch > epochAtRequestStart) {
+        return entry.latestState;
+      }
+      return null;
+    },
+    syncConfirmed(sid: string, confirmedState: TState): void {
+      const entry = entries.get(sid);
+      if (entry && !entry.inFlight && !entry.pending) {
+        entry.confirmedState = confirmedState;
+        entry.latestState = confirmedState;
+      }
+    },
+    clear(sid: string): void {
+      const entry = entries.get(sid);
+      if (entry) {
+        entry.closed = true;
+        const pendingJob = entry.pending;
+        const activeJob = entry.activeJob;
+        entry.pending = null;
+        entry.activeJob = null;
+        entries.delete(sid);
+        settleOnce(pendingJob, 'cleared');
+        settleOnce(activeJob, 'cleared');
+      }
+    },
+  };
+}

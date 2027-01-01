@@ -844,7 +844,7 @@ def test_v19_remote_auth_multidevice_qr_and_host_cors_guard(tmp_path: Path, monk
 
         st, _, meta = _http_json("127.0.0.1", port, "GET", "/api/console/meta", headers={"Host": remote_host_hdr})
         assert st == 200
-        assert meta["version"] == core.__version__ == "1.9.1"
+        assert meta["version"] == core.__version__ == "1.9.2"
         assert meta["edition"] == "community"
         assert meta["features"]["password_change"] is True
 

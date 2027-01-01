@@ -10,8 +10,8 @@
   <a href="DISCLAIMER.zh.md"><img src="https://img.shields.io/badge/Disclaimer-Legal%20Terms-red.svg?style=flat-square" alt="Disclaimer"></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776ab.svg?style=flat-square&logo=python&logoColor=white" alt="Python Version"></a>
   <a href="https://playwright.dev/"><img src="https://img.shields.io/badge/Playwright-Engine-2EAD33.svg?style=flat-square&logo=playwright&logoColor=white" alt="Playwright"></a>
-  <a href="tests/"><img src="https://img.shields.io/badge/Tests-355%20Passing-brightgreen.svg?style=flat-square" alt="Tests"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v1.9.1-0969da.svg?style=flat-square" alt="Release"></a>
+  <a href="tests/"><img src="https://img.shields.io/badge/Tests-358%20Passing-brightgreen.svg?style=flat-square" alt="Tests"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v1.9.2-0969da.svg?style=flat-square" alt="Release"></a>
   <a href="https://waw666waw666.github.io/registerhub-demo/"><img src="https://img.shields.io/badge/Live%20Demo-在线交互演示-10b981.svg?style=flat-square" alt="Live Demo"></a>
   <a href="#开发者社区与交流"><img src="https://img.shields.io/badge/QQ%20交流群-1130324020-12B7F5.svg?style=flat-square&logo=tencentqq&logoColor=white" alt="QQ Group"></a>
   <a href="https://discord.gg/6PrcSSQBUr"><img src="https://img.shields.io/badge/Discord-加入社区-5865F2.svg?style=flat-square&logo=discord&logoColor=white" alt="Discord"></a>
@@ -280,9 +280,9 @@ RegisterHub/
 
 开源社区版已完整开放零依赖 Web 工作台、全自主流式 AI Agent、内置加密双池与全部核心引擎，**个人学习研究与单路开发 100% 免费够用**。若你需要多并发批跑、无人值守补货与团队级网关纳管，可选择 **AutoRegister Pro**：
 
-| 能力维度 | RegisterHub 开源社区版 v1.9.1（永久免费） | AutoRegister Pro v3.12.1 商业旗舰版 |
+| 能力维度 | RegisterHub 开源社区版 v1.9.2（永久免费） | AutoRegister Pro v3.12.1 商业旗舰版 |
 | :--- | :--- | :--- |
-| **Web 工作台、远程访问与 AI Agent** | ✅ 完整开放（31 工具 / `search_github_repos` 公开仓库预研 / 权限分级 `standard`\|`full_access` + AST 删除护栏 / 全局总览 SSE / `/btw` 队列与附件 / `--host 0.0.0.0` 多设备鉴权与 2 分钟扫码快登 / 移动端 PWA / `/usage` 看板 / DAG 并发 / HAR 1.2 / 素材库 / 6 Skills / 主站锁定命名与接力单） | ✅ 完整开放 + **35 AI 工具** + **全链路路由选型与证据门禁** + 三库 `pre_research` + `reuse_hints` + CDP 防误关加固 + 多站调度与多协议熔断池 |
+| **Web 工作台、远程访问与 AI Agent** | ✅ 完整开放（31 工具 / `search_github_repos` 公开仓库预研 / 权限分级 `standard`\|`full_access` + AST 删除护栏 / 全局总览 SSE / `/btw` 队列与附件 / `--host 0.0.0.0` 多设备鉴权与 2 分钟扫码快登 / 移动端 PWA / `/usage` 看板 / DAG 并发 / HAR 1.2 / 素材库 / 6 Skills / 主站锁定命名与接力单） | ✅ 完整开放 + **36 AI 工具** + **全链路路由选型与证据门禁** + 三库 `pre_research` + `reuse_hints` + CDP 防误关加固 + 多站调度与多协议熔断池 |
 | **内置加密邮箱池 & 代理池** | ✅ 零 Docker 完整开放（Outlook / iCloud / IMAP + 静态 / **ELEproxy & zhizhuip** 动态住宅预设 / API 提取 + CDP 防误关保护） | ✅ 完整开放 + **Cloudflare 通配企业域 Catch-all** + **受控机场订阅内核托管** |
 | **多通道并发调度池 (`-c 2 / 4 / 8`)** | ❌ 仅确定性单线程串行执行 | ✅ **多通道并发调度池 + 共享待跑队列** |
 | **无人值守定时 & 水位补货** | ❌ 仅手动单次触发 | ✅ **后台定时轮询 & Key 水位线自动补货调度器** |

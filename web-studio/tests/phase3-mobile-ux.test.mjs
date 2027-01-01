@@ -369,3 +369,53 @@ test('全局样式与页面源码包含 100dvh、pb-safe、视图过滤、快捷
     assert.equal(EMOJI_RE.test(src), false, `Found prohibited emoji in ${rel}`);
   }
 });
+
+test('移动端弹窗防软键盘 resize 闪关、ToolLiveTailBox 浅色主题适配与流式防跳屏守卫锁', () => {
+  const readRel = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf8');
+
+  const agentChat = readRel('../src/pages/AgentChatPage.tsx');
+  const uiPrimitives = readRel('../src/components/UiPrimitives.tsx');
+  const prefsPopover = readRel('../src/components/PreferencesPopover.tsx');
+  const reasoningPicker = readRel('../src/components/agent/AgentReasoningPicker.tsx');
+  const appTsx = readRel('../src/App.tsx');
+
+  // 1. 禁止任何浮层/下拉菜单在 window.resize 时直接关闭（手机软键盘/地址栏变动会触发 resize 导致秒关）
+  const resizeCloseRe = /onResize\s*=\s*\(\)\s*=>\s*(?:\{\s*)?(?:set\w*Open|closeMenu)\s*\(\s*false\s*\)/;
+  assert.doesNotMatch(agentChat, resizeCloseRe, 'AgentChatPage popovers must reposition on resize instead of closing');
+  assert.doesNotMatch(uiPrimitives, resizeCloseRe, 'UiPrimitives SelectMenu/ActionMenu must reposition on resize instead of closing');
+  assert.doesNotMatch(prefsPopover, resizeCloseRe, 'PreferencesPopover must reposition on resize instead of closing');
+
+  // 2. AgentModelPicker 仅桌面精准指针自动聚焦搜索框、移动端 16px 防 iOS 缩放、使用 pointerdown 与 visualViewport
+  assert.match(agentChat, /canAutoFocus[\s\S]*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)/);
+  assert.match(agentChat, /text-\[16px\]\s+text-\[var\(--text-primary\)\][\s\S]*sm:text-xs/);
+  assert.match(agentChat, /document\.addEventListener\('pointerdown',\s*onDown\)/);
+  assert.match(reasoningPicker, /document\.addEventListener\('pointerdown',\s*onDown\)/);
+
+  // 3. ToolLiveTailBox 不得在浅色模式下硬编码 pitch-black bg-zinc-950，须走语义变量
+  const tailIdx = agentChat.indexOf('data-tool-live-tail="true"');
+  assert.ok(tailIdx > 0, 'ToolLiveTailBox marker must exist');
+  const tailBlock = agentChat.slice(tailIdx, tailIdx + 1600);
+  assert.doesNotMatch(tailBlock, /(?<!dark:)bg-zinc-950/, 'ToolLiveTailBox must not hardcode dark bg-zinc-950 in light mode');
+  assert.match(tailBlock, /bg-\[var\(--bg-surface\)\]/);
+
+  // 4. 流式与输入防跳屏关键守卫：lazyWithPreload 锁挂载路径、方向滞回滚屏、滑窗锁顶与 pagehide 草稿落盘
+  assert.match(appTsx, /const useDirectRef = useRef<boolean>\(resolved !== null\)/);
+  assert.doesNotMatch(appTsx, /\bh-screen\b/);
+  assert.match(agentChat, /const scrollingUp = el\.scrollTop < lastScrollTopRef\.current - 2/);
+  assert.match(agentChat, /shouldHoldWindowPin/);
+  assert.match(agentChat, /window\.addEventListener\('pagehide',\s*flushPendingDrafts\)/);
+});
+
+test('#14 刷新模型目录后失效分组立即回落 all，有效分组保持不重置', () => {
+  // 场景 1：原目录含 A/1 与 B/3（2 个分组），选中 B 后刷新目录只剩 A/1（侧栏隐藏）-> 自动回落 all 显示 A/1
+  assert.equal(helpers.resolveEffectiveModelPrefix('B', [['A', 1]], 1, 1), 'all');
+  // 场景 2：多分组仍在，但所选分组 C 消失 -> 回落 all
+  assert.equal(helpers.resolveEffectiveModelPrefix('C', [['A', 2], ['B', 1]], 0, 3), 'all');
+  // 场景 3：所选分组 B 刷新后依然存在 -> 保持 B 不无故重置
+  assert.equal(helpers.resolveEffectiveModelPrefix('B', [['A', 1], ['B', 2]], 1, 3), 'B');
+  // 场景 4：置顶分组在全部置顶、零置顶或分组降为不足 2 组（侧栏/退出入口隐藏）时回落 all，多分组且部分置顶时保留 __pinned__
+  assert.equal(helpers.resolveEffectiveModelPrefix('__pinned__', [['A', 2], ['B', 2]], 0, 4), 'all');
+  assert.equal(helpers.resolveEffectiveModelPrefix('__pinned__', [['A', 2], ['B', 2]], 4, 4), 'all');
+  assert.equal(helpers.resolveEffectiveModelPrefix('__pinned__', [['A', 2]], 1, 2), 'all');
+  assert.equal(helpers.resolveEffectiveModelPrefix('__pinned__', [['A', 2], ['B', 2]], 2, 4), '__pinned__');
+});

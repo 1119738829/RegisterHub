@@ -484,7 +484,7 @@ export function AppShell({
             >
               <div className="overflow-hidden">
                 <div className="flex w-full items-center justify-between whitespace-nowrap px-1 text-[11px] text-zinc-500 dark:text-zinc-400">
-                  <span className="font-mono">v{meta?.version || '3.1.0'}</span>
+                  <span className="font-mono">v{meta?.version || '3.1.1'}</span>
                   {meta && ['mother', 'pro', 'community'].includes(meta.edition) && !f?.demo_mode ? (
                     <button
                       type="button"

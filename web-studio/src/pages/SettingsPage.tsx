@@ -860,7 +860,7 @@ export function SettingsPage({
                   <span>{t('运行环境与能力概览', 'Runtime & Capabilities')}</span>
                 </h2>
                 <p className="mt-0.5 truncate text-xs text-zinc-500 dark:text-zinc-400">
-                  {meta?.brand || 'AutoRegister Studio'} · {localizeMetaSubtitle(meta?.edition, meta?.subtitle, lang)} v{meta?.version || '3.1.0'}
+                  {meta?.brand || 'AutoRegister Studio'} · {localizeMetaSubtitle(meta?.edition, meta?.subtitle, lang)} v{meta?.version || '3.1.1'}
                 </p>
               </div>
               <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-zinc-200/90 bg-zinc-50 px-2.5 py-0.5 text-[11px] font-medium text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300">

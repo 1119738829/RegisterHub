@@ -26,7 +26,7 @@ export interface GlobalSessionStoreSnapshot extends GlobalSessionCounts {
 export type GlobalSessionEvent =
   | { type: 'session_update'; session: AgentSessionSummary }
   | { type: 'session_deleted'; session_id: string }
-  | { type: 'sessions_replaced'; sessions: AgentSessionSummary[] };
+  | { type: 'sessions_replaced'; sessions: AgentSessionSummary[]; fetchedAt?: number };
 
 export function computeSessionCounts(sessions: AgentSessionSummary[]): GlobalSessionCounts {
   let runningCount = 0;
@@ -140,6 +140,7 @@ function updateSessionsInternal(
   } = {}
 ): void {
   const prevById = new Map(snapshot.sessions.map((s) => [s.id, s]));
+  const wasLoaded = snapshot.loaded;
   const counts = computeSessionCounts(nextSessions);
   setViewCache('agent:sessions', nextSessions);
   const nextLoaded = opts.loaded ?? snapshot.loaded;
@@ -160,7 +161,7 @@ function updateSessionsInternal(
     snapshot.sessions = nextSessions;
   }
 
-  if (opts.detectApprovalTransitions && prevById.size > 0) {
+  if (opts.detectApprovalTransitions && (prevById.size > 0 || wasLoaded)) {
     for (const s of nextSessions) {
       if (s.status !== 'waiting_approval') continue;
       const prior = prevById.get(s.id);
@@ -249,18 +250,24 @@ export function refreshGlobalSessions(): Promise<void> {
   if (activeController) {
     return activeController.refresh();
   }
+  const reqStartedAt = Date.now();
   return apiFetch<AgentSessionSummary[] | { sessions: AgentSessionSummary[] }>(
     '/api/agent/sessions',
     { skipAuthRedirect: true }
   )
     .then((res) => {
-      const list = Array.isArray(res) ? res : res?.sessions || [];
+      const list = Array.isArray(res)
+        ? res
+        : res && typeof res === 'object' && Array.isArray(res.sessions)
+          ? res.sessions
+          : null;
+      if (!list) return;
       const existing = new Map(snapshot.sessions.map((s) => [s.id, s]));
       const merged = list.map((row) => mergeSessionListItem(existing.get(row.id), row));
       updateSessionsInternal(merged, {
         loaded: true,
         detectApprovalTransitions: true,
-        broadcast: { type: 'sessions_replaced', sessions: merged },
+        broadcast: { type: 'sessions_replaced', sessions: merged, fetchedAt: reqStartedAt },
       });
     })
     .catch(() => {});
@@ -281,10 +288,19 @@ export function startGlobalSessionLive(opts: { enabled: boolean; demoMode?: bool
   let pollTimer: number | null = null;
   let retryAttempt = 0;
   let everConnected = false;
+  let needsReconnectCatchUp = false;
+  let catchUpEpoch = 0;
+  let catchUpConnSeq = 0;
   let unconnectedFailures = 0;
   let pollInFlight = false;
   let connectSeq = 0;
   let fetchSeq = 0;
+  type InFlightFetchTracker = {
+    seq: number;
+    updated: Map<string, AgentSessionSummary & { next_seq?: number }>;
+    deleted: Set<string>;
+  };
+  const activeFetches = new Set<InFlightFetchTracker>();
 
   const stopPoll = () => {
     if (pollTimer !== null) {
@@ -293,28 +309,70 @@ export function startGlobalSessionLive(opts: { enabled: boolean; demoMode?: bool
     }
   };
 
-  const fetchListOnce = async (broadcast = true, force = false) => {
-    if (closed) return;
-    if (pollInFlight && !force) return;
+  const fetchListOnce = async (broadcast = true, force = false): Promise<boolean> => {
+    if (closed) return false;
+    if (pollInFlight && !force) return false;
+    const reqStartedAt = Date.now();
     const myFetch = ++fetchSeq;
+    const myCatchUpEpoch = catchUpEpoch;
+    const myConnSeq = connectSeq;
     pollInFlight = true;
+    const tracker: InFlightFetchTracker = {
+      seq: myFetch,
+      updated: new Map(),
+      deleted: new Set(),
+    };
+    activeFetches.add(tracker);
     try {
       const res = await apiFetch<AgentSessionSummary[] | { sessions: AgentSessionSummary[] }>(
         '/api/agent/sessions',
         { skipAuthRedirect: true }
       );
-      if (closed || myFetch !== fetchSeq) return;
-      const list = Array.isArray(res) ? res : res?.sessions || [];
+      activeFetches.delete(tracker);
+      if (closed || myFetch !== fetchSeq) return false;
+      const list = Array.isArray(res)
+        ? res
+        : res && typeof res === 'object' && Array.isArray(res.sessions)
+          ? res.sessions
+          : null;
+      if (!list) return false;
       const existing = new Map(snapshot.sessions.map((s) => [s.id, s]));
-      const merged = list.map((row) => mergeSessionListItem(existing.get(row.id), row));
-      updateSessionsInternal(merged, {
+      const seenIds = new Set<string>();
+      const merged: AgentSessionSummary[] = [];
+      for (const row of list) {
+        if (!row?.id || tracker.deleted.has(row.id)) continue;
+        seenIds.add(row.id);
+        let item = mergeSessionListItem(existing.get(row.id), row);
+        const inFlightUpd = tracker.updated.get(row.id);
+        if (inFlightUpd) {
+          item = mergePartialSessionUpdate(item, inFlightUpd);
+        }
+        merged.push(item);
+      }
+      const inFlightCreated: AgentSessionSummary[] = [];
+      for (const [sid, inc] of tracker.updated.entries()) {
+        if (seenIds.has(sid) || tracker.deleted.has(sid)) continue;
+        inFlightCreated.push(existing.get(sid) || mergePartialSessionUpdate(undefined, inc));
+      }
+      const finalSessions = inFlightCreated.length > 0 ? [...inFlightCreated, ...merged] : merged;
+      updateSessionsInternal(finalSessions, {
         loaded: true,
         detectApprovalTransitions: true,
-        broadcast: broadcast ? { type: 'sessions_replaced', sessions: merged } : undefined,
+        broadcast: broadcast
+          ? { type: 'sessions_replaced', sessions: finalSessions, fetchedAt: reqStartedAt }
+          : undefined,
       });
+      // 当前活跃连接且无更新断线代次完成一次有效拉取后，无论此前是否曾有补拉/切前台失败，立即撤销 5 秒兜底轮询
+      if (snapshot.sseConnected && myCatchUpEpoch === catchUpEpoch && myConnSeq === connectSeq) {
+        needsReconnectCatchUp = false;
+        stopPoll();
+      }
+      return true;
     } catch {
       // ignore transient network errors
+      return false;
     } finally {
+      activeFetches.delete(tracker);
       if (myFetch === fetchSeq) pollInFlight = false;
     }
   };
@@ -328,7 +386,32 @@ export function startGlobalSessionLive(opts: { enabled: boolean; demoMode?: bool
     }, 5000);
   };
 
-  const handleRawFrame = (rawType: string, rawData: string) => {
+  const handleConnReady = (connSeq: number) => {
+    if (closed) return;
+    everConnected = true;
+    unconnectedFailures = 0;
+    retryAttempt = 0;
+    if (!snapshot.sseConnected) {
+      emitSnapshot({ ...snapshot, sseConnected: true });
+    }
+    if (needsReconnectCatchUp) {
+      // 同一连接的 onopen 与 connected 只补拉一次；过期连接的回调绝不重启新一轮连接的兜底轮询
+      if (catchUpConnSeq === connSeq) return;
+      catchUpConnSeq = connSeq;
+      void fetchListOnce(true, true).then((ok) => {
+        if (closed || connSeq !== connectSeq) return;
+        if (!snapshot.sseConnected || needsReconnectCatchUp) {
+          startFallbackPoll();
+        } else if (ok) {
+          stopPoll();
+        }
+      });
+      return;
+    }
+    stopPoll();
+  };
+
+  const handleRawFrame = (rawType: string, rawData: string, connSeq: number) => {
     if (closed || !rawData) return;
     let payload: Record<string, unknown>;
     try {
@@ -338,18 +421,16 @@ export function startGlobalSessionLive(opts: { enabled: boolean; demoMode?: bool
     }
     const evType = String(payload.type || rawType || 'message').toLowerCase();
     if (evType === 'connected') {
-      everConnected = true;
-      unconnectedFailures = 0;
-      retryAttempt = 0;
-      stopPoll();
-      if (!snapshot.sseConnected) {
-        emitSnapshot({ ...snapshot, sseConnected: true });
-      }
+      handleConnReady(connSeq);
       return;
     }
     if ((evType === 'session_update' || evType === 'session_created') && payload.session && typeof payload.session === 'object') {
       const incoming = payload.session as AgentSessionSummary & { next_seq?: number };
       if (!incoming.id) return;
+      for (const tracker of activeFetches) {
+        tracker.deleted.delete(incoming.id);
+        tracker.updated.set(incoming.id, incoming);
+      }
       const next = applyGlobalSessionUpdate(snapshot.sessions, incoming);
       if (next === snapshot.sessions) {
         if (!snapshot.sseConnected) {
@@ -367,6 +448,10 @@ export function startGlobalSessionLive(opts: { enabled: boolean; demoMode?: bool
     }
     if (evType === 'session_deleted' && typeof payload.session_id === 'string' && payload.session_id) {
       const sid = payload.session_id;
+      for (const tracker of activeFetches) {
+        tracker.updated.delete(sid);
+        tracker.deleted.add(sid);
+      }
       const next = applyGlobalSessionDelete(snapshot.sessions, sid);
       updateSessionsInternal(next, {
         loaded: true,
@@ -378,6 +463,10 @@ export function startGlobalSessionLive(opts: { enabled: boolean; demoMode?: bool
 
   const scheduleReconnect = () => {
     if (closed) return;
+    if (everConnected) {
+      needsReconnectCatchUp = true;
+      catchUpEpoch += 1;
+    }
     if (snapshot.sseConnected) {
       emitSnapshot({ ...snapshot, sseConnected: false });
     }
@@ -428,26 +517,20 @@ export function startGlobalSessionLive(opts: { enabled: boolean; demoMode?: bool
 
     const onOpen = () => {
       if (closed || es !== nextEs) return;
-      everConnected = true;
-      unconnectedFailures = 0;
-      retryAttempt = 0;
-      stopPoll();
-      if (!snapshot.sseConnected) {
-        emitSnapshot({ ...snapshot, sseConnected: true });
-      }
+      handleConnReady(mySeq);
     };
     es.onopen = onOpen;
     if (es.readyState === EventSource.OPEN) onOpen();
 
     es.onmessage = (e) => {
       if (closed || es !== nextEs) return;
-      handleRawFrame('message', e.data);
+      handleRawFrame('message', e.data, mySeq);
     };
     for (const name of ['connected', 'session_created', 'session_update', 'session_deleted', 'ping']) {
       es.addEventListener(name, (evt) => {
         if (closed || es !== nextEs) return;
         const me = evt as MessageEvent;
-        handleRawFrame(name, me.data);
+        handleRawFrame(name, me.data, mySeq);
       });
     }
     es.onerror = () => {
@@ -464,12 +547,23 @@ export function startGlobalSessionLive(opts: { enabled: boolean; demoMode?: bool
       stopPoll();
       return;
     }
-    // 切回可见时立刻同步一次；已连接过才立即重连 SSE，未连上过（如旧后端 404）继续静默走 5s 轮询
-    void fetchListOnce(true);
+    // 切回可见时立刻同步一次；仅当当前连接仍未校准或本次可见性拉取自身失败且尚未被更新成功替代时才拉起兜底，后续任一次成功立即停轮询
+    const visConnSeq = connectSeq;
+    const visFetchBefore = fetchSeq;
+    void fetchListOnce(true, needsReconnectCatchUp).then((ok) => {
+      if (closed || visConnSeq !== connectSeq) return;
+      if (!snapshot.sseConnected || needsReconnectCatchUp) {
+        startFallbackPoll();
+      } else if (!ok && fetchSeq === visFetchBefore + 1) {
+        startFallbackPoll();
+      } else {
+        stopPoll();
+      }
+    });
     if (!opts.demoMode && (everConnected || unconnectedFailures === 0) && (!es || es.readyState === EventSource.CLOSED)) {
       retryAttempt = 0;
       void connectSse();
-    } else if (!snapshot.sseConnected) {
+    } else if (!snapshot.sseConnected || needsReconnectCatchUp) {
       startFallbackPoll();
     }
   };
@@ -501,6 +595,11 @@ export function startGlobalSessionLive(opts: { enabled: boolean; demoMode?: bool
     }
   };
 
-  activeController = { stop, refresh: () => fetchListOnce(true, true) };
+  activeController = {
+    stop,
+    refresh: async () => {
+      await fetchListOnce(true, true);
+    },
+  };
   return stop;
 }

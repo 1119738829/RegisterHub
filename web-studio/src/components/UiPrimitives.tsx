@@ -607,7 +607,7 @@ export function SelectMenu({
 
   useEffect(() => {
     if (!open) return;
-    const onDown = (e: MouseEvent) => {
+    const onDown = (e: PointerEvent) => {
       const target = e.target as Node;
       if (wrapRef.current?.contains(target) || menuRef.current?.contains(target)) return;
       setOpen(false);
@@ -627,7 +627,6 @@ export function SelectMenu({
       }
       setOpen(false);
     };
-    const onResize = () => setOpen(false);
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'ArrowDown') {
@@ -659,15 +658,13 @@ export function SelectMenu({
       }
     };
 
-    document.addEventListener('mousedown', onDown);
+    document.addEventListener('pointerdown', onDown);
     document.addEventListener('keydown', onKey, true);
     window.addEventListener('scroll', onScroll, true);
-    window.addEventListener('resize', onResize);
     return () => {
-      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('pointerdown', onDown);
       document.removeEventListener('keydown', onKey, true);
       window.removeEventListener('scroll', onScroll, true);
-      window.removeEventListener('resize', onResize);
     };
   }, [open, options, highlightedIdx, selectIndex]);
 
@@ -678,36 +675,48 @@ export function SelectMenu({
 
   useLayoutEffect(() => {
     if (!open) return;
-    const trigger = triggerRef.current;
-    const menu = menuRef.current;
-    if (!trigger || !menu) return;
+    const updatePos = () => {
+      const trigger = triggerRef.current;
+      const menu = menuRef.current;
+      if (!trigger || !menu) return;
 
-    const tr = trigger.getBoundingClientRect();
-    const mr = menu.getBoundingClientRect();
-    const gap = 6;
-    const margin = 8;
-    const menuH = mr.height || 0;
-    const menuW = Math.max(tr.width, mr.width);
-    const spaceBelow = window.innerHeight - tr.bottom - margin;
-    const spaceAbove = tr.top - margin;
+      const tr = trigger.getBoundingClientRect();
+      const mr = menu.getBoundingClientRect();
+      const gap = 6;
+      const margin = 8;
+      const vw = window.visualViewport?.width ?? window.innerWidth;
+      const vh = window.visualViewport?.height ?? window.innerHeight;
+      const menuH = mr.height || 0;
+      const menuW = Math.max(tr.width, mr.width);
+      const spaceBelow = vh - tr.bottom - margin;
+      const spaceAbove = tr.top - margin;
 
-    let openTop = placement === 'top';
-    if (!openTop && spaceBelow < menuH + gap && spaceAbove > spaceBelow) {
-      openTop = true;
-    } else if (openTop && spaceAbove < menuH + gap && spaceBelow > spaceAbove) {
-      openTop = false;
-    }
+      let openTop = placement === 'top';
+      if (!openTop && spaceBelow < menuH + gap && spaceAbove > spaceBelow) {
+        openTop = true;
+      } else if (openTop && spaceAbove < menuH + gap && spaceBelow > spaceAbove) {
+        openTop = false;
+      }
 
-    let top = openTop ? tr.top - menuH - gap : tr.bottom + gap;
-    top = Math.max(margin, Math.min(top, window.innerHeight - menuH - margin));
+      let top = openTop ? tr.top - menuH - gap : tr.bottom + gap;
+      top = Math.max(margin, Math.min(top, vh - menuH - margin));
 
-    let left = tr.left;
-    if (left + menuW > window.innerWidth - margin) {
-      left = Math.max(margin, tr.right - menuW);
-    }
-    left = Math.max(margin, Math.min(left, window.innerWidth - menuW - margin));
+      let left = tr.left;
+      if (left + menuW > vw - margin) {
+        left = Math.max(margin, tr.right - menuW);
+      }
+      left = Math.max(margin, Math.min(left, vw - menuW - margin));
 
-    setPos({ top, left, minWidth: tr.width, ready: true, openedTop: openTop });
+      setPos({ top, left, minWidth: tr.width, ready: true, openedTop: openTop });
+    };
+    updatePos();
+    const vv = window.visualViewport;
+    window.addEventListener('resize', updatePos);
+    vv?.addEventListener('resize', updatePos);
+    return () => {
+      window.removeEventListener('resize', updatePos);
+      vv?.removeEventListener('resize', updatePos);
+    };
   }, [open, placement, options.length]);
 
   const active = options.find((o) => o.value === value);
@@ -875,7 +884,7 @@ export function ActionMenu({
 
   useEffect(() => {
     if (!open) return;
-    const onDown = (e: MouseEvent) => {
+    const onDown = (e: PointerEvent) => {
       const target = e.target as Node;
       if (wrapRef.current?.contains(target) || menuRef.current?.contains(target)) return;
       closeMenu(false);
@@ -895,7 +904,6 @@ export function ActionMenu({
       }
       closeMenu(false);
     };
-    const onResize = () => closeMenu(false);
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'ArrowDown') {
@@ -944,15 +952,13 @@ export function ActionMenu({
         closeMenu(false);
       }
     };
-    document.addEventListener('mousedown', onDown);
+    document.addEventListener('pointerdown', onDown);
     document.addEventListener('keydown', onKey, true);
     window.addEventListener('scroll', onScroll, true);
-    window.addEventListener('resize', onResize);
     return () => {
-      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('pointerdown', onDown);
       document.removeEventListener('keydown', onKey, true);
       window.removeEventListener('scroll', onScroll, true);
-      window.removeEventListener('resize', onResize);
     };
   }, [open, items, highlightedIdx, getEnabledIndices, closeMenu]);
 
@@ -968,27 +974,39 @@ export function ActionMenu({
 
   useLayoutEffect(() => {
     if (!open) return;
-    const trigger = wrapRef.current;
-    const menu = menuRef.current;
-    if (!trigger || !menu) return;
+    const updatePos = () => {
+      const trigger = wrapRef.current;
+      const menu = menuRef.current;
+      if (!trigger || !menu) return;
 
-    const tr = trigger.getBoundingClientRect();
-    const mr = menu.getBoundingClientRect();
-    const gap = 6;
-    const margin = 8;
-    const menuH = mr.height || 0;
-    const menuW = mr.width || 196;
-    const spaceBelow = window.innerHeight - tr.bottom - margin;
-    const spaceAbove = tr.top - margin;
+      const tr = trigger.getBoundingClientRect();
+      const mr = menu.getBoundingClientRect();
+      const gap = 6;
+      const margin = 8;
+      const vw = window.visualViewport?.width ?? window.innerWidth;
+      const vh = window.visualViewport?.height ?? window.innerHeight;
+      const menuH = mr.height || 0;
+      const menuW = mr.width || 196;
+      const spaceBelow = vh - tr.bottom - margin;
+      const spaceAbove = tr.top - margin;
 
-    const openTop = spaceBelow < menuH + gap && spaceAbove > spaceBelow;
-    let top = openTop ? tr.top - menuH - gap : tr.bottom + gap;
-    top = Math.max(margin, Math.min(top, window.innerHeight - menuH - margin));
+      const openTop = spaceBelow < menuH + gap && spaceAbove > spaceBelow;
+      let top = openTop ? tr.top - menuH - gap : tr.bottom + gap;
+      top = Math.max(margin, Math.min(top, vh - menuH - margin));
 
-    let left = align === 'right' ? tr.right - menuW : tr.left;
-    left = Math.max(margin, Math.min(left, window.innerWidth - menuW - margin));
+      let left = align === 'right' ? tr.right - menuW : tr.left;
+      left = Math.max(margin, Math.min(left, vw - menuW - margin));
 
-    setPos({ top, left, ready: true });
+      setPos({ top, left, ready: true });
+    };
+    updatePos();
+    const vv = window.visualViewport;
+    window.addEventListener('resize', updatePos);
+    vv?.addEventListener('resize', updatePos);
+    return () => {
+      window.removeEventListener('resize', updatePos);
+      vv?.removeEventListener('resize', updatePos);
+    };
   }, [open, align, items.length]);
 
   return (

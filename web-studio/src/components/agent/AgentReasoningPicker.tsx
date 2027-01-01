@@ -146,13 +146,13 @@ export const AgentReasoningPicker = React.memo(function AgentReasoningPicker({
 
   useEffect(() => {
     if (!open) return;
-    const onDown = (e: MouseEvent) => {
+    const onDown = (e: PointerEvent) => {
       const target = e.target as Node;
       if (wrapRef.current?.contains(target) || panelRef.current?.contains(target)) return;
       setOpen(false);
     };
-    window.addEventListener('mousedown', onDown);
-    return () => window.removeEventListener('mousedown', onDown);
+    document.addEventListener('pointerdown', onDown);
+    return () => document.removeEventListener('pointerdown', onDown);
   }, [open]);
 
   useLayoutEffect(() => {
@@ -160,21 +160,40 @@ export const AgentReasoningPicker = React.memo(function AgentReasoningPicker({
     const updatePos = () => {
       const rect = wrapRef.current?.getBoundingClientRect();
       if (!rect) return;
-      const panelW = Math.min(340, window.innerWidth - 24);
-      const maxLeft = Math.max(12, window.innerWidth - panelW - 12);
+      const vw = window.visualViewport?.width ?? window.innerWidth;
+      const vh = window.visualViewport?.height ?? window.innerHeight;
+      const panelW = Math.min(340, vw - 24);
+      const maxLeft = Math.max(12, vw - panelW - 12);
       const clampedLeft = Math.max(12, Math.min(rect.left, maxLeft));
       setPos({
-        bottom: Math.max(12, window.innerHeight - rect.top + 6),
+        bottom: Math.max(12, vh - rect.top + 6),
         left: clampedLeft,
         ready: true,
       });
     };
+    const onScroll = (e: Event) => {
+      const target = e.target;
+      if (
+        target instanceof Node &&
+        target !== document &&
+        target !== document.documentElement &&
+        target !== document.body &&
+        wrapRef.current &&
+        !target.contains(wrapRef.current)
+      ) {
+        return;
+      }
+      updatePos();
+    };
     updatePos();
+    const vv = window.visualViewport;
     window.addEventListener('resize', updatePos);
-    window.addEventListener('scroll', updatePos, true);
+    vv?.addEventListener('resize', updatePos);
+    window.addEventListener('scroll', onScroll, true);
     return () => {
       window.removeEventListener('resize', updatePos);
-      window.removeEventListener('scroll', updatePos, true);
+      vv?.removeEventListener('resize', updatePos);
+      window.removeEventListener('scroll', onScroll, true);
     };
   }, [open]);
 

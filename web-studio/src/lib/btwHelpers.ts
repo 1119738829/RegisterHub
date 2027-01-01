@@ -4,10 +4,69 @@
 
 import type { AgentSessionUpload, AgentSideQuestion, AgentSideQuestionQueueItem } from '../types';
 
+export const BTW_MAX_TEXT_FILES = 3;
 export const BTW_IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif)$/i;
 export const BTW_TEXT_EXT_RE = /\.(?:py|txt|md|json|log|har|ya?ml|tsx?|js|csv)$/i;
 export const BTW_ACCEPT_ATTR =
   '.png,.jpg,.jpeg,.webp,.gif,.py,.txt,.md,.json,.log,.har,.yaml,.yml,.ts,.tsx,.js,.csv,image/png,image/jpeg,image/webp,image/gif';
+
+export function normalizeBtwAttachmentKey(item: Pick<AgentSessionUpload, 'path' | 'subpath' | 'name'>): string {
+  const raw = String(item.subpath || item.path || item.name || '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!raw) return '';
+  return raw.includes('/') ? raw : `uploads/${raw}`;
+}
+
+export type BtwRestoreAttachmentPlan =
+  | {
+      ok: true;
+      merged: AgentSessionUpload[];
+      totalTextCount: number;
+      maxTextFiles: number;
+    }
+  | {
+      ok: false;
+      currentTextCount: number;
+      incomingTextCount: number;
+      totalTextCount: number;
+      maxTextFiles: number;
+    };
+
+/**
+ * 合并待恢复的旁路附件并校验文本附件上限（默认 3 个）：
+ * 超限时拒绝静默截断，返回 ok:false 供调用方明确提示且保持原草稿与原附件不变。
+ */
+export function planBtwRestoreAttachments(
+  current: AgentSessionUpload[],
+  toRestore: AgentSessionUpload[],
+  maxTextFiles = BTW_MAX_TEXT_FILES
+): BtwRestoreAttachmentPlan {
+  const merged: AgentSessionUpload[] = [...current];
+  const seenKeys = new Set<string>(current.map((item) => normalizeBtwAttachmentKey(item)).filter(Boolean));
+  for (const item of toRestore) {
+    const key = normalizeBtwAttachmentKey(item);
+    if (key && seenKeys.has(key)) continue;
+    if (key) seenKeys.add(key);
+    merged.push(item);
+  }
+  const currentTextCount = splitBtwUploads(current).files.length;
+  const incomingTextCount = splitBtwUploads(toRestore).files.length;
+  const totalTextCount = splitBtwUploads(merged).files.length;
+  if (totalTextCount > maxTextFiles) {
+    return {
+      ok: false,
+      currentTextCount,
+      incomingTextCount,
+      totalTextCount,
+      maxTextFiles,
+    };
+  }
+  return {
+    ok: true,
+    merged,
+    totalTextCount,
+    maxTextFiles,
+  };
+}
 
 export function isBtwImageFile(name?: string, mime?: string): boolean {
   if (typeof mime === 'string' && mime.toLowerCase().startsWith('image/')) return true;
