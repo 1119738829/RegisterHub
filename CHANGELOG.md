@@ -4,6 +4,16 @@
 
 ---
 
+## [v1.9.1] - 2027-01-01（会话数据一致性与工作台修复）
+
+- 修复手机端模型选择器意外关闭、长会话滚动跳动、保存渠道与刷新交错时配置回退的问题。实时日志适配浅色与深色主题。
+- 保留未发送草稿和附件，防止会话列表截断导致误清；侧聊失败可恢复，清空与写入按会话隔离，重启后保留清空状态。
+- 改善断线重连后的待审批提醒，以及设备管理、快捷登录确认重试和倒计时显示。
+
+### English Summary
+
+This patch preserves drafts and attachments, stabilizes model selection and scrolling, and restores queued side-chat failures. It also fixes approval updates after reconnects and quick sign-in timing.
+
 ## [v1.9.0] - 2026-12-31（AI 权限分级与 AST 删除护栏、GitHub 公开仓库在线预研、多设备远程鉴权与扫码快登、移动端响应与 PWA 体验全面升级）
 
 ### 新增与改进

@@ -5172,6 +5172,7 @@ class AgentSession:
         last_ttft_ms: float = 0.0,
         steps_count: int = 0,
         side_questions: Optional[List[Dict[str, Any]]] = None,
+        side_clear_gen: int = 0,
         uploads: Optional[List[Dict[str, Any]]] = None,
         queued_messages: Optional[List[Dict[str, Any]]] = None,
         goal_state: Optional[Dict[str, Any]] = None,
@@ -5214,6 +5215,8 @@ class AgentSession:
         self.last_ttft_ms: float = round(max(0.0, float(last_ttft_ms or 0.0)), 1)
         self.steps_count: int = max(0, int(steps_count or 0))
         self.side_questions: List[Dict[str, Any]] = [dict(x) for x in (side_questions or []) if isinstance(x, dict)]
+        self.side_clear_gen = int(side_clear_gen)
+        self._side_lock = threading.RLock()
         self.uploads: List[Dict[str, Any]] = [dict(x) for x in (uploads or []) if isinstance(x, dict)]
         self.queued_messages: List[Dict[str, Any]] = [dict(x) for x in (queued_messages or []) if isinstance(x, dict)]
         self.goal_state: Optional[Dict[str, Any]] = dict(goal_state) if isinstance(goal_state, dict) else None
@@ -5257,7 +5260,7 @@ class AgentSession:
         )
         self.messages: List[Dict[str, Any]] = list(messages or [])
 
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._steer_queue: queue.Queue[Dict[str, Any]] = queue.Queue()
         self._subs: List[Tuple[queue.Queue[Optional[Dict[str, Any]]], bool]] = []
@@ -5265,11 +5268,11 @@ class AgentSession:
         self._active_pid: Optional[int] = None
         self._active_tool_name: Optional[str] = None
         self._active_tool_started_at: Optional[float] = None
-        self._persist_lock = threading.Lock()
+        self._persist_lock = threading.RLock()
         self._deleted: bool = False
 
     def mark_deleted(self) -> None:
-        with self._lock:
+        with self._persist_lock, self._lock:
             self._deleted = True
 
     def is_stop_requested(self) -> bool:
@@ -5347,13 +5350,17 @@ class AgentSession:
         with self._lock:
             return self._next_seq
 
+    def emit_side(self, kind: str, **payload: Any) -> None:
+        payload.update(session_id=self.id, clear_gen=self.side_clear_gen)
+        self.emit_delta(kind, **payload)
+
     def emit_delta(self, event_type: str, **payload: Any) -> None:
         """Push transient streaming delta/control event ONLY to live subscribers (never persisted or sequenced)."""
         ev = {"type": event_type, "_ephemeral": True, **payload}
         with self._lock:
             subs = list(self._subs)
         for q, _ in subs:
-            if event_type == "stream_reset":
+            if event_type in ("stream_reset", "side_question_status", "side_question_queue", "side_question_error"):
                 _push_control_event_nowait(q, ev)
             else:
                 try:
@@ -5361,7 +5368,7 @@ class AgentSession:
                 except queue.Full:
                     pass
 
-    def emit(self, event_type: str, **payload: Any) -> Dict[str, Any]:
+    def emit(self, event_type: str, *, _before_publish: Optional[Callable] = None, **payload: Any) -> Dict[str, Any]:
         with self._lock:
             seq = self._next_seq
             self._next_seq += 1
@@ -5379,6 +5386,8 @@ class AgentSession:
                 self.ui_events.append(ev)
                 if len(self.ui_events) > _UI_EVENTS_MAX_CAP:
                     self.ui_events = self.ui_events[-_UI_EVENTS_MAX_CAP:]
+            if _before_publish is not None:
+                _before_publish()
             subs = list(self._subs)
         for q, _ in subs:
             _push_control_event_nowait(q, ev)
@@ -5694,12 +5703,19 @@ class AgentSession:
 
         return "\n".join(lines).rstrip() + "\n"
 
-    def persist(self, *, status_override: Optional[str] = None, error_override: Optional[str] = None) -> None:
+    def persist(
+        self, *, status_override: Optional[str] = None, error_override: Optional[str] = None,
+        strict: bool = False,
+    ) -> None:
         if not _SAFE_SESSION_ID_RE.fullmatch(self.id) or self._deleted:
+            if strict:
+                raise KeyError("会话已删除")
             return
         with self._persist_lock:
             with self._lock:
                 if self._deleted:
+                    if strict:
+                        raise KeyError("会话已删除")
                     return
                 trimmed_msgs = _strip_ephemeral_image_bytes(_slice_messages_safely(self.messages, _PERSIST_MAX_MESSAGES))
                 payload = {
@@ -5724,6 +5740,7 @@ class AgentSession:
                     "last_tok_s": self.last_tok_s,
                     "last_ttft_ms": self.last_ttft_ms,
                     "side_questions": [dict(x) for x in self.side_questions[-30:]],
+                    "side_clear_gen": self.side_clear_gen,
                     "uploads": [dict(x) for x in self.uploads[-50:]],
                     "queued_messages": [dict(x) for x in self.queued_messages[-20:]],
                     "goal_state": dict(self.goal_state) if self.goal_state else None,
@@ -5748,7 +5765,8 @@ class AgentSession:
                         pass
                 os.replace(tmp_path, out_path)
             except Exception:
-                pass
+                if strict:
+                    raise
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "AgentSession":
@@ -5788,6 +5806,7 @@ class AgentSession:
             last_ttft_ms=float(data.get("last_ttft_ms") or 0.0),
             steps_count=int(data.get("steps_count") or 0),
             side_questions=data.get("side_questions") if isinstance(data.get("side_questions"), list) else [],
+            side_clear_gen=data.get("side_clear_gen", 0),
             uploads=data.get("uploads") if isinstance(data.get("uploads"), list) else [],
             queued_messages=data.get("queued_messages") if isinstance(data.get("queued_messages"), list) else [],
             goal_state=data.get("goal_state") if isinstance(data.get("goal_state"), dict) else None,
@@ -7838,10 +7857,11 @@ class SingleAgentManager:
 
     def stop_side_question(self, session_id: str) -> Dict[str, Any]:
         with self._lock:
+            self._btw_steered.discard(session_id)
             ev = self._side_stops.get(session_id)
-        if ev is not None:
-            ev.set()
-            return {"ok": True, "id": session_id, "stopped": True}
+            if ev is not None:
+                ev.set()
+                return {"ok": True, "id": session_id, "stopped": True}
         return {"ok": True, "id": session_id, "stopped": False}
 
     def stop_all(self) -> None:
@@ -8556,6 +8576,17 @@ class SingleAgentManager:
 
     # ---------------------- Streaming /btw Side Questions (Full Controlled ReAct) ----------------------
 
+    @staticmethod
+    def _side_file_names(files: Optional[List[str]]) -> List[str]:
+        names: Dict[str, str] = {}
+        for raw in files or []:
+            name = str(raw or "").strip().replace("\\", "/").lstrip("/")
+            if name:
+                names.setdefault(name if "/" in name else f"uploads/{name}", name)
+        if len(names) > 3:
+            raise ValueError("旁路文本附件最多 3 个")
+        return list(names.values())
+
     def _resolve_side_text_files(
         self,
         session_id: str,
@@ -8564,18 +8595,14 @@ class SingleAgentManager:
         """安全解析 /btw 附带的会话文本/代码/HAR/日志文件（最多 3 个，每文件上限 12KB，自动脱敏）。"""
         if not files:
             return []
-        max_files = 3
         max_bytes = 12 * 1024
         resolved: List[Dict[str, Any]] = []
-        seen: set[str] = set()
-        for raw_f in files:
+        for raw_f in self._side_file_names(files):
             raw_s = str(raw_f or "").strip().replace("\\", "/")
             if not raw_s:
                 continue
             raw_s = raw_s.lstrip("/")
             subpath = f"uploads/{raw_s}" if "/" not in raw_s else raw_s
-            if subpath in seen:
-                continue
             try:
                 target, _mime = self.resolve_session_file(session_id, subpath, allow_text=True)
             except FileNotFoundError as exc:
@@ -8590,7 +8617,6 @@ class SingleAgentManager:
             sanitized = _sanitize_secret_text(decoded)
             if truncated:
                 sanitized += "\n... [文件内容超过 12KB 上限，已截断]"
-            seen.add(subpath)
             resolved.append({
                 "name": target.name,
                 "subpath": subpath,
@@ -8598,28 +8624,43 @@ class SingleAgentManager:
                 "truncated": truncated,
                 "content": sanitized,
             })
-            if len(resolved) >= max_files:
-                break
         return resolved
 
+    def _save_side_history(self, sess: AgentSession, gen: int, history: List[Dict[str, Any]]) -> None:
+        # 快照包含清空代次、历史和同一条回放事件；落盘成功后才通知订阅者。
+        with sess._persist_lock, sess._lock:
+            previous = sess.side_clear_gen, sess.side_questions, sess.events, sess._next_seq, sess.updated_at
+            sess.side_clear_gen, sess.side_questions = gen, history
+            sess.events = list(sess.events)
+            payload = {"session_id": sess.id, "clear_gen": gen}
+            kind = "side_questions_cleared"
+            if history:
+                payload["item"] = history[-1]
+                kind = "side_question_error" if history[-1].get("failed") else "side_question"
+            try:
+                sess.emit(kind, _before_publish=lambda: sess.persist(strict=True), **payload)
+            except Exception:
+                sess.side_clear_gen, sess.side_questions, sess.events, sess._next_seq, sess.updated_at = previous
+                raise
+
     def clear_side_questions(self, session_id: str) -> Dict[str, Any]:
-        """先停止当前运行中的 /btw 旁白，再清空历史记录与待执行旁白队列。"""
         sess = self.get_session(session_id)
         if sess is None:
             raise KeyError(f"会话不存在: {session_id}")
-        with self._lock:
-            self._btw_steered.discard(session_id)
-            self._btw_queues.pop(session_id, None)
-        self.stop_side_question(session_id)
-        with sess._lock:
-            sess.side_questions = []
-        with self._lock:
-            self._btw_queues.pop(session_id, None)
-            self._btw_steered.discard(session_id)
-        sess.emit("side_questions_cleared", session_id=session_id)
-        sess.emit("side_question_queue", session_id=session_id, queue=[], items=[])
-        sess.persist()
-        return {"ok": True, "session_id": session_id, "cleared": True}
+        # 与完成回写共用会话锁；历史和代次先原子持久化，失败不影响当前队列。
+        with sess._side_lock:
+            gen = sess.side_clear_gen + 1
+            self._save_side_history(sess, gen, [])
+            with self._lock:
+                self._btw_steered.discard(session_id)
+                self._btw_queues.pop(session_id, None)
+                old_stop = self._side_stops.pop(session_id, None)
+                if old_stop is not None:
+                    old_stop.set()
+            sess.emit_side("side_question_queue", queue=[], items=[])
+            if old_stop is not None:
+                sess.emit_side("side_question_status", running=False)
+        return {"ok": True, "session_id": session_id, "cleared": True, "clear_gen": gen}
 
     def list_side_question_queue(self, session_id: str) -> Dict[str, Any]:
         """查询指定会话当前排队中的 /btw 旁白问题列表。"""
@@ -8629,6 +8670,51 @@ class SingleAgentManager:
         with self._lock:
             q_snap = [self._public_btw_queue_item(it) for it in (self._btw_queues.get(session_id) or [])]
         return {"ok": True, "session_id": session_id, "queue": q_snap, "items": q_snap}
+
+    def _claim_next_side(self, session_id: str) -> Tuple[Dict[str, Any], threading.Event]:
+        pending = self._btw_queues[session_id]
+        item = pending.pop(0)
+        if not pending:
+            self._btw_queues.pop(session_id)
+        stop = self._side_stops[session_id] = threading.Event()
+        return item, stop
+
+    def _start_side_item(self, sess: AgentSession, item: Dict[str, Any], stop: threading.Event) -> None:
+        sess.emit_side("side_question_status", running=True, item_id=item["id"], question=item["question"])
+        threading.Thread(
+            target=self._run_queued_side_question, args=(sess.id, item, stop),
+            daemon=True, name=f"btw-drain-{sess.id}",
+        ).start()
+
+    def _finish_side(self, sess: AgentSession, stop: threading.Event) -> None:
+        sid = sess.id
+        with sess._side_lock:
+            with self._lock:
+                if self._side_stops.get(sid) is not stop:
+                    return
+                steered = sid in self._btw_steered
+                self._btw_steered.discard(sid)
+                self._side_stops.pop(sid)
+                pending = self._btw_queues.get(sid)
+                next_item = None
+                if pending and (steered or not stop.is_set()):
+                    next_item = self._claim_next_side(sid)
+                    remaining = [self._public_btw_queue_item(it) for it in pending]
+            if next_item:
+                sess.emit_side("side_question_queue", queue=remaining, items=remaining)
+                self._start_side_item(sess, *next_item)
+            else:
+                sess.emit_side("side_question_status", running=False)
+
+    def _append_side_item(self, sess: AgentSession, item: Dict[str, Any], gen: int) -> bool:
+        with sess._side_lock:
+            # 使用内存中的原会话身份；删除期间不能再从尚未移除的文件回载。
+            with self._lock:
+                if sess._deleted or gen != sess.side_clear_gen or self._sessions.get(sess.id) is not sess:
+                    return False
+            history = (sess.side_questions + [item])[-30:]
+            self._save_side_history(sess, gen, history)
+            return True
 
     def enqueue_side_question(
         self,
@@ -8648,7 +8734,7 @@ class SingleAgentManager:
         if sess is None:
             raise KeyError(f"会话不存在: {session_id}")
         q_text = str(question or "").strip()
-        clean_files = [str(f).strip() for f in (files or []) if str(f).strip()][:3]
+        clean_files = self._side_file_names(files)
         clean_images = list(images or [])
         if not q_text and not clean_images and not clean_files:
             raise ValueError("旁白提问内容不能为空")
@@ -8665,38 +8751,29 @@ class SingleAgentManager:
             "max_steps": max_steps,
             "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
+        drain_item = None
         should_stop_active = False
-        drain_item: Optional[Dict[str, Any]] = None
-        drain_stop: Optional[threading.Event] = None
-        with self._lock:
-            q_list = self._btw_queues.setdefault(session_id, [])
-            if len(q_list) >= 20:
-                raise ValueError("旁白排队消息已达上限（最多 20 条），请先清理或等待完成")
-            if eff_mode == "steer":
-                q_list.insert(0, item)
-            else:
-                q_list.append(item)
-            if session_id not in self._side_stops:
-                drain_item = q_list.pop(0)
-                if not q_list:
-                    self._btw_queues.pop(session_id, None)
-                drain_stop = threading.Event()
-                self._side_stops[session_id] = drain_stop
-            elif eff_mode == "steer":
-                self._btw_steered.add(session_id)
-                should_stop_active = True
-            q_snap = [self._public_btw_queue_item(it) for it in q_list]
-        sess.emit("side_question_queue", session_id=session_id, queue=q_snap, items=q_snap)
-        if drain_item is not None and drain_stop is not None:
-            sess.emit("side_question_status", session_id=session_id, running=True)
-            threading.Thread(
-                target=self._run_queued_side_question,
-                args=(session_id, drain_item, drain_stop),
-                daemon=True,
-                name=f"btw-drain-{session_id}",
-            ).start()
-        elif should_stop_active:
-            self.stop_side_question(session_id)
+        with sess._side_lock:
+            item["clear_gen"] = sess.side_clear_gen
+            with self._lock:
+                q_list = self._btw_queues.setdefault(session_id, [])
+                if len(q_list) >= 20:
+                    raise ValueError("旁白排队消息已达上限（最多 20 条），请先清理或等待完成")
+                if eff_mode == "steer":
+                    q_list.insert(0, item)
+                else:
+                    q_list.append(item)
+                old_stop = self._side_stops.get(session_id)
+                if old_stop is None:
+                    drain_item = self._claim_next_side(session_id)
+                elif eff_mode == "steer":
+                    self._btw_steered.add(session_id)
+                    old_stop.set()
+                    should_stop_active = True
+                q_snap = [self._public_btw_queue_item(it) for it in q_list]
+            sess.emit_side("side_question_queue", queue=q_snap, items=q_snap)
+            if drain_item:
+                self._start_side_item(sess, *drain_item)
         return {
             "ok": True,
             "session_id": session_id,
@@ -8716,17 +8793,18 @@ class SingleAgentManager:
         clean_id = str(item_id or "").strip()
         if not clean_id:
             raise ValueError("队列项 ID 不能为空")
-        with self._lock:
-            q_list = self._btw_queues.get(session_id) or []
-            new_q = [it for it in q_list if str(it.get("id") or "") != clean_id]
-            if len(new_q) == len(q_list):
-                raise KeyError(f"旁白排队项不存在或已执行: {clean_id}")
-            if new_q:
-                self._btw_queues[session_id] = new_q
-            else:
-                self._btw_queues.pop(session_id, None)
-            q_snap = [self._public_btw_queue_item(it) for it in new_q]
-        sess.emit("side_question_queue", session_id=session_id, queue=q_snap, items=q_snap)
+        with sess._side_lock:
+            with self._lock:
+                q_list = self._btw_queues.get(session_id) or []
+                new_q = [it for it in q_list if str(it.get("id") or "") != clean_id]
+                if len(new_q) == len(q_list):
+                    raise KeyError(f"旁白排队项不存在或已执行: {clean_id}")
+                if new_q:
+                    self._btw_queues[session_id] = new_q
+                else:
+                    self._btw_queues.pop(session_id, None)
+                q_snap = [self._public_btw_queue_item(it) for it in new_q]
+            sess.emit_side("side_question_queue", queue=q_snap, items=q_snap)
         return {"ok": True, "session_id": session_id, "queue": q_snap, "items": q_snap}
 
     def clear_side_question_queue(self, session_id: str) -> Dict[str, Any]:
@@ -8734,10 +8812,11 @@ class SingleAgentManager:
         sess = self.get_session(session_id)
         if sess is None:
             raise KeyError(f"会话不存在: {session_id}")
-        with self._lock:
-            self._btw_queues.pop(session_id, None)
-            self._btw_steered.discard(session_id)
-        sess.emit("side_question_queue", session_id=session_id, queue=[], items=[])
+        with sess._side_lock:
+            with self._lock:
+                self._btw_queues.pop(session_id, None)
+                self._btw_steered.discard(session_id)
+            sess.emit_side("side_question_queue", queue=[], items=[])
         return {"ok": True, "session_id": session_id, "queue": [], "items": []}
 
     def _run_queued_side_question(
@@ -8746,31 +8825,48 @@ class SingleAgentManager:
         item: Dict[str, Any],
         stop_event: Optional[threading.Event] = None,
     ) -> None:
-        """后台执行出队的 /btw 旁白项（结果通过 _finalize_side_question_item 推送至会话 SSE）。"""
+        sess = self.get_session(session_id)
+        if sess is None or stop_event is None:
+            return
+        gen = item["clear_gen"]
         try:
-            self.stream_side_question(
-                session_id,
-                str(item.get("question") or ""),
-                llm_profile_id=str(item.get("llm_profile_id") or ""),
-                llm_model=str(item.get("llm_model") or ""),
-                llm_reasoning_effort=str(item.get("llm_reasoning_effort") or ""),
-                max_steps=item.get("max_steps"),
-                images=item.get("images") or None,
-                files=item.get("files") or None,
-                on_event=None,
-                stop_event=stop_event,
-            )
-        except Exception:
-            released_owner = False
-            if stop_event is not None:
-                with self._lock:
-                    if self._side_stops.get(session_id) is stop_event:
-                        self._side_stops.pop(session_id, None)
-                        released_owner = True
-            if released_owner:
-                sess = self.get_session(session_id)
-                if sess is not None:
-                    sess.emit("side_question_status", session_id=session_id, running=False)
+            if gen != sess.side_clear_gen or stop_event.is_set():
+                return
+            try:
+                result = self.stream_side_question(
+                    session_id, item["question"], clear_gen=gen, queued_id=item["id"],
+                    llm_profile_id=item["llm_profile_id"], llm_model=item["llm_model"],
+                    llm_reasoning_effort=item.get("llm_reasoning_effort"), max_steps=item.get("max_steps"),
+                    images=item["images"], files=item["files"], stop_event=stop_event,
+                )
+            except Exception as exc:
+                result = {"ok": False, "error": str(exc)}
+            if not result.get("ok") and not result.get("aborted") and not stop_event.is_set():
+                failed = {
+                    "id": item["id"], "question": item["question"], "answer": "", "failed": True,
+                    "status": "failed", "ts": time.strftime("%H:%M:%S"),
+                    "error": _sanitize_secret_text(str(result.get("error") or "旁路提问失败"))[:300],
+                    "files": [{"name": Path(f).name} for f in item["files"]],
+                    "images": [{k: im[k] for k in ("name", "subpath", "mime") if k in im}
+                               for im in item["images"] if isinstance(im, dict)],
+                }
+                try:
+                    self._append_side_item(sess, failed, gen)
+                except (OSError, RuntimeError):
+                    # 存储不可用与单个模型调用失败不同：保留待办，不继续消耗后续问题。
+                    with sess._side_lock:
+                        with self._lock:
+                            if gen != sess.side_clear_gen or self._side_stops.get(session_id) is not stop_event:
+                                return
+                            self._btw_steered.discard(session_id)
+                            stop_event.set()
+                            pending = self._btw_queues.setdefault(session_id, [])
+                            pending.insert(0, item)
+                            snapshot = [self._public_btw_queue_item(it) for it in pending]
+                        sess.emit_side("side_question_queue", queue=snapshot, items=snapshot)
+                        sess.emit_side("side_question_error", error="侧聊保存失败，问题已保留在队列中")
+        finally:
+            self._finish_side(sess, stop_event)
 
     def _prepare_side_question_context(
         self,
@@ -8897,7 +8993,13 @@ class SingleAgentManager:
 
         side_messages: List[Dict[str, Any]] = []
         for sq in prev_sqs:
+            if sq.get("failed") or sq.get("status") == "failed":
+                continue
             pq = str(sq.get("question") or "").strip()
+            names = [Path(str(f.get("name") if isinstance(f, dict) else f)).name
+                     for f in (sq.get("files") or []) if f]
+            if names:
+                pq = (pq + " [附带文件: " + ", ".join(names[:3]) + "]").strip()
             pa = str(sq.get("answer") or "").strip()
             prev_imgs = [dict(im) for im in (sq.get("images") or []) if isinstance(im, dict)] if isinstance(sq.get("images"), list) else []
             prev_tools = sq.get("tools") if isinstance(sq.get("tools"), list) else []
@@ -8946,7 +9048,8 @@ class SingleAgentManager:
         steps: int = 1,
         images: Optional[List[Dict[str, Any]]] = None,
         files: Optional[List[Dict[str, Any]]] = None,
-    ) -> Dict[str, Any]:
+        clear_gen: int,
+    ) -> Optional[Dict[str, Any]]:
         u = res.get("usage") or {}
         in_tok = max(0, int(res.get("input_tokens") or u.get("prompt_tokens") or 0))
         out_tok = max(0, int(res.get("output_tokens") or u.get("completion_tokens") or 0))
@@ -8986,13 +9089,7 @@ class SingleAgentManager:
                 for f in files
                 if isinstance(f, dict)
             ]
-        with sess._lock:
-            sess.side_questions.append(item)
-            if len(sess.side_questions) > 30:
-                sess.side_questions = sess.side_questions[-30:]
-        sess.emit("side_question", item=item)
-        sess.persist()
-        return item
+        return item if self._append_side_item(sess, item, clear_gen) else None
 
     def ask_side_question(
         self,
@@ -9035,10 +9132,14 @@ class SingleAgentManager:
         files: Optional[List[str]] = None,
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         stop_event: Optional[threading.Event] = None,
+        clear_gen: Optional[int] = None,
+        queued_id: str = "",
     ) -> Dict[str, Any]:
         sess = self.get_session(session_id)
         if sess is None:
             raise KeyError(f"会话不存在: {session_id}")
+        if clear_gen is None:
+            clear_gen = sess.side_clear_gen
         q_text, side_sys, side_messages, runtime_ov, image_refs, file_metas = self._prepare_side_question_context(
             sess,
             question,
@@ -9048,7 +9149,6 @@ class SingleAgentManager:
             images=images,
             files=files,
         )
-        side_completed_cleanly = False
         eff_cfg = load_agent_config()
         saved_cfg = _load_saved_agent_config_if_exists()
         default_pid = str((saved_cfg or eff_cfg).get("llm_profile_id") or "").strip()
@@ -9068,17 +9168,22 @@ class SingleAgentManager:
         allowed_tools.discard("update_plan")  # 旁路禁止改写主会话计划表
         side_tools = [t for t in TOOL_SCHEMAS if t["function"]["name"] in allowed_tools]
 
-        item_id = f"btw_{secrets.token_hex(4)}"
+        item_id = queued_id or f"btw_{secrets.token_hex(4)}"
         eff_stop_ev = stop_event if stop_event is not None else threading.Event()
         side_proxy = _SideSessionProxy(sess.id, eff_stop_ev)
 
-        with self._lock:
-            prev_side_ev = self._side_stops.get(session_id)
-            if prev_side_ev is not None and prev_side_ev is not eff_stop_ev:
-                prev_side_ev.set()
-            self._side_stops[session_id] = eff_stop_ev
-        if prev_side_ev is not eff_stop_ev:
-            sess.emit("side_question_status", session_id=session_id, running=True)
+        with sess._side_lock:
+            if clear_gen != sess.side_clear_gen or eff_stop_ev.is_set():
+                return {"ok": False, "aborted": True, "cleared": True, "item": None}
+            with self._lock:
+                prev_side_ev = self._side_stops.get(session_id)
+                if queued_id and prev_side_ev is not eff_stop_ev:
+                    return {"ok": False, "aborted": True, "cleared": True, "item": None}
+                if prev_side_ev is not None and prev_side_ev is not eff_stop_ev:
+                    prev_side_ev.set()
+                self._side_stops[session_id] = eff_stop_ev
+            if prev_side_ev is not eff_stop_ev:
+                sess.emit_side("side_question_status", running=True)
 
         with sess._lock:
             eff_pid_ctx = str(llm_profile_id or "").strip() or sess.llm_profile_id or default_pid
@@ -9151,7 +9256,10 @@ class SingleAgentManager:
                     steps=max(1, step_idx),
                     images=image_refs or None,
                     files=file_metas or None,
+                    clear_gen=clear_gen,
                 )
+                if item is None:
+                    return {"ok": False, "aborted": True, "cleared": True, "item": None}
                 _push({"type": "done", "ok": True, "aborted": True, "item": item})
                 return {"ok": True, "aborted": True, "item": item}
             _push({"type": "done", "ok": False, "aborted": True, "error": "已停止生成"})
@@ -9708,8 +9816,10 @@ class SingleAgentManager:
                 steps=max(1, step_idx),
                 images=image_refs or None,
                 files=file_metas or None,
+                clear_gen=clear_gen,
             )
-            side_completed_cleanly = True
+            if item is None:
+                return {"ok": False, "aborted": True, "cleared": True, "item": None}
             _push({
                 "type": "done",
                 "ok": True,
@@ -9721,39 +9831,8 @@ class SingleAgentManager:
             return {"ok": True, "item": item}
         finally:
             side_proxy.kill_active_process()
-            next_btw_item: Optional[Dict[str, Any]] = None
-            next_btw_stop: Optional[threading.Event] = None
-            btw_queue_snap: Optional[List[Dict[str, Any]]] = None
-            emit_stopped_status = False
-            with self._lock:
-                was_side_owner = self._side_stops.get(session_id) is eff_stop_ev
-                was_steered = session_id in self._btw_steered
-                if was_side_owner and was_steered:
-                    self._btw_steered.discard(session_id)
-                if was_side_owner:
-                    q_list = self._btw_queues.get(session_id)
-                    if (side_completed_cleanly or was_steered) and q_list:
-                        next_btw_item = q_list.pop(0)
-                        if not q_list:
-                            self._btw_queues.pop(session_id, None)
-                        btw_queue_snap = [self._public_btw_queue_item(it) for it in q_list]
-                        next_btw_stop = threading.Event()
-                        self._side_stops[session_id] = next_btw_stop
-                    else:
-                        self._side_stops.pop(session_id, None)
-                        emit_stopped_status = True
-            if next_btw_item is not None and next_btw_stop is not None:
-                q_out = btw_queue_snap or []
-                sess.emit("side_question_queue", session_id=session_id, queue=q_out, items=q_out)
-                sess.emit("side_question_status", session_id=session_id, running=True)
-                threading.Thread(
-                    target=self._run_queued_side_question,
-                    args=(session_id, next_btw_item, next_btw_stop),
-                    daemon=True,
-                    name=f"btw-drain-{session_id}",
-                ).start()
-            elif emit_stopped_status:
-                sess.emit("side_question_status", session_id=session_id, running=False)
+            if not queued_id:
+                self._finish_side(sess, eff_stop_ev)
 
     # ---------------------- Message Dispatch & Main Loop ----------------------
 

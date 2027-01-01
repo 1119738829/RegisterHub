@@ -1899,7 +1899,7 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
         except RuntimeError as exc:
             handler._send_json({"ok": False, "detail": str(exc)}, status=503)
             return True
-        handler._send_json({"ok": True, "code": code, "expires_in": ttl, "expires_at": exp_ts})
+        handler._send_json({"ok": True, "code": code, "expires_in": ttl, "expires_at": exp_ts, "server_now": int(time.time())})
         return True
 
     if path == "/api/auth/exchange-quick-code":
@@ -3244,6 +3244,7 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
         if not sess:
             handler._send_json({"ok": False, "error": "Agent session not found"}, status=404)
             return True
+        clear_gen = sess.side_clear_gen
         question = str(body.get("question") or "").strip()
         raw_images = body.get("images") if isinstance(body.get("images"), list) else None
         raw_files = [str(f) for f in body.get("files") if str(f or "").strip()] if isinstance(body.get("files"), list) else None
@@ -3308,6 +3309,7 @@ def handle_studio_post(handler: Any, srv: Any, path: str, body: Dict[str, Any]) 
                     files=raw_files,
                     on_event=_enqueue,
                     stop_event=stop_ev,
+                    clear_gen=clear_gen,
                 )
             except Exception as e:
                 _enqueue({"type": "error", "ok": False, "error": str(e)})
@@ -4360,6 +4362,8 @@ def handle_studio_delete(
     if m_ag_btw_clear:
         try:
             handler._send_json(srv.agent_manager.clear_side_questions(m_ag_btw_clear.group(1)))
+        except (OSError, RuntimeError):
+            handler._send_json({"ok": False, "detail": "侧聊记录未能清空，请稍后重试"}, status=503)
         except KeyError as e:
             handler._send_json({"ok": False, "error": str(e)}, status=404)
         except ValueError as e:

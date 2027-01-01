@@ -469,6 +469,105 @@ def test_v19_overview_sse_stream_and_route_precedence(isolated_agent_env: Dict[s
     )
 
 
+def test_patch_side_clear_storage_and_reload(isolated_agent_env, monkeypatch):
+    mgr = isolated_agent_env["mgr"]
+    sess = mgr.create_session(title="Side retry")
+    sid = sess.id
+    sess.side_questions = [{"question": "keep", "answer": "safe"}]
+    stopped = mgr._side_stops[sid] = threading.Event()
+    mgr._btw_queues[sid] = [{"id": "wait"}]
+
+    def fail(*args, **kwargs):
+        raise OSError("synthetic write failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", fail)
+        with pytest.raises(OSError):
+            mgr.clear_side_questions(sid)
+    assert sess.side_questions[0]["question"] == "keep"
+    assert not stopped.is_set() and mgr._btw_queues[sid]
+    assert not any(ev["type"] == "side_questions_cleared" for ev in sess.events)
+
+    assert mgr.clear_side_questions(sid)["clear_gen"] == 1
+    assert stopped.is_set() and sid not in mgr._btw_queues and sid not in mgr._side_stops
+    path = ai_agent.AGENT_SESSIONS_DIR / f"{sid}.json"
+    restored = ai_agent.AgentSession.from_dict(json.loads(path.read_text(encoding="utf-8")))
+    assert restored.side_clear_gen == 1 and not restored.side_questions
+    assert restored.events[-1]["type"] == "side_questions_cleared"
+    assert restored._next_seq == sess._next_seq
+
+
+def test_patch_side_disk_error_keeps_queue(isolated_agent_env, monkeypatch):
+    mgr = isolated_agent_env["mgr"]
+    sess = mgr.create_session(title="Side disk failure")
+    sid = sess.id
+    stop = mgr._side_stops[sid] = threading.Event()
+    mgr.enqueue_side_question(sid, "first")
+    mgr.enqueue_side_question(sid, "second")
+    item = mgr._btw_queues[sid].pop(0)
+    scheduled = []
+
+    def fail(*args, **kwargs):
+        raise OSError("synthetic storage error")
+
+    monkeypatch.setattr(mgr, "_start_side_item", lambda *args: scheduled.append(args))
+    monkeypatch.setattr(mgr, "stream_side_question", lambda *a, **kw: {"ok": False})
+    monkeypatch.setattr(os, "replace", fail)
+    mgr._run_queued_side_question(sid, item, stop)
+    assert not scheduled and sid not in mgr._side_stops
+    assert [q["question"] for q in mgr.list_side_question_queue(sid)["items"]] == ["first", "second"]
+    assert not sess.side_questions
+
+
+def test_patch_side_queue_failure_and_clear_race(isolated_agent_env, monkeypatch):
+    mgr = isolated_agent_env["mgr"]
+    sess = mgr.create_session(title="Side retry")
+    sid = sess.id
+    calls = []
+    busy, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def fake(*args, **kwargs):
+        calls.append(kwargs.get("messages", []))
+        if len(calls) == 1:
+            busy.set()
+            release.wait(3)
+            return {"ok": False, "error": "synthetic failure"}
+        return {"ok": True, "content": "response", "model": "test", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm_client, "stream_chat_completion", fake)
+    original_emit = sess.emit_side
+
+    def capture(kind, **kwargs):
+        original_emit(kind, **kwargs)
+        if kind == "side_question_status" and kwargs["running"] is False:
+            finished.set()
+
+    monkeypatch.setattr(sess, "emit_side", capture)
+    try:
+        mgr.enqueue_side_question(sid, "failed question")
+        assert busy.wait(3)
+        mgr.enqueue_side_question(sid, "next question")
+    finally:
+        release.set()
+    assert finished.wait(4)
+    assert len(calls) == 2 and "failed question" not in str(calls[1])
+    assert [q["question"] for q in sess.side_questions] == ["failed question", "next question"]
+    assert sess.side_questions[0]["failed"] and sess.side_questions[1]["answer"] == "response"
+    assert not mgr.list_side_question_queue(sid)["queue"]
+    assert any(ev["type"] == "side_question_error" for ev in sess.events)
+
+    def interrupted(*args, **kwargs):
+        mgr.clear_side_questions(sid)
+        return {"ok": False, "aborted": True, "partial_content": "old output"}
+
+    monkeypatch.setattr(llm_client, "stream_chat_completion", interrupted)
+    mgr.stream_side_question(sid, "old question")
+    assert not sess.side_questions
+    assert not any(e.get("item", {}).get("answer") == "old output" for e in sess.events)
+    with pytest.raises(ValueError):
+        mgr.enqueue_side_question(sid, "excess", files=["a.txt", "b.txt", "c.txt", "d.txt"])
+
+
 def test_v19_btw_queue_files_clear_and_enriched_context(
     isolated_agent_env: Dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
@@ -568,6 +667,12 @@ def test_v19_btw_queue_files_clear_and_enriched_context(
     assert "run_scratch_python" in joined_prompt
     assert "POST /v1/signup" in joined_prompt
     assert "sk-supersecret1234567890abcdef" not in joined_prompt  # sanitized before LLM!
+
+    mgr.ask_side_question(sid, "", files=[saved_name])
+    captured_msgs.clear()
+    mgr.ask_side_question(sid, "Follow up")
+    assert saved_name in str(captured_msgs[:-1])
+    assert "POST /v1/signup" not in str(captured_msgs[:-1])
 
     # Clear side questions via DELETE /side-questions
     st, _, clr = _http_json("127.0.0.1", port, "DELETE", f"/api/agent/sessions/{sid}/side-questions")
@@ -739,7 +844,7 @@ def test_v19_remote_auth_multidevice_qr_and_host_cors_guard(tmp_path: Path, monk
 
         st, _, meta = _http_json("127.0.0.1", port, "GET", "/api/console/meta", headers={"Host": remote_host_hdr})
         assert st == 200
-        assert meta["version"] == core.__version__ == "1.9.0"
+        assert meta["version"] == core.__version__ == "1.9.1"
         assert meta["edition"] == "community"
         assert meta["features"]["password_change"] is True
 
@@ -791,6 +896,7 @@ def test_v19_remote_auth_multidevice_qr_and_host_cors_guard(tmp_path: Path, monk
             headers={"Host": remote_host_hdr, "Authorization": f"Bearer {tok2}"},
         )
         assert st == 200 and qr["ok"] is True
+        assert 0 < qr["expires_at"] - qr["server_now"] <= qr["expires_in"]
         code = qr["code"]
 
         st, _, ex1 = _http_json(
